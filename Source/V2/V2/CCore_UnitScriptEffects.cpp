@@ -19,6 +19,7 @@ static const DWORD RVA_CURRENT_NAME_MAP = 0xE5FDD8; // DAT_0125fdd8, PE ImageBas
 static const DWORD RVA_INVENTION_DATABASE = 0xE5EADC; // DAT_0125EADC
 static const DWORD RVA_INVENTION_LOOKUP = 0x001661B0; // FUN_005661B0
 static const DWORD RVA_GRANT_INVENTION = 0x00102090; // FUN_00502090
+static const DWORD RVA_REBUILD_COUNTRY_EFFECTS = 0x00101D60; // FUN_00501D60 (stdcall, ret 4)
 static const DWORD RVA_GAME_ALLOC = 0x006AE9AF; // FUN_00AAE9AF
 static const DWORD RVA_INVENTION_DATABASE_CTOR = 0x00176FE0; // FUN_00576FE0
 static const DWORD RVA_INVENTION_DATABASE_REGISTER = 0x0017AB10; // FUN_0057AB10
@@ -269,7 +270,8 @@ static void* __fastcall UnitScriptEffectTooltip(void* self, void*, void* out,
         char line[512];
         if (meta->invention)
         {
-            if (!UnitEffectLocalize("ACTIVATE_INVENTION_EFFECT", "NAME",
+            const char* key = meta->activate ? "ACTIVATE_INVENTION_EFFECT" : "DEACTIVATE_INVENTION_EFFECT";
+            if (!UnitEffectLocalize(key, "NAME",
                     meta->unitName, line, sizeof(line)))
                 return result;
             ((tUnitEffectStringAssign)(g_base + RVA_STD_STRING_ASSIGN))(
@@ -635,6 +637,82 @@ static void* GetInventionDatabase()
     ((tInventionDatabaseRegister)(g_base + RVA_INVENTION_DATABASE_REGISTER))(database);
     return *global;
 }
+static bool RevokeCountryInvention(void* country, const char* inventionName)
+{
+    if (!country || !inventionName || !*inventionName || !g_base) return false;
+    void* database = GetInventionDatabase();
+    if (!database) return false;
+    UnitEffectGameString key;
+    memset(&key, 0, sizeof(key));
+    UnitEffectGameStringSet(&key, inventionName);
+    void* keyPtr = &key;
+    void* invention = 0;
+    DWORD lookup = g_base + RVA_INVENTION_LOOKUP;
+    __try
+    {
+        __asm
+        {
+            mov eax, database
+            add eax, 0x74
+            push keyPtr
+            call lookup
+            mov invention, eax
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        UnitEffectGameStringFree(&key);
+        return false;
+    }
+    UnitEffectGameStringFree(&key);
+    if (!invention) return false;
+    __try
+    {
+        // FUN_00502090's acquired list uses nodes {invention, previous, next}.
+        char* acquired = (char*)country + 0x4F8;
+        void* node = *(void**)acquired;
+        while (node && *(void**)node != invention) node = *(void**)((char*)node + 8);
+        if (node)
+        {
+            void* previous = *(void**)((char*)node + 4);
+            void* next = *(void**)((char*)node + 8);
+            if (previous) *(void**)((char*)previous + 8) = next;
+            else *(void**)acquired = next;
+            if (next) *(void**)((char*)next + 4) = previous;
+            else *(void**)((char*)country + 0x4FC) = previous;
+            int* count = (int*)((char*)country + 0x500);
+            if (*count > 0) --*count;
+            ((tUnitEffectGameDelete)(g_base + RVA_GAME_OPERATOR_DELETE))(node);
+        }
+
+        // FUN_00501E10's source queue at +0x518 is checked against the native
+        // limit predicate, then eligible inventions move to +0x508 for rolls.
+        char* discoverable = (char*)country + 0x518;
+        void* queued = *(void**)discoverable;
+        while (queued && *(void**)queued != invention) queued = *(void**)((char*)queued + 8);
+        if (!queued)
+        {
+            void* tail = *(void**)((char*)country + 0x51C);
+            typedef void*(__cdecl* tGameAlloc)(unsigned);
+            void* fresh = ((tGameAlloc)(g_base + RVA_GAME_ALLOC))(0x10);
+            if (!fresh) return false;
+            *(void**)fresh = invention;
+            *(void**)((char*)fresh + 4) = tail;
+            *(void**)((char*)fresh + 8) = 0;
+            *(BYTE*)((char*)fresh + 0xC) = 0;
+            if (tail) *(void**)((char*)tail + 8) = fresh;
+            else *(void**)discoverable = fresh;
+            *(void**)((char*)country + 0x51C) = fresh;
+            ++*(int*)((char*)country + 0x520);
+        }
+
+        // Rebuild the country's aggregate from current techs and acquired inventions.
+        typedef void(__stdcall* tRebuildCountryEffects)(void*);
+        ((tRebuildCountryEffects)(g_base + RVA_REBUILD_COUNTRY_EFFECTS))(country);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 static bool GrantCountryInvention(void* country, const char* inventionName)
 {
     if (!country || !inventionName || !*inventionName || !g_base)
@@ -694,10 +772,8 @@ static void __fastcall UnitScriptEffectExecute(void* self, void*, void* context,
         char* country = countries[countryIndex];
         if (meta->invention)
         {
-            if (GrantCountryInvention(country, meta->unitName))
-                Log("ActivateInventionEffect: applied country_index=%d invention=%s", countryIndex, meta->unitName);
-            else
-                Log("ActivateInventionEffect: failed country_index=%d invention=%s", countryIndex, meta->unitName);
+            bool applied = meta->activate ? GrantCountryInvention(country, meta->unitName) : RevokeCountryInvention(country, meta->unitName);
+            Log("%s: %s country_index=%d invention=%s", meta->activate ? "ActivateInventionEffect" : "DeactivateInventionEffect", applied ? "applied" : "failed", countryIndex, meta->unitName);
             return;
         }
         if (!SetCountryUnitEnabled(country, meta->unitName, meta->activate))
@@ -726,9 +802,9 @@ static bool IsUnitScriptEffectKey(void* ctx, bool* activate, bool* invention)
         *activate = false;
         return true;
     }
-    if (_stricmp(key, "activate_invention") == 0)
+    if (_stricmp(key, "activate_invention") == 0 || _stricmp(key, "deactivate_invention") == 0)
     {
-        *activate = true;
+        *activate = (_stricmp(key, "activate_invention") == 0);
         *invention = true;
         return true;
     }

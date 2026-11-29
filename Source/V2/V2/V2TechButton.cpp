@@ -41,7 +41,7 @@
 // "у кого-то старая DLL" — сравнить эту строку в логах перед сетевой
 // игрой.
 // CLAUDE МЕНЯЙ ВЕРСИЮ ПРИ КАЖДОЙ ПРАВКЕ ФАЙЛА
-#define MOD_VERSION "6.44.5"
+#define MOD_VERSION "6.45"
 
 // Настройки ниже читаются из z_CreatineCore\creatinecore_settings.ini при
 // каждом запуске игры. Если файла ещё нет, он создаётся со
@@ -206,7 +206,7 @@ struct Settings
     bool joinWarEffect                            = true;
     // Activate/deactivate unit effects and their console commands.
     bool activateDeactivateUnit                   = true;
-    // Enables the activate_invention script effect.
+    // Enables activate_invention and deactivate_invention script effects.
     bool activateInvention                        = true;
     // CHANGE_COLOR_CONSOLE: enables the change_color console command and its save/load color persistence.
     bool changeColorConsole                       = true;

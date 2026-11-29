@@ -662,12 +662,13 @@ An AI country founds naval bases in at most `ai_naval_base_max_provinces_per_sta
 * **Localization.** The tooltip emits one line per matched country using `JOIN_WAR_SIDE_LINE` and `JOIN_WAR_AGAINST_LINE` from `CREATINECORE_LATEST_BUILD/localisation/creatinecore.csv`; country names use the active government-specific localization when available.
 * **Config.** `JOIN_WAR_EFFECT=1` (ini, Script Extensions, default on) registers the effect. At `0`, the factory hook does not register the script effect.
 
-### 6a.13 `ACTIVATE_INVENTION` — activate a named invention from script effects (source `CCore_UnitScriptEffects.cpp`, `CCore_Shared.h`, `V2TechButton.cpp`)
+### 6a.13 `ACTIVATE_INVENTION` - activate and deactivate named inventions from script effects (source `CCore_UnitScriptEffects.cpp`, `CCore_Shared.h`, `V2TechButton.cpp`)
 
-* **Script effect.** `activate_invention = <invention_id>` is available in event and decision effects. It grants the identified invention to the country in the active scope; use an identifier defined in an `inventions/` script file.
-* **Lookup and grant.** The effect resolves the invention through the game's invention database and uses the native country acquisition path, matching the `invention <id>` console command.
-* **Localization.** The tooltip uses `ACTIVATE_INVENTION_EFFECT` with the `$NAME$` token from `CREATINECORE_LATEST_BUILD/localisation/creatinecore.csv`.
-* **Config.** `ACTIVATE_INVENTION=1` (ini, Script Extensions, default on) enables the effect. At `0`, `activate_invention` is not captured. This setting is independent of `ACTIVATE_DEACTIVATE_UNIT`.
+* **Script effects.** `activate_invention = <invention_id>` and `deactivate_invention = <invention_id>` are available in event and decision effects. Both use an identifier defined in an `inventions/` script file.
+* **Activation.** The effect resolves the invention through the game's invention database and uses the native country acquisition path, matching the `invention <id>` console command.
+* **Deactivation and rediscovery.** The effect removes the invention from the country's acquired list, rebuilds the country's technology/invention aggregate to reverse its effects, and returns it to the native discovery queue (`country+0x518`). The native discovery routine `FUN_00501E10` reevaluates its `limit` and sends eligible inventions through their ordinary chance roll; deactivation does not guarantee immediate rediscovery.
+* **Localization.** Tooltips use `ACTIVATE_INVENTION_EFFECT` and `DEACTIVATE_INVENTION_EFFECT` with the `$NAME$` token from `CREATINECORE_LATEST_BUILD/localisation/creatinecore.csv`.
+* **Config.** `ACTIVATE_INVENTION=1` (ini, Script Extensions, default on) enables both effects. At `0`, neither invention effect is registered. This setting is independent of `ACTIVATE_DEACTIVATE_UNIT`.
 
 ## 7. Stability and performance
 

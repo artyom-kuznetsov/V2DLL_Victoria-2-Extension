@@ -361,13 +361,14 @@ With only `against = { tag = RUS }`, Prussia joins the opposing side in each ong
 Set `JOIN_WAR_EFFECT=1` in `creatinecore_settings.ini` to register the effect (default: `1`). Set it to `0` to disable `join_war`. The setting is read at game startup.(made by COUNTRY_ADJ)
 
 #### 16. ACTIVATE_INVENTION
-Adds the country-scope effect `activate_invention = <invention_id>` for events and decisions. It unlocks the specified invention for the country executing the effect. Use the identifier defined in an `inventions/` script file.
+Adds the country-scope effects `activate_invention = <invention_id>` and `deactivate_invention = <invention_id>` for events and decisions. The first unlocks the specified invention for the country executing the effect; the second removes it and reverses its invention effects. Use the identifier defined in an `inventions/` script file.
 
 ```txt
 activate_invention = quantum_theory
+deactivate_invention = quantum_theory
 ```
 
-Set `ACTIVATE_INVENTION=1` in `creatinecore_settings.ini` to enable the effect (default: `1`); set it to `0` to disable it. This setting is independent of `ACTIVATE_DEACTIVATE_UNIT` and is read at game startup. The tooltip uses `ACTIVATE_INVENTION_EFFECT` with the `$NAME$` token (included in `creatinecore.csv`). (made by COUNTRY_ADJ)
+Set `ACTIVATE_INVENTION=1` in `creatinecore_settings.ini` to enable both effects (default: `1`); set it to `0` to disable them. This setting is independent of `ACTIVATE_DEACTIVATE_UNIT` and is read at game startup. The tooltips use `ACTIVATE_INVENTION_EFFECT` and `DEACTIVATE_INVENTION_EFFECT` with the `$NAME$` token (included in `creatinecore.csv`). After deactivation, an invention whose `limit` is met returns to the normal discovery checks and can be unlocked again through its usual chance. (made by COUNTRY_ADJ)
 
 ### Stability and Performance
 #### 1. PATCH_COMPRESS_FLAG_CACHE
