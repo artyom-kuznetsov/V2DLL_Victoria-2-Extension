@@ -338,9 +338,9 @@ The console command `create_substate TAG1 TAG2` creates the same relation direct
 Registers the country-scope `join_war` effect, which can add the current country to an ongoing war. Set `JOIN_WAR_EFFECT=1` to enable it (default: `1`); set it to `0` to leave the effect unregistered. The setting is read at game startup. See the project README under Script Extensions for effect syntax and selector behavior. (made by COUNTRY_ADJ)
 
 #### 16. ACTIVATE_INVENTION
-Enables the country-scope event and decision effect `activate_invention = <invention_id>`, which unlocks the specified invention for the country executing the effect. Use an identifier defined in an `inventions/` script file.
+Enables the country-scope event and decision effects `activate_invention = <invention_id>` and `deactivate_invention = <invention_id>`. The first unlocks the specified invention; the second removes it and reverses its invention effects. Use an identifier defined in an `inventions/` script file.
 
-`ACTIVATE_INVENTION=1` enables the effect by default; set it to `0` to disable it. The setting is read at game startup and works independently of `ACTIVATE_DEACTIVATE_UNIT`. The effect tooltip uses `ACTIVATE_INVENTION_EFFECT` with the `$NAME$` token in `creatinecore.csv`. (made by COUNTRY_ADJ)
+`ACTIVATE_INVENTION=1` enables both effects by default; set it to `0` to disable them. The setting is read at game startup and works independently of `ACTIVATE_DEACTIVATE_UNIT`. Tooltips use `ACTIVATE_INVENTION_EFFECT` and `DEACTIVATE_INVENTION_EFFECT` with the `$NAME$` token in `creatinecore.csv`. After deactivation, an invention whose `limit` is met returns to the normal discovery checks and can be unlocked again through its usual chance. (made by COUNTRY_ADJ)
 
 ### Great Powers
 These options live in `v2dll_country_daily_optimizer.ini` (see Stability and Performance).
