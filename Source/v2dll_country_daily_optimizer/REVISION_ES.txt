@@ -1,0 +1,88 @@
+REVISION SOBRE v2dll_country_daily_optimizer (1).zip - 2026-11-29
+
+Estado: compilada para Win32 con MSVC v143. No instalada en el juego.
+Falta probar con el cargador CreatineCore/V2DLL del autor y dos participantes.
+Este archivo describe el estado verificado y prevalece sobre las afirmaciones
+de funcionamiento del README heredado.
+
+CAMBIOS
+- Se conserva la nueva base y su rollback de los parches stable_checksum.
+- El descubrimiento lee primero el checksum nativo ya calculado. Si aun no esta
+  disponible, durante la respuesta de beacon en el lobby usa el mismo objeto del
+  idler y la misma codificacion de cuatro letras que el motor. Solo si ambas
+  lecturas seguras fallan muestra ????; AAAA solo se anuncia con el parche activo.
+- Un fallo al configurar el socket no bloqueante cierra el socket, evitando
+  que recvfrom pueda bloquear el hilo del juego. Sin adaptador VPN se conservan
+  los caminos LAN/loopback. Se omiten prefijos sin broadcast util.
+- Los nombres de controles de mas de 15 caracteres ya no se truncan.
+- Una sala descubierta con password no continua por el join nativo si falta
+  la ventana de password o su manejador de confirmacion.
+- interface/temp_frontend.gui incorpora v2dll_password debajo de My Game,
+  en naming_window, sin desplazar Cancel/Host. La DLL lee el campo desde
+  multiplayer-menu+0x36C. El constructor de este ejecutable guarda ahi la
+  ventana (VA 0x00763B5E); su control visible esta embebido en +0x18.
+- Se mantiene la ruta original del dialogo del metaserver como alternativa.
+
+VALIDACION REALIZADA
+- Compilacion Release Win32 completa.
+- checksum_tests.exe pasa: string corta y heap, memoria nula/invalida/liberada,
+  longitud incorrecta, caracteres incorrectos, terminador ausente y fallback.
+- Inspeccion del ejecutable local para localizar naming_window.
+
+LIMITES Y PRUEBAS PENDIENTES
+- No hay validacion visual ni prueba de hosting/join con esta DLL aun.
+- No se afirma que todos los crashes del complemento hayan desaparecido.
+- La base anuncia un hash FNV de la password y lo comprueba en el cliente.
+  NO constituye autenticacion aplicada por el host: un cliente modificado o
+  una conexion directa puede evitarla. No usar para proteger una sala privada
+  hasta implementar y probar el rechazo del lado anfitrion.
+- naming_window tambien se usa para renombrar al jugador. Comprobar esa ruta
+  al probar el GUI; el campo adicional no debe interferir con la edicion.
+- Probar stable_checksum=0 y =1, checksum aun no disponible, sin VPN, cancelar
+  y volver a crear sala, password vacia/correcta/incorrecta y conexion directa.
+- Comprobar mascara de caracteres y ultimo caracter antes de pulsar Host.
+- Revisar compatibilidad con el ejecutable exacto del autor: las direcciones
+  internas no son una interfaz portable entre versiones del juego.
+
+ENTREGA
+Release/v2dll_mod.dll: complemento compilado, requiere el cargador del autor.
+interface/temp_frontend.gui: fusionar con el archivo del mod si ya tiene cambios.
+v2dll_mod.cpp y lobby_checksum_safe.h: codigo actualizado.
+checksum_tests.cpp: pruebas de lectura de checksum.
+No sustituir dinput8.dll ni otras DLL graficas con este complemento.
+
+REVISION DE CONTRASENAS - 2026-11-29
+- Error visible: Incorrect Password. La ventana permanece abierta para reintentar.
+- Se corrige la busqueda del encabezado usando el getter de cuadros de texto.
+- Lista: se conserva el cuadro nativo de solo password para salas protegidas.
+- IP manual IPv4: consulta UDP al anfitrion antes de conectar; si tiene password
+  abre el mismo cuadro; si no tiene, continua sin pedirla.
+- La consulta es asincrona, reintenta cada 500 ms y termina a los 4 segundos.
+  Si no responde, muestra Unable to verify room password y no conecta.
+  Requiere lan_scan activo en ambos equipos y acceso al puerto de descubrimiento
+  configurado (predeterminado UDP 1639), ademas del puerto del juego.
+- Cambiar la IP durante la consulta o cerrar su ventana cancela el intento.
+- Cambiar de sala/IP mientras se escribe la password impide continuar con
+  la comprobacion anterior.
+- No se anuncia soporte nuevo para nombres DNS en el campo IP manual.
+
+VALIDACION DE ESTA REVISION
+- Release Win32 compilada con MSVC v143. Pruebas previas de checksum pasan.
+- Verificados los tres prologos, limites de instrucciones de las trampolinas,
+  campo nativo edit, arquitectura Win32 y export V2Mod_Init.
+- La prueba anterior del amigo funciono segun su reporte. Esta revision nueva
+  aun necesita prueba visual y conexion entre DOS equipos con su cargador.
+- Sigue siendo comprobacion en el cliente por hash anunciado, no autenticacion
+  del anfitrion contra clientes modificados. No se afirma seguridad criptografica.
+
+PRUEBA PARA EL AUTOR
+1. Host sin password: entrar por lista y por IP, sin dialogo de password.
+2. Host con password: lista e IP muestran el dialogo; incorrecta no conecta
+   y muestra Incorrect Password; correcta permite continuar.
+3. Cancelar, reabrir, cambiar de sala/IP y repetir.
+4. IP sin respuesta: error tras 4 segundos, interfaz sigue respondiendo.
+5. Repetir sin VPN y con checksum estable apagado/encendido.
+
+ENTREGA: sustituir el complemento Release/v2dll_mod.dll por esta compilacion
+con el mismo cargador del autor. Se incluye el GUI de hosting de la revision
+anterior; fusionarlo si ya fue personalizado. No sustituir la DLL grafica local.

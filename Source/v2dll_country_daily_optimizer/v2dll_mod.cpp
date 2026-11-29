@@ -1,18 +1,18 @@
 // Relation/country-pair prefetch, indexed AI target lookup, pop-chain/identity prefetch,
-// optional timing, and configurable empty-country skips for Victoria II 3.04.
+// optional timing, and opt-in empty-country skips for Victoria II 3.04.
 // Enable prefetch with V2DLL_PREFETCH_RELATION_HOTSPOTS=1; enable timing with
 // V2DLL_PROFILE_COUNTRY_DAILY=1 in the game process environment. Optionally
 // avoid the plugin's speculative relation prefetch for countries with no
 // provinces using V2DLL_PREFETCH_LIVING_COUNTRIES_ONLY=1.
-// Empty-country skips default on in the generated INI and can change simulation
-// behavior; set both skip options to 0 to retain the native update behavior.
+// The skip settings are separate INI options and default off. With them off,
+// every hooked native routine is called once and game-state behavior is preserved.
 // block_puppets_from_great_powers defaults on and prevents a country with an
 // overlord from being promoted to Great Power, matching the one-province rule.
 // great_nations_count_override values above 8 also clamp the Great Power window
 // loops to the eight vanilla GUI controls, so the extra powers do not crash the
 // diplomacy/production windows.
 //
-// Puppet / vassal diplomacy ([Puppets], all default 0; every player must use the
+// Puppet / vassal diplomacy ([Puppets], all default 1; every player must use the
 // same values in multiplayer):
 //   allow_justify_puppets      a CB can be justified against a vassal or a substate
 //   allow_puppet_justify       a vassal/substate can justify a CB against any country
@@ -46,15 +46,24 @@
 // CAddPlayer (FUN_0072BA30) and CStartAICommand 0x18D for the country tag.
 // Set host_only_kick=0 to disable the feature.
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windows.h>
-#include <shellapi.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <xmmintrin.h>
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
 #include "V2ModAPI.h"
+#include "lobby_checksum_safe.h"
 #include "config.h"
 #include "features/multiplayer/oos_test.h"
 #include "features/multiplayer/oos_log.h"
@@ -64,6 +73,7 @@
 #include "features/multiplayer/world_rng.h"
 #include "hooks/memory.h"
 #include "log.h"
+#include "lobby_password_ui.h"
 
 extern "C" void __cdecl v2dll_AiTargetMembershipThunk();
 extern "C" void __cdecl v2dll_KeepPuppetRelationThunk();
@@ -332,15 +342,38 @@ constexpr uint32_t kPlayerLostWindowRva = 0x24EF50;      // FUN_0064EF50
 // crash, so the plugin no longer calls it.
 constexpr uint32_t kPlayerLostQuitRva = 0x24A580;        // FUN_0064A580 (notify + close)
 constexpr uint32_t kPlayerLostWindowObjectOffset = 0x0B54; // app -> window object
-constexpr uint32_t kPlayerLostListOffset = 0x0A0;        // window -> lost-player list
+// The dialog keeps two lists: +0x90 holds the lost-player nodes copied from the
+// network queue (id at +0x1C, next at +0x3C), and +0xA0 holds {tag,country}
+// pairs that the native CONT_AI button turns into CStartAICommand events.
+constexpr uint32_t kPlayerLostListOffset = 0x090;        // window -> lost-player node list
+constexpr uint32_t kPlayerLostNodeIdOffset = 0x1C;       // node -> player id
+constexpr uint32_t kPlayerLostNodeNextOffset = 0x3C;     // node -> next
+constexpr uint32_t kPlayerLostAiListOffset = 0x0A0;      // window -> {tag,country} list
 constexpr uint32_t kPlayerLostWindowControlOffset = 0x08; // window -> window control (dword 2)
-constexpr uint32_t kPlayerLostRehostDelegateOffset = 0x70; // free area (dword 0x1C)
+// window->vtable[1] (FUN_006491D0) is the "set dialog mode" handler; mode 5
+// drains the network lost queue, copies the players into +0x90, sends the
+// native CAddPlayer for each one and finally shows the dialog.
+constexpr uint32_t kPlayerLostModeRva = 0x2491D0;
+constexpr uint32_t kPlayerLostMode = 5;
+constexpr uint32_t kPlayerLostWindowVtableSlot = 0x108;
+// The Rehost callback delegate is a static object, *not* window+0x70: the only
+// free area of the dialog is +0x70 … +0x8C, while the shared callback vtable
+// reads the delegate up to +0x28, which would overlap the lost-player list at
+// +0x90 and the {tag,country} list at +0xA0 (see RegisterRehostButton).
 constexpr uint32_t kSaveGameRva = 0x275A80;              // FUN_00675A80
 constexpr uint32_t kReturnToMenuFlagOffset = 0x1D21;     // game object flag, byte
 constexpr uint32_t kReturnToFrontendFlagOffset = 0x1D22; // game object flag, byte
-// Exactly 15 characters: the legacy engine std::string is short-string optimised
-// up to 15 bytes, so this fits without a heap buffer.
-constexpr char kRehostSavePath[] = "save games/r.v2";
+// Vanilla fallback name. The real path is resolved at runtime by
+// ResolveRehostSavePath(): the engine saves in "mod/<moddir>/save games/" while
+// a mod is active (FUN_00675870 builds it from CSettings+0xA4) and in plain
+// "save games/" otherwise, so a hard-coded path misses every modded save.
+constexpr char kRehostSaveName[] = "r.v2";
+// CSettings singleton (DAT_0125b5e0) holds the active mod directory at +0xA4 as
+// a legacy engine std::string. FUN_0040B410 returns a copy of it and
+// FUN_00675870 concatenates "mod/" + it + "/save games/".
+constexpr uint32_t kSettingsGlobalRva = 0xE5B5E0;        // DAT_0125b5e0
+constexpr uint32_t kSettingsModDirOffset = 0xA4;         // legacy string, mod dir
+constexpr uint32_t kSettingsPlayerNameOffset = 0x108;    // legacy string, player name
 // Full automatic rehost. The player-lost dialog is only the trigger: after the
 // host saves, the plugin sets the game object's "return to the multiplayer
 // frontend" flag and then drives the normal frontend controls:
@@ -369,8 +402,24 @@ constexpr uint32_t kFrontendScreenVectorOffset = 0x6C4;
 constexpr uint32_t kFrontendActiveIndexOffset = 0x6D4;
 constexpr int kFrontendScreenCount = 8;
 constexpr uint32_t kGotoFrontendScreenRva = 0x3580E0;    // FUN_007580E0
-constexpr uint32_t kMpHostPrepareRva = 0x364B30;         // FUN_00764B30
-constexpr uint32_t kMpHostConfirmRva = 0x367C30;         // FUN_00767C30
+constexpr uint32_t kMpHostPrepareRva = 0x364B30;         // FUN_00764B30 (dead in 3.05; kept as fallback)
+constexpr uint32_t kMpHostConfirmRva = 0x367C30;         // FUN_00767C30 (dead in 3.05; kept as fallback)
+// The real Host/Join button is CMetaserverInterface::vtable[0] (FUN_007A6910).
+// The MP screen owns it at screen+0x14 (stored as interface+8, so the base
+// object is that pointer minus 8) and FUN_007A6910 dispatches on the mode in
+// the host/join dialog at +0x3A8, field +0x4C: 1 opens the host dialog, 4 is
+// the dialog's OK (creates the 0x260 session, points netmgr+0x130 at it and
+// builds the CEU3GameLauncher at +0x3C0).
+constexpr uint32_t kMetaServerVtableRva = 0xA179C4;      // VA 0x00E179C4 CMetaserverInterface
+constexpr uint32_t kMetaServerStartRva = 0x3A86E0;       // builds the 0x18D start command
+constexpr uint32_t kMetaServerInterfaceOffset = 0x14;    // screen+0x14 -> metaserver+8
+constexpr uint32_t kMetaServerDialogOffset = 0x3A8;
+constexpr uint32_t kMetaServerDialogModeOffset = 0x4C;
+constexpr uint32_t kMetaServerSessionOffset = 0x3A0;
+constexpr uint32_t kMetaServerHostingFlagOffset = 0x3C4;
+constexpr uint32_t kMetaServerControlOffset = 0x3B8;
+constexpr uint32_t kSessionStartCommandOffset = 0x1B8;
+constexpr int kMetaServerHostMode = 4;
 constexpr uint32_t kMpJoinDialogRva = 0x366B80;          // FUN_00766B80
 constexpr uint32_t kMpJoinConfirmRva = 0x367140;         // FUN_00767140
 constexpr uint32_t kLobbySelectSaveRva = 0x372800;       // FUN_00772800
@@ -396,9 +445,51 @@ constexpr uint32_t kAddressBookLastEnteredOffset = 0x124; // legacy string, last
 constexpr uint32_t kAddressToStringRva = 0x5A9880;       // FUN_009A9880
 constexpr uint32_t kMpFrontendScreen = 4;
 constexpr uint32_t kLobbyScreen = 3;
+// lan_scan ([Multiplayer]). The vanilla Scan button only asks the metaserver;
+// this UDP beacon lets Radmin/Hamachi lobbies show up without a metaserver.
+// The session list lives at CMultiplayerMenuView+0x374. FUN_007688F0 merges a
+// list into it (ESI=destination, one stack argument, ret 4) and the refresh
+// rebuilds the listbox items from it afterwards.
+constexpr uint32_t kLanSessionConfigVtableRva = 0xA0A168;  // CSessionConfiguration
+constexpr uint32_t kLanVersionVtableRva = 0xA0A14C;        // CVersion (inline at +0x70)
+constexpr uint32_t kLanAppendRva = 0x368AA0;               // FUN_00768AA0 (append)
+constexpr uint32_t kLanMergeRva = 0x3688F0;                // FUN_007688F0 (merge)
+constexpr uint32_t kLanMergeCallRva = 0x36437D;            // CALL FUN_007688F0
+constexpr uint32_t kLanScanBranchRva = 0x36434C;           // JE 0x7645FD (scan inactive)
+constexpr uint32_t kLanNotActiveRva = 0x3645FD;            // scan-inactive branch target
+constexpr uint32_t kLanSessionListOffset = 0x374;          // CMultiplayerMenuView session list
+constexpr uint32_t kLanEntryAddressOffset = 0x40;          // CSessionConfiguration address
+constexpr uint32_t kLanEntryPortOffset = 0x68;             // CSessionConfiguration port
+constexpr uint32_t kLanEntryVisibleOffset = 0x24;          // visible "player game checksum"
+constexpr uint32_t kLanEntryNameOffset = 0x08;             // internal "LobbySession"
+constexpr uint32_t kLanEntryModOffset = 0x84;              // mod / version string
+constexpr uint32_t kLanEntryKind = 0x18D;                  // CSessionConfiguration kind
+constexpr uint32_t kLanGamePort = 0x666;                   // native join hard-codes 1638
+constexpr uint32_t kGameChecksumStringOffset = 0xDC;       // game -> checksum legacy string
+constexpr uint32_t kFrontendHostConfigOffset = 0xB4;       // manager -> host CSessionConfiguration
+constexpr uint32_t kFrontendSessionNameOffset = 0x98;      // manager -> session name
+// Password for hosted LAN sessions. The native host dialog contains the edit
+// box and checkbox; keep those controls visible and cache the text before the
+// lobby starts. Only its hash goes in the beacon.
+constexpr uint32_t kCreateMetaGameWindowOffset = 0x3B8;    // meta -> CreateMetaGameWindow
+constexpr uint32_t kJoinGamePasswordOffset = 0x3BC;        // meta -> JoinGamePassword
+constexpr uint32_t kMpMenuListOffset = 0x368;              // view -> "games" listbox
+constexpr uint32_t kMpMenuJoinHandlerOffset = 0x104;       // view+0x100 delegate -> handler
+constexpr uint32_t kMpJoinHandlerRva = 0x3651F0;           // FUN_007651F0 (join selected row)
+constexpr uint32_t kMetaJoinButtonHandlerRva = 0x3A8180;   // FUN_007A8180 (JoinGamePassword Join)
+// Absolute PUSH operands at the preferred image base; resolve them at runtime for ASLR.
+constexpr uint32_t kMpJoinHandlerOperandRva = 0x76D23E;
+constexpr uint32_t kMpJoinConfirmOperandRva = 0x77BCEB;
+constexpr uint32_t kLanEntryConfigOffset = 0x98;           // listbox item -> CSessionConfiguration
+constexpr uint32_t kLanPasswordField = 8;                  // beacon token with the FNV-1a hash
 constexpr uint32_t kFrontendClientArmWindowMs = 15000;
 constexpr uint32_t kRehostFrontendSettleMs = 500;
 constexpr uint32_t kRehostDialogSettleMs = 250;
+// The native Host button (metaserver vtable[0], mode 4) creates the session and
+// the launcher; the launcher's own launch (FUN_007A73B0) is what finally opens
+// the lobby. If that chain does not switch screens, the plugin navigates itself
+// after this delay instead of waiting for the global timeout.
+constexpr uint32_t kRehostLobbyNavFallbackMs = 1500;
 // The only instruction that raises the "multiplayer session ended" flag
 // (0x6553BD, MOV BYTE PTR [EBX+0x1D22],1). It runs when the network layer
 // receives the host's disconnect message, not when the local player quits.
@@ -442,8 +533,7 @@ constexpr uint32_t kTabPlayerListCall1Rva = 0x255470;    // CALL FUN_0064F850
 constexpr uint32_t kTabPlayerListCall2Rva = 0x257E31;    // CALL FUN_0064F850
 constexpr uint32_t kUiManagerOffset = 0x1630;            // game object -> UI manager (menubar)
 constexpr uint32_t kUiGetControlSlot = 0x6C;             // UI manager vtable: child window by name
-constexpr uint32_t kWindowGetControlSlot = 0x34;         // window vtable: create-or-find child by name
-constexpr uint32_t kWindowFindControlSlot = 0x48;        // window vtable: pure find child by name
+constexpr uint32_t kWindowGetControlSlot = 0x34;         // window vtable: create-or-find child by name (not used on rows)
 constexpr uint32_t kControlListenerOffset = 0x54;        // control -> callback listener (head at +4, tail +8, count +0xC)
 constexpr uint32_t kControlListenerAddSlot = 0x04;       // listener vtable: add delegate
 constexpr uint32_t kControlListenerHeadOffset = 0x04;    // listener -> first node
@@ -451,28 +541,43 @@ constexpr uint32_t kControlListenerNodeNextOffset = 0x08; // node -> next; node+
 constexpr uint32_t kControlShowSlot = 0x34;              // control vtable: Show() sets +0x4F = 1
 constexpr uint32_t kControlHideSlot = 0x38;              // control vtable: Hide() sets +0x4F = 0
 constexpr uint32_t kControlVisibleOffset = 0x4F;         // control -> visible byte (render gate)
+constexpr uint32_t kCheckBoxGetCheckedSlot = 0x3C;       // checkbox vtable: GetChecked()
+constexpr uint32_t kCheckBoxCheckedOffset = 0x6C;        // checkbox -> checked state
 constexpr uintptr_t kGameImageSpan = 0x1200000;          // upper bound for pointer validation
 constexpr uint32_t kTabEntryListOffset = 0x1618;         // game object -> row list
 constexpr uint32_t kTabEntryListNextOffset = 0x08;       // row node -> next
 constexpr uint32_t kPlayerListGlobalRva = 0xE588E8;      // DAT_012588e8
 constexpr uint32_t kPlayerListOffset = 0x18;             // session -> player list head
+// game+0xD10 is set once the world is loaded. It stays 0 in the lobby, where
+// game+0xAEC (the per-country "human player" vector) has not been allocated.
+constexpr uint32_t kGameWorldReadyOffset = 0xD10;
 constexpr uint32_t kPlayerNextOffset = 0x3C;             // player -> next
 constexpr uint32_t kPlayerNameSizeOffset = 0x10;         // player legacy string size
 constexpr uint32_t kPlayerIdOffset = 0x1C;               // player -> session player id
 constexpr uint32_t kPlayerTagOffset = 0x20;              // player -> country tag
 constexpr uint32_t kPlayerCountryOffset = 0x24;          // player -> country index
+constexpr uint32_t kAppIdlerOffset = 0xB24;              // app -> active CInGameIdler
 constexpr uint32_t kLocalPlayerObjectOffset = 0x6C;      // local network object -> player id
 constexpr uint32_t kGetLocalPlayerRva = 0x28B610;        // FUN_0068B610
 constexpr uint32_t kNetworkSessionOffset = 0x38;         // network object -> session
+constexpr uint32_t kNetworkClosingListOffset = 0xE8;     // network object -> closing-connection list
+constexpr uint32_t kNetworkMarkPlayerRva = 0x5B1100;     // FUN_009B1100 (ESI=netobj, EDX=player id)
+// FUN_009B0F50 (__stdcall, 2 args) is the native "this client disconnected /
+// resigned" handler: it flags the connection node, sets network+0x64 and appends
+// the player id to the lost queue at network+0x70. The player-lost dialog (mode
+// 5) drains that queue and turns it into the host's lost-player list.
+constexpr uint32_t kNetworkLostQueueOffset = 0x70;       // network object -> lost queue head
+constexpr uint32_t kNetworkLostQueueTailOffset = 0x74;   // network object -> lost queue tail
+constexpr uint32_t kNetworkLostQueueCountOffset = 0x78;  // network object -> lost queue count
+constexpr uint32_t kNetworkLostNodeIdOffset = 0x00;      // lost node -> player id
+constexpr uint32_t kNetworkLostNodeNextOffset = 0x08;    // lost node -> next
+constexpr uint32_t kNetworkLostPlayerRva = 0x5B0F50;     // FUN_009B0F50 (netobj, player id)
 constexpr uint32_t kSessionSendSlot = 0x18;              // session vtable: send event
 constexpr uint32_t kSessionRemovePlayerSlot = 0x40;      // session vtable: remove/disconnect player
+constexpr uint32_t kSessionConnectionIdSlot = 0x44;      // session vtable: player id -> connection id
 constexpr uint32_t kGuiCallbackVtableRva = 0xA0A560;     // VA 0x00E0A560
-constexpr uint32_t kKickEventVtableRva = 0xA121DC;       // VA 0x00E121DC
-constexpr uint32_t kKickEventSize = 0x44;
-constexpr uint32_t kKickEventType = 0x18D;
-constexpr uint32_t kAddPlayerEventRva = 0x32BA30;        // FUN_0072BA30: CAddPlayer ctor (__stdcall, 4 args)
-constexpr uint32_t kAddPlayerEventSize = 0x60;
-constexpr uint32_t kOperatorNewRvaForKick = 0x6AE9AF;    // FUN_00AAE9AF (cdecl size)
+// The player-lost dialog now sends the CAddPlayer itself (mode 5), so the old
+// manual CAddPlayer/CStartAICommand builders are no longer used.
 constexpr uint32_t kMaxRowKickTargets = 32;
 constexpr uint32_t kRelationArrayOffset = 0x0BE8;
 constexpr uint32_t kRelationCount = 683;
@@ -517,6 +622,11 @@ using AddGuiListenerFn = void (__fastcall*)(void* listener, void* unusedEdx,
                                             void* delegate);
 using OperatorNewFn = void* (__cdecl*)(size_t size);
 using GetNetworkObjectFn = void* (__thiscall*)(void* self);
+// CMetaserverInterface::vtable[0] (FUN_007A6910) dispatches on the mode stored
+// in the host/join dialog; FUN_007A86E0 (mode-less) builds the 0x18D start
+// command. Both take the interface in ECX and no stack arguments.
+using HostButtonFn = void (__thiscall*)(void* self);
+using StartCommandFn = void (__thiscall*)(void* self, void* argument);
 using SendNetworkEventFn = void (__thiscall*)(void* session, void* event);
 using GameUpdateFn = void (__fastcall*)(void* self, void* edx, int arg);
 using FrontendUpdateFn = void (__fastcall*)(void* self, void* edx, int arg);
@@ -594,8 +704,14 @@ bool g_fireOnTime = true;
 bool g_guardMissingModifiers = true;
 bool g_hostOnlyKick = false;
 bool g_stableChecksum = true;
+bool g_stableChecksumActive = false;
 bool g_autoRehost = true;
 bool g_cleanStateOnMenu = true;
+// lan_scan: UDP discovery for Radmin/Hamachi lobbies without a metaserver.
+bool g_lanScan = true;
+uint32_t g_lanScanPort = 1639;
+uint32_t g_lanScanIntervalMs = 2000;
+uint32_t g_lanScanTimeoutMs = 6000;
 volatile LONG g_menuCleanupArmed = 0;
 volatile LONG g_menuCleanupDone = 0;
 volatile LONG g_menuCleanupCount = 0;
@@ -603,6 +719,14 @@ PlayerLostWindowFn g_originalPlayerLostWindow = nullptr;
 volatile LONG g_rehostRequested = 0;
 volatile LONG g_rehostClientBlockedLogged = 0;
 volatile LONG g_rehostButtonMissingLogged = 0;
+// Set when the native Host button (metaserver vtable[0]) accepted the press, so
+// the fallback dialog path is skipped.
+volatile LONG g_rehostNativeHostPressed = 0;
+// One-shot so a null session+0x1B8 does not spam the log every frame.
+volatile LONG g_rehostPlayMissingLogged = 0;
+// One-shot diagnostics for the lobby stage.
+volatile LONG g_rehostLobbySessionLogged = 0;
+volatile LONG g_rehostLobbyNavLogged = 0;
 // Ctrl+Alt+R host shortcut: edge detection so one press is one rehost.
 volatile LONG g_rehostHotkeyDown = 0;
 DWORD g_rehostHotkeyLastTick = 0;
@@ -639,6 +763,17 @@ GameUpdateFn g_originalMainMenuUpdate = nullptr;
 uintptr_t g_gotoFrontendScreenTarget = 0;
 uint32_t g_rehostHostLobbyWaitMs = 20000;
 uint32_t g_rehostClientJoinDelayMs = 10000;
+// Resolved rehost save path and name (see ResolveRehostSavePath). With a mod
+// this is "mod/<moddir>/save games/r.v2", without one "save games/r.v2".
+char g_rehostSavePath[MAX_PATH] = "save games/r.v2";
+char g_rehostSaveName[MAX_PATH] = "r.v2";
+// api->modFolder as passed to V2Mod_Init ("mod/<name>"). Used as a fallback when
+// CSettings cannot be read yet.
+char g_modFolderPath[MAX_PATH] = {};
+// Optional direct-host list for lan_scan, created next to the selected plugin
+// INI as v2dll_direct.ini. Hostnames there are queried by unicast so games
+// reachable through a DDNS name show up without a broadcast.
+char g_directIniPath[MAX_PATH] = {};
 uint32_t g_rehostTimeoutMs = 120000;
 uint32_t g_rehostSettleFrames = 45;
 int g_rehostSettleCounter = 0;
@@ -653,10 +788,33 @@ LobbyEntryUpdateFn g_originalLobbyEntryUpdate = nullptr;
 TabPlayerListFn g_originalTabPlayerList = nullptr;
 // Callback delegate understood by the engine's GUI listener list:
 // {vtable, self, handler}. The same shape is used by the player-lost window.
+//
+// The shared vtable (0x00E0A560) has eight slots and each one jumps to a
+// *different* field of this object:
+//   slot 0 (dtor)  -> vtable itself
+//   slot 1 0x6DFFA0 -> +0x20      slot 2 0x737D00 -> +0x08  (click)
+//   slot 3 0x724450 -> +0x14      slot 4 0x753430 -> +0x0C
+//   slot 5 0x79E190 -> +0x10      slot 6 0x985FF0 -> +0x18
+//   slot 7 0x94BD00 -> +0x28
+// The engine dispatches the non-click events (update, mouse enter/leave, …)
+// through those slots, and every one of them checks its field for null before
+// jumping. A 12-byte delegate therefore made those slots read past the object:
+// +0x0C was the next delegate's vtable (a .rdata pointer) and +0x20 the next
+// delegate's click handler, which is exactly what crashed the game when Tab
+// was opened. The padding below keeps every other slot a no-op.
 struct GuiCallbackDelegate {
     void* vtable;
     void* self;
     void* handler;
+    void* reserved0;   // +0x0C
+    void* reserved1;   // +0x10
+    void* reserved2;   // +0x14
+    void* reserved3;   // +0x18
+    void* reserved4;   // +0x1C
+    void* reserved5;   // +0x20
+    void* reserved6;   // +0x24
+    void* reserved7;   // +0x28
+    void* reserved8;   // +0x2C
 };
 // One target per visible player row. The delegate's `self` points at an entry
 // of this array, so the click handler receives the player it belongs to.
@@ -675,6 +833,11 @@ volatile LONG g_rowKickInstalledLogged = 0;
 volatile LONG g_rowKickMissingLogged = 0;
 volatile LONG g_rowKickClientBlockedLogged = 0;
 volatile LONG g_rowKickLocalSkippedLogged = 0;
+volatile LONG g_rowKickWalkLogged = 0;
+volatile LONG g_rowKickFaultLogged = 0;
+volatile LONG g_rowKickClickFaultLogged = 0;
+volatile LONG g_rowKickMappingLogs = 0;
+uintptr_t g_kickMarkPlayerTarget = 0;
 TriggerFactoryFn g_nextTriggerFactory = nullptr;
 void** g_dateTriggerVtable = nullptr;
 void* g_dateTriggerVtableBuf[17] = {};
@@ -812,6 +975,82 @@ void __cdecl HostJoinLog(const char* format, ...) {
         ReleaseSRWLockExclusive(&g_hostJoinLogLock);
     }
     if (g_log) g_log("%s", message);
+}
+
+// Dedicated kick log. It goes to the plugin log file
+// (v2dll_country_daily_optimizer.log, next to the INI) so a host can read the
+// whole Tab-kick decision without digging through hostjoin.log, and it is also
+// forwarded to the launcher log. Lines are prefixed with "kick:".
+void __cdecl KickLog(const char* format, ...) {
+    if (!format) return;
+    char message[1024] = {};
+    va_list args;
+    va_start(args, format);
+    _vsnprintf_s(message, sizeof(message), _TRUNCATE, format, args);
+    va_end(args);
+    if (g_skipLogFile != INVALID_HANDLE_VALUE) {
+        SYSTEMTIME now = {};
+        GetLocalTime(&now);
+        char line[1200] = {};
+        _snprintf_s(line, sizeof(line), _TRUNCATE,
+                    "[%04u-%02u-%02u %02u:%02u:%02u.%03u] kick: %s\r\n",
+                    now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+                    now.wSecond, now.wMilliseconds, message);
+        AcquireSRWLockExclusive(&g_skipLogLock);
+        DWORD written = 0;
+        WriteFile(g_skipLogFile, line, static_cast<DWORD>(strlen(line)), &written, nullptr);
+        ReleaseSRWLockExclusive(&g_skipLogLock);
+    }
+    if (g_log) g_log("kick: %s", message);
+}
+
+// Reads a small text file and checks whether it contains `needle`. `exists` is
+// set when the file could be opened at all, so the caller can tell "missing"
+// from "present but stale".
+bool FileContainsText(const char* path, const char* needle, bool* exists) {
+    if (exists) *exists = false;
+    if (!path || !path[0] || !needle) return false;
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    if (exists) *exists = true;
+    static char buffer[262144];
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, buffer, sizeof(buffer) - 1, &read, nullptr);
+    CloseHandle(file);
+    if (!ok) return false;
+    buffer[read] = '\0';
+    return strstr(buffer, needle) != nullptr;
+}
+
+// The in-game Tab kick button lives in interface/menubar.gui, which the plugin
+// cannot install itself. Log which menubar.gui the engine will actually load
+// (the mod folder overrides the game folder) and whether it carries the
+// v2dll_kick control, so a missing button is a one-line diagnosis.
+void LogKickGuiOverlayCheck(const char* modFolder) {
+    char modPath[MAX_PATH] = {};
+    char gamePath[MAX_PATH] = {};
+    if (modFolder && modFolder[0]) {
+        _snprintf_s(modPath, sizeof(modPath), _TRUNCATE,
+                    "%s\\interface\\menubar.gui", modFolder);
+    }
+    char exePath[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+        char* separator = strrchr(exePath, '\\');
+        if (separator) {
+            *separator = '\0';
+            _snprintf_s(gamePath, sizeof(gamePath), _TRUNCATE,
+                        "%s\\interface\\menubar.gui", exePath);
+        }
+    }
+    bool modExists = false;
+    bool gameExists = false;
+    const bool modHas = modPath[0] && FileContainsText(modPath, "v2dll_kick", &modExists);
+    const bool gameHas = gamePath[0] && FileContainsText(gamePath, "v2dll_kick", &gameExists);
+    KickLog("gui check: mod='%s' exists=%u has_v2dll_kick=%u | game='%s' exists=%u "
+            "has_v2dll_kick=%u",
+            modPath[0] ? modPath : "(none)", modExists ? 1u : 0u, modHas ? 1u : 0u,
+            gamePath[0] ? gamePath : "(none)", gameExists ? 1u : 0u, gameHas ? 1u : 0u);
 }
 
 void LogSkippedCountry(const char* routine, uint32_t country, volatile LONG* total) {
@@ -1587,26 +1826,29 @@ bool ApplyGreatNationsCountOverride(const char* modFolder, uint32_t value,
 // Reads every option from one ini file. Missing files are created with the
 // built-in defaults and missing keys are appended, so the user can see every
 // option. The caller decides which file is authoritative.
-static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool loadOptions = true) {
+static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
     const DWORD attributes = GetFileAttributesA(iniPath);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         static const char defaults[] =
             "; Country Daily Optimizer options. Skipping empty countries can change simulation behavior.\r\n"
             "[CountryDailyOptimizer]\r\n"
+            "; The active mod's own v2dll_country_daily_optimizer.ini always wins.\r\n"
+            "; If the mod has none, local_config=1 creates/uses the local INI next to the\r\n"
+            "; plugin DLL; local_config=0 creates it inside the mod folder instead.\r\n"
             "local_config=1\r\n"
-            "skip_empty_country_daily_update=1\r\n"
-            "skip_empty_country_prepass=1\r\n"
-            "cleanup_armies_of_landless_countries=1\r\n"
-            "render_thread_core=2\r\n"
-            "ai_thread_core=2\r\n"
-            "prefetch_country_relations=1\r\n"
-            "optimize_ai_target_lookup=1\r\n"
+            "skip_empty_country_daily_update=0\r\n"
+            "skip_empty_country_prepass=0\r\n"
+            "cleanup_armies_of_landless_countries=0\r\n"
+            "render_thread_core=0\r\n"
+            "ai_thread_core=0\r\n"
+            "prefetch_country_relations=0\r\n"
+            "optimize_ai_target_lookup=0\r\n"
             "great_nations_count_override=0\r\n"
-            "keep_puppets_when_great_powers=1\r\n"
+            "keep_puppets_when_great_powers=0\r\n"
             "block_puppets_from_great_powers=1\r\n"
-            "prefetch_pop_reset_chain=1\r\n"
-            "prefetch_pop_culture=1\r\n"
-            "prefetch_pop_religion=1\r\n"
+            "prefetch_pop_reset_chain=0\r\n"
+            "prefetch_pop_culture=0\r\n"
+            "prefetch_pop_religion=0\r\n"
             "event_scan_interval_days=2\r\n"
             "disable_log=0\r\n"
             "disable_map_3d_scene_render=0\r\n"
@@ -1617,27 +1859,31 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
             "event_seed_sync=1\r\n"
             "sync_world_rng=1\r\n"
             "world_rng_private_sites=00820D18 00821F32 008387C2 00838955 0083DE11 00846408 0085599E 008569CF 0085CFBF\r\n"
-            "oos_test_button=0\r\n"
-            "host_only_kick=0\r\n"
-            "stable_checksum=0\r\n"
-            "auto_rehost=0\r\n"
+            "oos_test_button=1\r\n"
+            "host_only_kick=1\r\n"
+            "stable_checksum=1\r\n"
+            "auto_rehost=1\r\n"
             "clean_state_on_menu=1\r\n"
             "hostjoin_log=1\r\n"
             "rehost_flush_frames=45\r\n"
             "host_lobby_wait_ms=20000\r\n"
             "client_join_delay_ms=10000\r\n"
             "auto_rehost_timeout_ms=120000\r\n"
+            "lan_scan=1\r\n"
+            "lan_scan_port=1639\r\n"
+            "lan_scan_interval_ms=2000\r\n"
+            "lan_scan_timeout_ms=6000\r\n"
             "\r\n[Puppets]\r\n"
-            "allow_justify_puppets=0\r\n"
-            "allow_puppet_justify=0\r\n"
-            "allow_puppet_add_wargoal=0\r\n"
-            "allow_puppet_declare=0\r\n"
-            "allow_declare_puppets=0\r\n"
-            "no_puppet_war_autocancel=0\r\n"
-            "allow_peace_with_puppets=0\r\n"
-            "allow_puppet_peace=0\r\n"
-            "allow_puppet_occupations=0\r\n"
-            "allow_puppet_ai_diplomacy=0\r\n"
+            "allow_justify_puppets=1\r\n"
+            "allow_puppet_justify=1\r\n"
+            "allow_puppet_add_wargoal=1\r\n"
+            "allow_puppet_declare=1\r\n"
+            "allow_declare_puppets=1\r\n"
+            "no_puppet_war_autocancel=1\r\n"
+            "allow_peace_with_puppets=1\r\n"
+            "allow_puppet_peace=1\r\n"
+            "allow_puppet_occupations=1\r\n"
+            "allow_puppet_ai_diplomacy=1\r\n"
             "\r\n[Wars]\r\n"
             "cancel_wars_with_missing_countries=1\r\n"
             "\r\n[Events]\r\n"
@@ -1649,34 +1895,24 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file != INVALID_HANDLE_VALUE) {
             DWORD written = 0;
-            const BOOL writeOk = WriteFile(
-                file, defaults, static_cast<DWORD>(sizeof(defaults) - 1), &written, nullptr);
+            WriteFile(file, defaults, static_cast<DWORD>(sizeof(defaults) - 1), &written, nullptr);
             CloseHandle(file);
-            if (!writeOk || written != sizeof(defaults) - 1) {
-                if (logFunction) logFunction("Country optimizer options: could not fully write config file %s",
-                                             iniPath);
-            }
-        } else if (GetLastError() != ERROR_FILE_EXISTS) {
-            if (logFunction) logFunction("Country optimizer options: could not create config file %s (%lu)",
-                                         iniPath, static_cast<unsigned long>(GetLastError()));
         }
-    } else if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        if (logFunction) logFunction("Country optimizer options unavailable: config path is a directory: %s",
-                                     iniPath);
-        return;
     }
 
     const struct { const char* key; const char* value; } mpDefaults[] = {
         {"state_checksum", "1"}, {"oos_notice", "1"}, {"fix_rng_resync", "1"},
         {"event_seed_sync", "1"},
-        {"sync_world_rng", "1"}, {"oos_test_button", "0"},
-        {"host_only_kick", "0"},
-        {"stable_checksum", "0"}, {"auto_rehost", "0"},
+        {"sync_world_rng", "1"}, {"oos_test_button", "1"},
+        {"host_only_kick", "1"},
+        {"stable_checksum", "1"}, {"auto_rehost", "1"},
         {"clean_state_on_menu", "1"},
         {"hostjoin_log", "1"},
         {"rehost_flush_frames", "45"},
         {"host_lobby_wait_ms", "20000"}, {"client_join_delay_ms", "10000"},
         {"auto_rehost_timeout_ms", "120000"},
+        {"lan_scan", "1"}, {"lan_scan_port", "1639"},
+        {"lan_scan_interval_ms", "2000"}, {"lan_scan_timeout_ms", "6000"},
     };
     for (const auto& option : mpDefaults) {
         char value[16] = {};
@@ -1696,11 +1932,11 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
     }
 
     const struct { const char* key; const char* value; } puppetDefaults[] = {
-        {"allow_justify_puppets", "0"}, {"allow_puppet_justify", "0"},
-        {"allow_puppet_add_wargoal", "0"}, {"allow_puppet_declare", "0"},
-        {"allow_declare_puppets", "0"}, {"no_puppet_war_autocancel", "0"},
-        {"allow_peace_with_puppets", "0"}, {"allow_puppet_peace", "0"},
-        {"allow_puppet_occupations", "0"}, {"allow_puppet_ai_diplomacy", "0"},
+        {"allow_justify_puppets", "1"}, {"allow_puppet_justify", "1"},
+        {"allow_puppet_add_wargoal", "1"}, {"allow_puppet_declare", "1"},
+        {"allow_declare_puppets", "1"}, {"no_puppet_war_autocancel", "1"},
+        {"allow_peace_with_puppets", "1"}, {"allow_puppet_peace", "1"},
+        {"allow_puppet_occupations", "1"}, {"allow_puppet_ai_diplomacy", "1"},
     };
     for (const auto& option : puppetDefaults) {
         char value[16] = {};
@@ -1754,36 +1990,35 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
         strcmp(optionValue, "__missing__") == 0) {
         WritePrivateProfileStringA("CountryDailyOptimizer", "disable_map_3d_scene_render", "0", iniPath);
     }
-    if (!loadOptions) return;
 
     g_skipEmptyDailyUpdate = GetPrivateProfileIntA("CountryDailyOptimizer",
-        "skip_empty_country_daily_update", 1, iniPath) == 1;
+        "skip_empty_country_daily_update", 0, iniPath) == 1;
     g_skipEmptyPrePass = GetPrivateProfileIntA("CountryDailyOptimizer",
-        "skip_empty_country_prepass", 1, iniPath) == 1;
+        "skip_empty_country_prepass", 0, iniPath) == 1;
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "cleanup_armies_of_landless_countries",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "cleanup_armies_of_landless_countries", "1", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "cleanup_armies_of_landless_countries", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "render_thread_core",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "render_thread_core", "2", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "render_thread_core", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "ai_thread_core",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "ai_thread_core", "2", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "ai_thread_core", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "prefetch_country_relations",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_country_relations", "1", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_country_relations", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "optimize_ai_target_lookup",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "optimize_ai_target_lookup", "1", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "optimize_ai_target_lookup", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "great_nations_count_override",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
@@ -1793,7 +2028,7 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "keep_puppets_when_great_powers",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "keep_puppets_when_great_powers", "1", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "keep_puppets_when_great_powers", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "block_puppets_from_great_powers",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
@@ -1808,17 +2043,17 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_reset_chain",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_reset_chain", "1", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_reset_chain", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_culture",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_culture", "1", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_culture", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_religion",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
         strcmp(optionValue, "__missing__") == 0) {
-        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_religion", "1", iniPath);
+        WritePrivateProfileStringA("CountryDailyOptimizer", "prefetch_pop_religion", "0", iniPath);
     }
     if (GetPrivateProfileStringA("CountryDailyOptimizer", "disable_log",
                                   "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
@@ -1828,16 +2063,16 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
     g_disableMap3DSceneRender = GetPrivateProfileIntA("CountryDailyOptimizer",
         "disable_map_3d_scene_render", 0, iniPath) == 1;
     g_cleanupArmiesOfLandlessCountries = GetPrivateProfileIntA("CountryDailyOptimizer",
-        "cleanup_armies_of_landless_countries", 1, iniPath) == 1;
+        "cleanup_armies_of_landless_countries", 0, iniPath) == 1;
     g_renderThreadCore = static_cast<uint32_t>(GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "render_thread_core", 2, iniPath));
+        "CountryDailyOptimizer", "render_thread_core", 0, iniPath));
     g_aiThreadCore = static_cast<uint32_t>(GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "ai_thread_core", 2, iniPath));
+        "CountryDailyOptimizer", "ai_thread_core", 0, iniPath));
     if (g_aiThreadCore > sizeof(DWORD_PTR) * 8) g_aiThreadCore = 0;
     g_prefetchCountryRelationsFromIni = GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "prefetch_country_relations", 1, iniPath) == 1;
+        "CountryDailyOptimizer", "prefetch_country_relations", 0, iniPath) == 1;
     g_optimizeAiTargetLookup = GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "optimize_ai_target_lookup", 1, iniPath) == 1;
+        "CountryDailyOptimizer", "optimize_ai_target_lookup", 0, iniPath) == 1;
     const int configuredGreatNationsCount = GetPrivateProfileIntA(
         "CountryDailyOptimizer", "great_nations_count_override", 0, iniPath);
     if (configuredGreatNationsCount > kMaxGreatNationsCount) {
@@ -1855,18 +2090,18 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
         g_greatNationsCountOverride = static_cast<uint32_t>(configuredGreatNationsCount);
     }
     g_keepPuppetsWhenGreatPowers = GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "keep_puppets_when_great_powers", 1, iniPath) == 1;
+        "CountryDailyOptimizer", "keep_puppets_when_great_powers", 0, iniPath) == 1;
     g_blockPuppetsFromGreatPowers = GetPrivateProfileIntA(
         "CountryDailyOptimizer", "block_puppets_from_great_powers", 1, iniPath) == 1;
     g_eventScanIntervalDays = static_cast<uint32_t>(GetPrivateProfileIntA(
         "CountryDailyOptimizer", "event_scan_interval_days", 2, iniPath));
     if (g_eventScanIntervalDays != 4) g_eventScanIntervalDays = 2;
     g_prefetchPopResetChain = GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "prefetch_pop_reset_chain", 1, iniPath) == 1;
+        "CountryDailyOptimizer", "prefetch_pop_reset_chain", 0, iniPath) == 1;
     g_prefetchPopCulture = GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "prefetch_pop_culture", 1, iniPath) == 1;
+        "CountryDailyOptimizer", "prefetch_pop_culture", 0, iniPath) == 1;
     g_prefetchPopReligion = GetPrivateProfileIntA(
-        "CountryDailyOptimizer", "prefetch_pop_religion", 1, iniPath) == 1;
+        "CountryDailyOptimizer", "prefetch_pop_religion", 0, iniPath) == 1;
     g_disableLogging = GetPrivateProfileIntA("CountryDailyOptimizer", "disable_log", 0, iniPath) == 1;
     g_mpStateChecksum = GetPrivateProfileIntA("Multiplayer", "state_checksum", 1, iniPath) == 1;
     g_mpOosNotice = GetPrivateProfileIntA("Multiplayer", "oos_notice", 1, iniPath) == 1;
@@ -1875,10 +2110,10 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
     g_mpSyncWorldRng = GetPrivateProfileIntA("Multiplayer", "sync_world_rng", 1, iniPath) == 1;
     GetPrivateProfileStringA("Multiplayer", "world_rng_private_sites", kDefaultWorldRngPrivateSites,
                              g_mpWorldRngPrivateSites, sizeof(g_mpWorldRngPrivateSites), iniPath);
-    g_mpOosTestButton = GetPrivateProfileIntA("Multiplayer", "oos_test_button", 0, iniPath) == 1;
-    g_hostOnlyKick = GetPrivateProfileIntA("Multiplayer", "host_only_kick", 0, iniPath) == 1;
-    g_stableChecksum = GetPrivateProfileIntA("Multiplayer", "stable_checksum", 0, iniPath) == 1;
-    g_autoRehost = GetPrivateProfileIntA("Multiplayer", "auto_rehost", 0, iniPath) == 1;
+    g_mpOosTestButton = GetPrivateProfileIntA("Multiplayer", "oos_test_button", 1, iniPath) == 1;
+    g_hostOnlyKick = GetPrivateProfileIntA("Multiplayer", "host_only_kick", 1, iniPath) == 1;
+    g_stableChecksum = GetPrivateProfileIntA("Multiplayer", "stable_checksum", 1, iniPath) == 1;
+    g_autoRehost = GetPrivateProfileIntA("Multiplayer", "auto_rehost", 1, iniPath) == 1;
     g_cleanStateOnMenu =
         GetPrivateProfileIntA("Multiplayer", "clean_state_on_menu", 1, iniPath) == 1;
     g_hostJoinLogEnabled =
@@ -1898,22 +2133,34 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
     if (g_rehostClientJoinDelayMs > 300000) g_rehostClientJoinDelayMs = 300000;
     if (g_rehostTimeoutMs < 10000) g_rehostTimeoutMs = 10000;
     if (g_rehostTimeoutMs > 1800000) g_rehostTimeoutMs = 1800000;
+    g_lanScan = GetPrivateProfileIntA("Multiplayer", "lan_scan", 1, iniPath) == 1;
+    g_lanScanPort = static_cast<uint32_t>(GetPrivateProfileIntA(
+        "Multiplayer", "lan_scan_port", 1639, iniPath));
+    g_lanScanIntervalMs = static_cast<uint32_t>(GetPrivateProfileIntA(
+        "Multiplayer", "lan_scan_interval_ms", 2000, iniPath));
+    g_lanScanTimeoutMs = static_cast<uint32_t>(GetPrivateProfileIntA(
+        "Multiplayer", "lan_scan_timeout_ms", 6000, iniPath));
+    if (g_lanScanPort < 1024 || g_lanScanPort > 65535) g_lanScanPort = 1639;
+    if (g_lanScanIntervalMs < 250) g_lanScanIntervalMs = 250;
+    if (g_lanScanIntervalMs > 60000) g_lanScanIntervalMs = 60000;
+    if (g_lanScanTimeoutMs < g_lanScanIntervalMs) g_lanScanTimeoutMs = g_lanScanIntervalMs;
+    if (g_lanScanTimeoutMs > 300000) g_lanScanTimeoutMs = 300000;
     // The native pre-start button_kick keeps the position declared in
     // interface/ingamelobby.gui (205,2); the in-game per-row `v2dll_kick`
     // buttons are positioned in menubar.gui (player_entry / short_player_entry).
     // The old kick_button_x / kick_button_y keys no longer move any control and
     // are ignored.
     g_kickFeatureEnabled = g_hostOnlyKick;
-    g_allowJustifyPuppets = GetPrivateProfileIntA("Puppets", "allow_justify_puppets", 0, iniPath) == 1;
-    g_allowPuppetJustify = GetPrivateProfileIntA("Puppets", "allow_puppet_justify", 0, iniPath) == 1;
-    g_allowPuppetAddWargoal = GetPrivateProfileIntA("Puppets", "allow_puppet_add_wargoal", 0, iniPath) == 1;
-    g_allowPuppetDeclare = GetPrivateProfileIntA("Puppets", "allow_puppet_declare", 0, iniPath) == 1;
-    g_allowDeclarePuppets = GetPrivateProfileIntA("Puppets", "allow_declare_puppets", 0, iniPath) == 1;
-    g_noPuppetWarAutocancel = GetPrivateProfileIntA("Puppets", "no_puppet_war_autocancel", 0, iniPath) == 1;
-    g_allowPeaceWithPuppets = GetPrivateProfileIntA("Puppets", "allow_peace_with_puppets", 0, iniPath) == 1;
-    g_allowPuppetPeace = GetPrivateProfileIntA("Puppets", "allow_puppet_peace", 0, iniPath) == 1;
-    g_allowPuppetOccupations = GetPrivateProfileIntA("Puppets", "allow_puppet_occupations", 0, iniPath) == 1;
-    g_allowPuppetAiDiplomacy = GetPrivateProfileIntA("Puppets", "allow_puppet_ai_diplomacy", 0, iniPath) == 1;
+    g_allowJustifyPuppets = GetPrivateProfileIntA("Puppets", "allow_justify_puppets", 1, iniPath) == 1;
+    g_allowPuppetJustify = GetPrivateProfileIntA("Puppets", "allow_puppet_justify", 1, iniPath) == 1;
+    g_allowPuppetAddWargoal = GetPrivateProfileIntA("Puppets", "allow_puppet_add_wargoal", 1, iniPath) == 1;
+    g_allowPuppetDeclare = GetPrivateProfileIntA("Puppets", "allow_puppet_declare", 1, iniPath) == 1;
+    g_allowDeclarePuppets = GetPrivateProfileIntA("Puppets", "allow_declare_puppets", 1, iniPath) == 1;
+    g_noPuppetWarAutocancel = GetPrivateProfileIntA("Puppets", "no_puppet_war_autocancel", 1, iniPath) == 1;
+    g_allowPeaceWithPuppets = GetPrivateProfileIntA("Puppets", "allow_peace_with_puppets", 1, iniPath) == 1;
+    g_allowPuppetPeace = GetPrivateProfileIntA("Puppets", "allow_puppet_peace", 1, iniPath) == 1;
+    g_allowPuppetOccupations = GetPrivateProfileIntA("Puppets", "allow_puppet_occupations", 1, iniPath) == 1;
+    g_allowPuppetAiDiplomacy = GetPrivateProfileIntA("Puppets", "allow_puppet_ai_diplomacy", 1, iniPath) == 1;
     g_cancelWarsWithMissingCountries = GetPrivateProfileIntA(
         "Wars", "cancel_wars_with_missing_countries", 1, iniPath) == 1;
     g_dateTrigger = GetPrivateProfileIntA(
@@ -1923,249 +2170,178 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction, bool 
         "ScriptExtensions", "guard_missing_modifiers", 1, iniPath) == 1;
 }
 
-static bool IsAbsolutePathA(const char* path) {
-    return path && ((path[0] && path[1] == ':') ||
-                    ((path[0] == '\\' || path[0] == '/') &&
-                     (path[1] == '\\' || path[1] == '/')));
-}
-
-static bool JoinPathA(const char* baseFolder, const char* path,
-                      char* output, size_t outputSize) {
-    if (!path || !path[0]) return false;
-    if (IsAbsolutePathA(path)) {
-        return strncpy_s(output, outputSize, path, _TRUNCATE) == 0;
+// Directory that contains this plugin DLL. The plugin may be loaded from the
+// running mod folder or from z_CreatineCore\dll_Submods, so ask Windows instead
+// of assuming a fixed layout.
+static bool GetPluginDirectory(char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)&GetPluginDirectory, &module) ||
+        !module) {
+        return false;
     }
-    return _snprintf_s(output, outputSize, _TRUNCATE, "%s\\%s", baseFolder, path) >= 0;
+    char path[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return false;
+    char* separator = strrchr(path, '\\');
+    if (!separator) separator = strrchr(path, '/');
+    if (!separator) return false;
+    *separator = '\0';
+    return strncpy_s(out, outSize, path, _TRUNCATE) == 0;
 }
 
-static bool ReadModDescriptorPath(const char* descriptorPath,
-                                 char* modPath, size_t modPathSize) {
-    HANDLE file = CreateFileA(descriptorPath, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+static bool GetGameDirectory(char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    char path[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return false;
+    char* separator = strrchr(path, '\\');
+    if (!separator) separator = strrchr(path, '/');
+    if (!separator) return false;
+    *separator = '\0';
+    return strncpy_s(out, outSize, path, _TRUNCATE) == 0;
+}
 
-    char contents[8192] = {};
-    DWORD bytesRead = 0;
-    const BOOL readOk = ReadFile(file, contents, sizeof(contents) - 1, &bytesRead, nullptr);
-    CloseHandle(file);
-    if (!readOk || bytesRead == 0) return false;
-    contents[bytesRead] = '\0';
+static bool EnsureDirectoryExists(const char* path) {
+    if (!path || !path[0]) return false;
+    const DWORD attributes = GetFileAttributesA(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    return CreateDirectoryA(path, nullptr) != 0 ||
+           GetLastError() == ERROR_ALREADY_EXISTS;
+}
 
-    char* line = contents;
-    while (line && *line) {
-        char* nextLine = strpbrk(line, "\r\n");
-        if (nextLine) {
-            *nextLine++ = '\0';
-            while (*nextLine == '\r' || *nextLine == '\n') ++nextLine;
+// Both logs live in <game>\z_CreatineCore\Logs, whatever folder the plugin DLL
+// was loaded from. The old per-mod/per-exe locations made a host and a client
+// compare files that were not in the same place.
+static bool ResolveLogDirectory(char* out, size_t outSize, LogFn logFunction) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    char gameDirectory[MAX_PATH] = {};
+    char ccoreDirectory[MAX_PATH] = {};
+    if (GetGameDirectory(gameDirectory, sizeof(gameDirectory)) &&
+        _snprintf_s(ccoreDirectory, sizeof(ccoreDirectory), _TRUNCATE,
+                    "%s\\z_CreatineCore", gameDirectory) >= 0) {
+        EnsureDirectoryExists(ccoreDirectory);
+        if (_snprintf_s(out, outSize, _TRUNCATE, "%s\\Logs", ccoreDirectory) >= 0 &&
+            EnsureDirectoryExists(out)) {
+            return true;
         }
-
-        char* key = line;
-        while (*key == ' ' || *key == '\t') ++key;
-        char* equals = strchr(key, '=');
-        if (equals) {
-            char* keyEnd = equals;
-            while (keyEnd > key && (keyEnd[-1] == ' ' || keyEnd[-1] == '\t')) --keyEnd;
-            if (keyEnd - key == 4 && _strnicmp(key, "path", 4) == 0) {
-                char* value = equals + 1;
-                while (*value == ' ' || *value == '\t') ++value;
-                char* valueEnd = value + strlen(value);
-                while (valueEnd > value &&
-                       (valueEnd[-1] == ' ' || valueEnd[-1] == '\t' ||
-                        valueEnd[-1] == '\r')) {
-                    --valueEnd;
-                }
-                if (valueEnd > value && (*value == '"' || *value == '\'')) {
-                    const char quote = *value++;
-                    if (valueEnd > value && valueEnd[-1] == quote) --valueEnd;
-                }
-                if (valueEnd > value) {
-                    const size_t valueLength = static_cast<size_t>(valueEnd - value);
-                    if (valueLength >= modPathSize) return false;
-                    memcpy(modPath, value, valueLength);
-                    modPath[valueLength] = '\0';
-                    return true;
-                }
-            }
+        if (logFunction) {
+            logFunction("Country optimizer: cannot create log folder '%s\\Logs' (error %lu)",
+                        ccoreDirectory, static_cast<unsigned long>(GetLastError()));
         }
-        line = nextLine;
+    }
+    // Last resort: a Logs folder next to the DLL, so logging never silently dies.
+    char pluginDirectory[MAX_PATH] = {};
+    if (GetPluginDirectory(pluginDirectory, sizeof(pluginDirectory)) &&
+        _snprintf_s(out, outSize, _TRUNCATE, "%s\\Logs", pluginDirectory) >= 0 &&
+        EnsureDirectoryExists(out)) {
+        if (logFunction) {
+            logFunction("Country optimizer: using fallback log folder '%s'", out);
+        }
+        return true;
+    }
+    // Do not disable the whole plugin just because the preferred folder could
+    // not be created; the game folder is always writable in practice.
+    if (gameDirectory[0] &&
+        _snprintf_s(out, outSize, _TRUNCATE, "%s", gameDirectory) >= 0) {
+        if (logFunction) {
+            logFunction("Country optimizer: using game folder for logs '%s'", out);
+        }
+        return true;
     }
     return false;
 }
 
-static bool FindCommandLineModConfig(const char* gameFolder, char* modFolder,
-                                     size_t modFolderSize, char* iniPath,
-                                     size_t iniPathSize, LogFn logFunction) {
-    int argumentCount = 0;
-    LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
-    if (!arguments) {
-        if (logFunction) logFunction("Country optimizer options: cannot parse game command line (%lu)",
-                                     static_cast<unsigned long>(GetLastError()));
-        return false;
-    }
-
-    bool found = false;
-    for (int i = 1; i < argumentCount && !found; ++i) {
-        const wchar_t* modArgument = nullptr;
-        if (_wcsnicmp(arguments[i], L"-mod=", 5) == 0 ||
-            _wcsnicmp(arguments[i], L"/mod=", 5) == 0) {
-            modArgument = arguments[i] + 5;
-        } else if ((_wcsicmp(arguments[i], L"-mod") == 0 ||
-                    _wcsicmp(arguments[i], L"/mod") == 0) &&
-                   i + 1 < argumentCount) {
-            modArgument = arguments[++i];
-        }
-        if (!modArgument || !modArgument[0]) continue;
-
-        char modArgumentA[MAX_PATH] = {};
-        const int convertedLength = WideCharToMultiByte(
-            CP_ACP, 0, modArgument, -1, modArgumentA, sizeof(modArgumentA), nullptr, nullptr);
-        if (convertedLength == 0 || convertedLength >= MAX_PATH) continue;
-
-        char candidate[MAX_PATH] = {};
-        if (!JoinPathA(gameFolder, modArgumentA, candidate, sizeof(candidate))) continue;
-        const size_t argumentLength = strlen(candidate);
-        if (argumentLength >= 4 &&
-            _stricmp(candidate + argumentLength - 4, ".mod") == 0) {
-            char descriptorPath[MAX_PATH] = {};
-            if (!ReadModDescriptorPath(candidate, modFolder, modFolderSize) ||
-                !JoinPathA(gameFolder, modFolder, descriptorPath, sizeof(descriptorPath)) ||
-                strncpy_s(modFolder, modFolderSize, descriptorPath, _TRUNCATE) != 0) {
-                continue;
-            }
-        } else {
-            if (strncpy_s(modFolder, modFolderSize, candidate, _TRUNCATE) != 0) continue;
-        }
-
-        if (_snprintf_s(iniPath, iniPathSize, _TRUNCATE,
-                        "%s\\v2dll_country_daily_optimizer.ini", modFolder) < 0) {
-            continue;
-        }
-        const DWORD attributes = GetFileAttributesA(iniPath);
-        if (attributes != INVALID_FILE_ATTRIBUTES &&
-            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            found = true;
-        }
-    }
-
-    LocalFree(arguments);
-    return found;
-}
-
 static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
-    char dllPath[MAX_PATH] = {};
-    char dllFolder[MAX_PATH] = {};
-    char dllIniPath[MAX_PATH] = {};
     char modIniPath[MAX_PATH] = {};
-    char activeModFolder[MAX_PATH] = {};
-    char gameFolder[MAX_PATH] = {};
+    char localIniPath[MAX_PATH] = {};
     char iniPath[MAX_PATH] = {};
+    char logDirectory[MAX_PATH] = {};
     char logPath[MAX_PATH] = {};
-    HMODULE dllModule = nullptr;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCSTR>(&LoadTextOptions), &dllModule)) {
-        if (logFunction) logFunction("Country optimizer options unavailable: cannot locate plugin DLL (%lu)",
-                                     static_cast<unsigned long>(GetLastError()));
-        return false;
-    }
-    const DWORD dllPathLength = GetModuleFileNameA(dllModule, dllPath, MAX_PATH);
-    if (dllPathLength == 0 || dllPathLength >= MAX_PATH) {
-        if (logFunction) logFunction("Country optimizer options unavailable: cannot resolve plugin DLL path");
-        return false;
-    }
-    strncpy_s(dllFolder, sizeof(dllFolder), dllPath, _TRUNCATE);
-    char* dllSeparator = strrchr(dllFolder, '\\');
-    if (!dllSeparator) dllSeparator = strrchr(dllFolder, '/');
-    if (!dllSeparator) {
-        if (logFunction) logFunction("Country optimizer options unavailable: invalid plugin DLL path");
-        return false;
-    }
-    *dllSeparator = '\0';
-    if (_snprintf_s(dllIniPath, sizeof(dllIniPath), _TRUNCATE,
-                    "%s\\v2dll_country_daily_optimizer.ini", dllFolder) < 0) {
-        if (logFunction) logFunction("Country optimizer options unavailable: plugin config path is too long");
+    char hostJoinPath[MAX_PATH] = {};
+
+    const bool hasModFolder = modFolder && modFolder[0];
+    if (hasModFolder &&
+        _snprintf_s(modIniPath, sizeof(modIniPath), _TRUNCATE,
+                    "%s\\v2dll_country_daily_optimizer.ini", modFolder) < 0) {
+        if (logFunction) logFunction("Country optimizer options unavailable: mod folder path is too long");
         return false;
     }
 
-    const DWORD gamePathLength = GetModuleFileNameA(nullptr, gameFolder, MAX_PATH);
-    if (gamePathLength > 0 && gamePathLength < MAX_PATH) {
-        char* gameSeparator = strrchr(gameFolder, '\\');
-        if (!gameSeparator) gameSeparator = strrchr(gameFolder, '/');
-        if (gameSeparator) *gameSeparator = '\0';
-        else gameFolder[0] = '\0';
-    } else {
-        gameFolder[0] = '\0';
+    const DWORD modIniAttributes = hasModFolder ? GetFileAttributesA(modIniPath)
+                                                : INVALID_FILE_ATTRIBUTES;
+    const bool hasModIni = hasModFolder && modIniAttributes != INVALID_FILE_ATTRIBUTES &&
+                           (modIniAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    // The INI shipped by the active mod always wins. local_config only decides
+    // where the fallback INI is created when the mod has none:
+    //   1 (default) -> next to the plugin DLL (local configuration)
+    //   0           -> inside the mod folder (old behavior)
+    g_localConfig = hasModIni
+        ? GetPrivateProfileIntA("CountryDailyOptimizer", "local_config", 1, modIniPath) == 1
+        : true;
+
+    char pluginDirectory[MAX_PATH] = {};
+    if (!GetPluginDirectory(pluginDirectory, sizeof(pluginDirectory))) {
+        pluginDirectory[0] = '\0';
+    }
+    if (_snprintf_s(localIniPath, sizeof(localIniPath), _TRUNCATE,
+                    "%s\\v2dll_country_daily_optimizer.ini",
+                    pluginDirectory[0] ? pluginDirectory : ".") < 0) {
+        if (logFunction) logFunction("Country optimizer options unavailable: local config path is too long");
+        return false;
     }
 
-    bool hasModIni = false;
-    if (gameFolder[0]) {
-        hasModIni = FindCommandLineModConfig(
-            gameFolder, activeModFolder, sizeof(activeModFolder),
-            modIniPath, sizeof(modIniPath), logFunction);
-    }
-    if (!hasModIni && modFolder && modFolder[0]) {
-        if (_snprintf_s(modIniPath, sizeof(modIniPath), _TRUNCATE,
-                        "%s\\v2dll_country_daily_optimizer.ini", modFolder) < 0) {
-            if (logFunction) logFunction("Country optimizer options unavailable: active mod config path is too long");
-            return false;
-        }
-        const DWORD modIniAttributes = GetFileAttributesA(modIniPath);
-        if (modIniAttributes != INVALID_FILE_ATTRIBUTES) {
-            if ((modIniAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                if (logFunction) logFunction("Country optimizer options unavailable: active mod config path is a directory: %s",
-                                             modIniPath);
-                return false;
-            }
-            hasModIni = true;
-            if (strncpy_s(activeModFolder, sizeof(activeModFolder),
-                          modFolder, _TRUNCATE) != 0) {
-                if (logFunction) logFunction("Country optimizer options unavailable: active mod folder path is too long");
-                return false;
-            }
-        } else {
-            const DWORD error = GetLastError();
-            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-                if (logFunction) logFunction("Country optimizer options unavailable: cannot check active mod config %s (%lu)",
-                                             modIniPath, static_cast<unsigned long>(error));
-                return false;
-            }
-        }
-    }
-
+    const char* selectedIni = nullptr;
     if (hasModIni) {
-        strncpy_s(iniPath, sizeof(iniPath), modIniPath, _TRUNCATE);
-        if (_snprintf_s(logPath, sizeof(logPath), _TRUNCATE,
-                        "%s\\v2dll_country_daily_optimizer.log", activeModFolder) < 0) {
-            if (logFunction) logFunction("Country optimizer options unavailable: active mod log path is too long");
-            return false;
-        }
-        g_localConfig = true;
+        selectedIni = modIniPath;
+    } else if (g_localConfig || !hasModFolder || !pluginDirectory[0]) {
+        selectedIni = localIniPath;
     } else {
-        ReadTextOptionsFromIni(dllIniPath, logFunction, false);
-        g_localConfig = GetPrivateProfileIntA(
-            "CountryDailyOptimizer", "local_config", 1, dllIniPath) == 1;
-        if (g_localConfig) {
-            strncpy_s(iniPath, sizeof(iniPath), dllIniPath, _TRUNCATE);
-            if (_snprintf_s(logPath, sizeof(logPath), _TRUNCATE,
-                            "%s\\v2dll_country_daily_optimizer.log", dllFolder) < 0) {
-                if (logFunction) logFunction("Country optimizer options unavailable: plugin log path is too long");
-                return false;
-            }
-        } else {
-            if (!gameFolder[0]) {
-                if (logFunction) logFunction("Country optimizer options unavailable: cannot locate game folder for shared config");
-                return false;
-            }
-            if (_snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE,
-                            "%s\\v2dll_country_daily_optimizer.ini", gameFolder) < 0 ||
-                _snprintf_s(logPath, sizeof(logPath), _TRUNCATE,
-                            "%s\\v2dll_country_daily_optimizer.log", gameFolder) < 0) {
-                if (logFunction) logFunction("Country optimizer options unavailable: shared config path is too long");
-                return false;
+        selectedIni = modIniPath;
+    }
+    if (_snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%s", selectedIni) < 0) {
+        if (logFunction) logFunction("Country optimizer options unavailable: config path is too long");
+        return false;
+    }
+
+    // Direct-host list: same folder as the selected plugin INI.
+    g_directIniPath[0] = '\0';
+    {
+        char iniFolder[MAX_PATH] = {};
+        if (strncpy_s(iniFolder, sizeof(iniFolder), iniPath, _TRUNCATE) == 0) {
+            char* separator = strrchr(iniFolder, '\\');
+            if (!separator) separator = strrchr(iniFolder, '/');
+            if (separator) {
+                *separator = '\0';
+                _snprintf_s(g_directIniPath, sizeof(g_directIniPath), _TRUNCATE,
+                            "%s\\v2dll_direct.ini", iniFolder);
             }
         }
     }
+
+    if (!ResolveLogDirectory(logDirectory, sizeof(logDirectory), logFunction) ||
+        _snprintf_s(logPath, sizeof(logPath), _TRUNCATE,
+                    "%s\\v2dll_country_daily_optimizer.log", logDirectory) < 0 ||
+        _snprintf_s(hostJoinPath, sizeof(hostJoinPath), _TRUNCATE,
+                    "%s\\hostjoin.log", logDirectory) < 0) {
+        if (logFunction) logFunction("Country optimizer options unavailable: cannot resolve the log folder");
+        return false;
+    }
+
     ReadTextOptionsFromIni(iniPath, logFunction);
+    if (logFunction) {
+        logFunction("Country optimizer config: mod_ini='%s' exists=%u local_config=%u "
+                    "selected='%s' logs='%s'",
+                    hasModFolder ? modIniPath : "(no active mod)",
+                    hasModIni ? 1u : 0u, g_localConfig ? 1u : 0u, iniPath, logDirectory);
+    }
     if (g_disableLogging) {
         logFunction = nullptr;
         g_log = nullptr;
@@ -2175,15 +2351,7 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
         // Dedicated host/join log: same folder as the plugin log, own file, so a
         // host and a client can be compared without the daily simulation noise.
-        char hostJoinPath[MAX_PATH] = {};
-        char logDirectory[MAX_PATH] = {};
-        strncpy_s(logDirectory, sizeof(logDirectory), logPath, _TRUNCATE);
-        char* separator = strrchr(logDirectory, '\\');
-        if (!separator) separator = strrchr(logDirectory, '/');
-        if (separator) *separator = '\0';
-        if (g_hostJoinLogEnabled && separator &&
-            _snprintf_s(hostJoinPath, sizeof(hostJoinPath), _TRUNCATE,
-                        "%s\\hostjoin.log", logDirectory) >= 0) {
+        if (g_hostJoinLogEnabled) {
             g_hostJoinLogFile = CreateFileA(
                 hostJoinPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2680,8 +2848,7 @@ bool InstallAllowJustifyPuppets(uintptr_t imageBase) {
     unsigned char sphereJump[5] = {0xE9, 0x00, 0x00, 0x00, 0x00};
     const int64_t sphereDelta64 =
         static_cast<int64_t>(reinterpret_cast<uintptr_t>(&v2dll_JustifyPuppetSphereThunk)) -
-        static_cast<int64_t>(reinterpret_cast<uintptr_t>(
-            imageBase + kJustifyPuppetSphereCheckRva + sizeof(sphereJump)));
+        static_cast<int64_t>(imageBase + kJustifyPuppetSphereCheckRva + sizeof(sphereJump));
     if (sphereDelta64 < INT32_MIN || sphereDelta64 > INT32_MAX) {
         if (g_log) g_log("allow_justify_puppets: sphere bypass not installed (jump out of range); a subject inside the actor's sphere stays native");
         return true;
@@ -2767,7 +2934,7 @@ bool InstallAllowPuppetOccupations(uintptr_t imageBase) {
     const int64_t delta64 =
         static_cast<int64_t>(kPuppetOccupationResumeRva) -
         static_cast<int64_t>(kPuppetOccupationSiteRva + 5);
-    if (delta64 < INT32_MIN || delta64 > INT32_MAX) return false;
+    if constexpr (delta64 < INT32_MIN || delta64 > INT32_MAX) return false;
     const int32_t delta = static_cast<int32_t>(delta64);
     memcpy(replacement + 1, &delta, sizeof(delta));
     return PatchBytes(imageBase, kPuppetOccupationSiteRva, expected,
@@ -2798,7 +2965,7 @@ bool InstallAllowPuppetAiDiplomacy(uintptr_t imageBase) {
     const int64_t targetDelta64 =
         static_cast<int64_t>(kPuppetAiTargetNormalRva) -
         static_cast<int64_t>(kPuppetAiTargetExitRva + 5);
-    if (targetDelta64 < INT32_MIN || targetDelta64 > INT32_MAX) return false;
+    if constexpr (targetDelta64 < INT32_MIN || targetDelta64 > INT32_MAX) return false;
     const int32_t targetDelta = static_cast<int32_t>(targetDelta64);
     memcpy(targetJmp + 1, &targetDelta, sizeof(targetDelta));
     const bool targetNormal = PatchBytes(imageBase, kPuppetAiTargetExitRva,
@@ -2810,7 +2977,7 @@ bool InstallAllowPuppetAiDiplomacy(uintptr_t imageBase) {
     const int64_t opinionDelta64 =
         static_cast<int64_t>(kPuppetAiOpinionNormalRva) -
         static_cast<int64_t>(kPuppetAiOpinionExitRva + 5);
-    if (opinionDelta64 < INT32_MIN || opinionDelta64 > INT32_MAX) return false;
+    if constexpr (opinionDelta64 < INT32_MIN || opinionDelta64 > INT32_MAX) return false;
     const int32_t opinionDelta = static_cast<int32_t>(opinionDelta64);
     memcpy(opinionJmp + 1, &opinionDelta, sizeof(opinionDelta));
     const bool opinion = PatchBytes(imageBase, kPuppetAiOpinionExitRva,
@@ -4256,20 +4423,37 @@ bool InstallStableLobbyChecksum(uintptr_t imageBase) {
     if (!imageBase) return false;
     static const unsigned char timeExpected[5] = {0xE8, 0xBA, 0x1F, 0x3A, 0x00};
     static const unsigned char timeReplacement[5] = {0x31, 0xC0, 0x90, 0x90, 0x90};
+    static const unsigned char stringExpected[6] = {0x8B, 0x78, 0x10, 0x03, 0x78, 0x0C};
+    static const unsigned char stringReplacement[6] = {0x31, 0xFF, 0x90, 0x90, 0x90, 0x90};
+    if (memcmp(reinterpret_cast<const void*>(imageBase + kLobbyChecksumTimeCallRva),
+               timeExpected, sizeof(timeExpected)) != 0 ||
+        memcmp(reinterpret_cast<const void*>(imageBase + kLobbyChecksumStringRva),
+               stringExpected, sizeof(stringExpected)) != 0) {
+        if (g_log) {
+            g_log("stable_checksum: one or both guarded sites differ; both patches "
+                  "left inactive");
+        }
+        return false;
+    }
     const bool timeIgnored = PatchBytes(imageBase, kLobbyChecksumTimeCallRva,
                                         timeExpected, timeReplacement,
                                         sizeof(timeExpected), "stable_checksum");
-    static const unsigned char stringExpected[6] = {0x8B, 0x78, 0x10, 0x03, 0x78, 0x0C};
-    static const unsigned char stringReplacement[6] = {0x31, 0xFF, 0x90, 0x90, 0x90, 0x90};
-    const bool stringStable = PatchBytes(imageBase, kLobbyChecksumStringRva,
-                                         stringExpected, stringReplacement,
-                                         sizeof(stringExpected), "stable_checksum_string");
+    bool stringStable = false;
+    if (timeIgnored) {
+        stringStable = PatchBytes(imageBase, kLobbyChecksumStringRva,
+                                  stringExpected, stringReplacement,
+                                  sizeof(stringExpected), "stable_checksum_string");
+    }
+    if (timeIgnored && !stringStable) {
+        PatchBytes(imageBase, kLobbyChecksumTimeCallRva, timeReplacement,
+                   timeExpected, sizeof(timeReplacement), "stable_checksum_rollback");
+    }
     if (g_log) {
         g_log("stable_checksum: map/cache/time patch=%u checksum-string patch=%u; "
               "the lobby shows AAAA while the real file checksum is still computed",
               static_cast<unsigned>(timeIgnored), static_cast<unsigned>(stringStable));
     }
-    return stringStable;
+    return timeIgnored && stringStable;
 }
 
 // host_only_kick: legacy engine std::string (24 bytes, short-string optimised).
@@ -4325,11 +4509,33 @@ bool LooksLikeGamePointer(const void* pointer) {
     return LooksLikeGameAddress(reinterpret_cast<uintptr_t>(pointer));
 }
 
+// True when `value` lies inside the executable .text section. Virtual calls must
+// be validated with this, not with LooksLikeGameAddress: the latter also accepts
+// .rdata/.data, so a garbage slot that happens to hold a table entry inside the
+// image (for example RVA 0xAE7EE6, which is a relocation table) used to pass the
+// check and crash with `eip` pointing into .rdata.
+constexpr uint32_t kTextStartRva = 0x1000;               // VA 0x00401000
+constexpr uint32_t kTextEndRva = 0x889200;               // VA 0x00C89200
+
+bool LooksLikeCodeAddress(uintptr_t value) {
+    if (g_gameImageBase == 0) return false;
+    const uintptr_t rva = value - g_gameImageBase;
+    return value >= g_gameImageBase && rva >= kTextStartRva && rva < kTextEndRva;
+}
+
 // Look a child control up by name. Window/control objects (chat_window, player
 // rows, player_lost_window) expose children through vtable+0x34; vtable+0x40 is
 // the edit-box getter and only finds things like lobby_chat_edit. The menubar
 // UI manager uses vtable+0x6C for child windows. All are called with the legacy
-// string on the stack. Slot +0x48 is the pure find (no create) used for rows.
+// string on the stack.
+//
+// The getters are type-specific on CFixedWindow (player_entry and
+// short_player_entry): +0x38 button (guiButtonType), +0x3c text, +0x40 edit,
+// +0x44 icon, +0x48 checkbox. Native code fetches "minishield_strikeout" with
+// +0x44 and "shield" with +0x48 (FUN_0064F850), which is why +0x48 never found
+// the v2dll_kick guiButtonType. +0x34 is the create-or-find variant: it walks
+// the control managers and faults while a row is still being built, so it must
+// not be used from the row hook.
 void* FindNamedControl(void* owner, uint32_t getControlSlot, const char* name) {
     if (!owner || !name) return nullptr;
     void** vtable = *reinterpret_cast<void***>(owner);
@@ -4337,11 +4543,18 @@ void* FindNamedControl(void* owner, uint32_t getControlSlot, const char* name) {
     const GetControlByNameFn getControl = reinterpret_cast<GetControlByNameFn>(
         vtable[getControlSlot / sizeof(void*)]);
     if (!getControl ||
-        !LooksLikeGameAddress(reinterpret_cast<uintptr_t>(getControl))) {
+        !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getControl))) {
         return nullptr;
     }
     LegacyEngineString controlName;
     InitLegacyEngineString(&controlName, name);
+    // Borrow the full immutable name during this synchronous lookup; never free it.
+    const size_t length = strlen(name);
+    if (length >= 16 && length <= UINT32_MAX) {
+        memcpy(controlName.buffer, &name, sizeof(name));
+        controlName.size = static_cast<uint32_t>(length);
+        controlName.capacity = controlName.size;
+    }
     __try {
         return getControl(owner, nullptr, &controlName);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -4349,21 +4562,60 @@ void* FindNamedControl(void* owner, uint32_t getControlSlot, const char* name) {
     }
 }
 
-// Show() or hide a GUI control. CEU3Button (vtable 0xE08BEC) and CEU3CheckBox
-// (vtable 0xE08B24) implement +0x34 as Show (`+0x4F = 1`) and +0x38 as Hide
-// (`+0x4F = 0`). Calling the right virtual is important: the old code called
-// +0x38 to show, which actually hid the button, and wrote the wrong byte
-// (+0x64). The byte is still forced afterwards so a control whose virtual is a
-// no-op (Show() returns early when +0x6C is set) stays consistent.
-void SetControlVisible(void* control, bool visible) {
+// True when `control` looks like a live GUI control: readable, with a vtable
+// inside the game image whose first slot is code. It rejects the garbage EAX a
+// void getter (Show/Hide) leaves behind, so a wrong vtable slot cannot make the
+// row walk register a callback on a bogus pointer.
+bool LooksLikeGuiControl(const void* control) {
+    if (!control || !RehostReadableBytes(control, 0x58)) return false;
+    void** vtable = *reinterpret_cast<void***>(const_cast<void*>(control));
+    if (!vtable || !LooksLikeGamePointer(vtable)) return false;
+    return LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(vtable[0]));
+}
+
+// player_entry / short_player_entry are CFixedWindow objects, so the button is
+// fetched with +0x38. The other type getters are tried as a fallback in case
+// the layout of another row template differs, and +0x34 (the generic
+// create-or-find used by the native lobby code) is the last resort: it faults
+// while a row is still half-built, but FindNamedControl guards the call. Returns
+// the first control that validates and reports the slot that found it.
+void* FindRowControl(void* owner, const char* name, uint32_t* usedSlot) {
+    static const uint32_t kRowControlSlots[] = {0x38, 0x40, 0x48, 0x44, 0x3c, 0x34};
+    if (usedSlot) *usedSlot = 0;
+    if (!owner || !name) return nullptr;
+    for (size_t i = 0; i < sizeof(kRowControlSlots) / sizeof(kRowControlSlots[0]); ++i) {
+        void* control = FindNamedControl(owner, kRowControlSlots[i], name);
+        if (control && LooksLikeGuiControl(control)) {
+            if (usedSlot) *usedSlot = kRowControlSlots[i];
+            return control;
+        }
+    }
+    return nullptr;
+}
+
+// Show() or hide a GUI control. CEU3Button (vtable 0x00E08BEC) and CEU3CheckBox
+// (vtable 0x00E08B24) implement +0x34 as Show (`+0x4F = 1`) and +0x38 as Hide
+// (`+0x4F = 0`). The visible byte at +0x4F is what the render gate (0x9A3CCC)
+// reads, so it is always written. The virtual is only called for those two exact
+// vtables: any other control (or a half-built one) would run an unrelated slot
+// and, in the worst case, jump into .rdata.
+constexpr uint32_t kButtonVtableRva = 0xA08BEC;   // VA 0x00E08BEC CEU3Button
+constexpr uint32_t kCheckBoxVtableRva = 0xA08B24; // VA 0x00E08B24 CEU3CheckBox
+
+void SetControlVisibleInternal(void* control, bool visible, bool notifyParent) {
     if (!control || !RehostReadableBytes(control, kControlVisibleOffset + 4)) return;
     void** vtable = *reinterpret_cast<void***>(control);
     if (!vtable || !LooksLikeGamePointer(vtable)) return;
+    const uintptr_t vtableValue = reinterpret_cast<uintptr_t>(vtable);
+    const bool knownButton = notifyParent &&
+        (vtableValue == g_gameImageBase + kButtonVtableRva ||
+         vtableValue == g_gameImageBase + kCheckBoxVtableRva);
     const uint32_t slot = visible ? kControlShowSlot : kControlHideSlot;
-    const ShowHideControlFn change =
-        reinterpret_cast<ShowHideControlFn>(vtable[slot / sizeof(void*)]);
+    const ShowHideControlFn change = knownButton
+        ? reinterpret_cast<ShowHideControlFn>(vtable[slot / sizeof(void*)])
+        : nullptr;
     __try {
-        if (change && LooksLikeGameAddress(reinterpret_cast<uintptr_t>(change))) {
+        if (change && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(change))) {
             change(control);
         }
         *reinterpret_cast<unsigned char*>(
@@ -4371,6 +4623,45 @@ void SetControlVisible(void* control, bool visible) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         // A half-built row control: leave it alone, the next rebuild retries.
     }
+}
+
+bool SetCheckBoxCheckedInternal(void* control, bool checked) {
+    if (!control || !g_gameImageBase ||
+        !RehostReadableBytes(control, kCheckBoxCheckedOffset + sizeof(uint32_t))) {
+        return false;
+    }
+    void** vtable = *reinterpret_cast<void***>(control);
+    if (!vtable ||
+        reinterpret_cast<uintptr_t>(vtable) != g_gameImageBase + kCheckBoxVtableRva) {
+        return false;
+    }
+    using GetCheckedFn = bool (__thiscall*)(void*);
+    const GetCheckedFn getChecked = reinterpret_cast<GetCheckedFn>(
+        vtable[kCheckBoxGetCheckedSlot / sizeof(void*)]);
+    if (!getChecked || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getChecked))) {
+        return false;
+    }
+    __try {
+        const bool current = getChecked(control);
+        if (current != checked) {
+            // The native GetChecked virtual reads this state field.
+            *reinterpret_cast<unsigned char*>(
+                static_cast<char*>(control) + kCheckBoxCheckedOffset) = checked ? 1 : 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// notifyParent = false writes only the visible byte. The row kick buttons use
+// it because they are toggled from inside the engine's own row rebuild
+// (FUN_0064F850 hook): Show()/Hide() notify the parent window
+// (`[control+0xA0]->vtable[0x34]`), which re-enters the layout code while the
+// row list is being walked. The render gate (0x9A3CCC) reads +0x4F directly, so
+// the byte alone is enough to draw or hide the button.
+void SetControlVisible(void* control, bool visible) {
+    SetControlVisibleInternal(control, visible, true);
 }
 
 // True when `delegate` is already in the control's listener list. The listener
@@ -4412,7 +4703,7 @@ void RegisterGuiCallback(void* control, GuiCallbackDelegate* delegate) {
     const AddGuiListenerFn addListener = reinterpret_cast<AddGuiListenerFn>(
         listenerVtable[kControlListenerAddSlot / sizeof(void*)]);
     if (!addListener ||
-        !LooksLikeGameAddress(reinterpret_cast<uintptr_t>(addListener))) {
+        !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(addListener))) {
         return;
     }
     __try {
@@ -4726,6 +5017,158 @@ bool RehostGotoScreen(void* manager, int index) {
     return true;
 }
 
+// CMetaserverInterface (the object that owns the Host/Join button, the 0x260
+// session and the CEU3GameLauncher) is stored as `interface+8` at screen+0x14
+// by the frontend builder (FUN_0075A5xx: `mov 0x6C4(manager) -> screens[0];
+// mov metaserver+8 -> [screens[0]+0x14]`). Walk the screen array and accept the
+// first object whose vtable is exactly CMetaserverInterface, so a stale or
+// unrelated pointer can never be used.
+void* RehostMetaServer(void* manager) {
+    if (!manager || !g_gameImageBase) return nullptr;
+    void** screens = RehostScreens(manager);
+    if (!screens) screens = RehostScreensFallback(manager);
+    if (!screens) return nullptr;
+    const uintptr_t expectedVtable = g_gameImageBase + kMetaServerVtableRva;
+    for (int i = 0; i < kFrontendScreenCount; ++i) {
+        void* screen = screens[i];
+        if (!screen || !RehostReadableBytes(screen, kMetaServerInterfaceOffset + 8)) {
+            continue;
+        }
+        void* iface = *reinterpret_cast<void**>(
+            static_cast<char*>(screen) + kMetaServerInterfaceOffset);
+        if (!iface) continue;
+        void* candidate = static_cast<char*>(iface) - 8;
+        if (!RehostReadableBytes(candidate, kMetaServerHostingFlagOffset + 8)) continue;
+        void** vtable = *reinterpret_cast<void***>(candidate);
+        if (reinterpret_cast<uintptr_t>(vtable) != expectedVtable) continue;
+        return candidate;
+    }
+    return nullptr;
+}
+
+// Press the real Host button: force the dialog mode to 4 and call
+// CMetaserverInterface::vtable[0] (FUN_007A6910) with the interface in ECX,
+// exactly like the dialog's OK does. That creates the 0x260 session, sets
+// netmgr+0x130 and builds the launcher, so the lobby is populated by the engine
+// itself instead of by the plugin's manual session bridge.
+bool RehostCallMetaServerHost(void* manager) {
+    void* meta = RehostMetaServer(manager);
+    if (!meta) {
+        if (g_log) {
+            HostJoinLog("rehost: CMetaserverInterface not found; falling back to the old "
+                        "host-confirm path");
+        }
+        return false;
+    }
+    void* dialog = *reinterpret_cast<void**>(
+        static_cast<char*>(meta) + kMetaServerDialogOffset);
+    if (!dialog ||
+        !RehostReadableBytes(static_cast<char*>(dialog) + kMetaServerDialogModeOffset,
+                             sizeof(int))) {
+        if (g_log) {
+            HostJoinLog("rehost: metaserver=0x%08X but its host dialog (+0x%X) is null; "
+                        "the MP menu is not ready",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(meta)),
+                        kMetaServerDialogOffset);
+        }
+        return false;
+    }
+    void** vtable = *reinterpret_cast<void***>(meta);
+    if (!vtable) return false;
+    const HostButtonFn host = reinterpret_cast<HostButtonFn>(vtable[0]);
+    if (!host || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(host))) {
+        if (g_log) {
+            HostJoinLog("rehost: metaserver vtable[0] is not code; host button not pressed");
+        }
+        return false;
+    }
+    const int oldMode = *reinterpret_cast<int*>(
+        static_cast<char*>(dialog) + kMetaServerDialogModeOffset);
+    *reinterpret_cast<int*>(
+        static_cast<char*>(dialog) + kMetaServerDialogModeOffset) = kMetaServerHostMode;
+    bool called = false;
+    __try {
+        host(meta);
+        called = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        called = false;
+    }
+    *reinterpret_cast<int*>(
+        static_cast<char*>(dialog) + kMetaServerDialogModeOffset) = oldMode;
+    if (g_log) {
+        HostJoinLog("rehost: pressed the native Host button (metaserver=0x%08X "
+                    "dialog=0x%08X mode %d->%d) ok=%u",
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(meta)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(dialog)),
+                    oldMode, kMetaServerHostMode, called ? 1u : 0u);
+    }
+    return called;
+}
+
+// The host's 0x18D start command (session+0x1B8) is what FUN_00772300 (Play)
+// dereferences. FUN_007A86E0 builds it when the interface is not already marked
+// as hosting (+0x3C4 == 0), so clear that byte for the call, restore it and
+// verify that +0x1B8 became non-null. Everything is guarded: a half-built
+// dialog must never take the host down.
+bool RehostBuildSessionStartCommand(void* manager, void* session) {
+    if (!manager || !session || !g_gameImageBase) return false;
+    void* meta = RehostMetaServer(manager);
+    if (!meta) return false;
+    if (!RehostReadableBytes(static_cast<char*>(meta) + kMetaServerSessionOffset,
+                             sizeof(void*))) {
+        return false;
+    }
+    if (*reinterpret_cast<void**>(
+            static_cast<char*>(meta) + kMetaServerSessionOffset) != session) {
+        if (g_log) {
+            HostJoinLog("rehost: metaserver session (+0x%X) is not the lobby session; "
+                        "start command not built", kMetaServerSessionOffset);
+        }
+        return false;
+    }
+    void* control = *reinterpret_cast<void**>(
+        static_cast<char*>(meta) + kMetaServerControlOffset);
+    void* sessionOwner = *reinterpret_cast<void**>(
+        static_cast<char*>(session) + 0x38);
+    if (!control || !sessionOwner ||
+        !RehostReadableBytes(control, 8) ||
+        !RehostReadableBytes(sessionOwner, 8)) {
+        if (g_log) {
+            HostJoinLog("rehost: metaserver start needs its dialog control (+0x%X) and "
+                        "the session owner (+0x38); both must be live",
+                        kMetaServerControlOffset);
+        }
+        return false;
+    }
+    const StartCommandFn build = reinterpret_cast<StartCommandFn>(
+        g_gameImageBase + kMetaServerStartRva);
+    if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(build))) return false;
+    unsigned char* hosting = reinterpret_cast<unsigned char*>(
+        static_cast<char*>(meta) + kMetaServerHostingFlagOffset);
+    const unsigned char oldHosting = *hosting;
+    *hosting = 0;
+    bool called = false;
+    __try {
+        build(meta, meta);
+        called = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        called = false;
+    }
+    *hosting = oldHosting;
+    void* command = nullptr;
+    if (RehostReadableBytes(static_cast<char*>(session) + kSessionStartCommandOffset,
+                            sizeof(void*))) {
+        command = *reinterpret_cast<void**>(
+            static_cast<char*>(session) + kSessionStartCommandOffset);
+    }
+    if (g_log) {
+        HostJoinLog("rehost: native start-command builder ok=%u session+0x%X=0x%08X",
+                    called ? 1u : 0u, kSessionStartCommandOffset,
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(command)));
+    }
+    return command != nullptr;
+}
+
 // The lobby screen is CGameSetup; +0x04 is its owner (the CFrontEnd manager),
 // set by the constructor. The manager's vtable+0x100 is the netmgr getter
 // (FUN_007549F0 -> [manager+0x1E8]).
@@ -4901,76 +5344,175 @@ bool RehostFileExists(const char* path) {
            !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-// V2Mod_Init runs before the startup save scan, so seed save games/r.v2 with
-// the newest existing save to make sure the lobby list contains a selectable
-// item; the host overwrites the file when it presses Rehost.
+// The active mod directory as CSettings stores it ("Performance +", not
+// "mod/Performance +"). Empty when no mod is active. FUN_0040B410 returns a copy
+// of exactly this string.
+const char* ActiveModDirectory() {
+    if (!g_gameImageBase) return nullptr;
+    void* settings = *reinterpret_cast<void**>(g_gameImageBase + kSettingsGlobalRva);
+    if (!settings ||
+        !RehostReadableBytes(settings,
+                             kSettingsModDirOffset + sizeof(LegacyEngineString))) {
+        return nullptr;
+    }
+    const LegacyEngineString* stored = reinterpret_cast<const LegacyEngineString*>(
+        static_cast<const char*>(settings) + kSettingsModDirOffset);
+    const char* text = nullptr;
+    __try {
+        text = RehostLegacyStringText(stored);
+        if (text && !RehostReadableBytes(text, 1)) text = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        text = nullptr;
+    }
+    return (text && text[0]) ? text : nullptr;
+}
+
+// Build the path the engine itself uses for saves. FUN_00675870 (save) and
+// FillSaveList (0x76C0A0) both produce "mod/<moddir>/save games/" while a mod is
+// active and "save games/" otherwise, so the rehost must follow the same rule or
+// it writes the save where the game never looks for it.
+void ResolveRehostSavePath() {
+    char folder[MAX_PATH] = {};
+    const char* modDir = ActiveModDirectory();
+    if (modDir && modDir[0]) {
+        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "mod/%s/save games", modDir);
+    } else if (g_modFolderPath[0]) {
+        size_t length = strlen(g_modFolderPath);
+        while (length > 0 &&
+               (g_modFolderPath[length - 1] == '\\' || g_modFolderPath[length - 1] == '/')) {
+            --length;
+        }
+        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%.*s/save games",
+                    static_cast<int>(length), g_modFolderPath);
+    } else {
+        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "save games");
+    }
+    _snprintf_s(g_rehostSavePath, sizeof(g_rehostSavePath), _TRUNCATE,
+                "%s/%s", folder, kRehostSaveName);
+    _snprintf_s(g_rehostSaveName, sizeof(g_rehostSaveName), _TRUNCATE,
+                "%s", kRehostSaveName);
+}
+
+// Copy the newest *.v2 in `directory` to the rehost path. `r.v2` itself is
+// ignored so a stale seed from a previous run does not win.
+bool RehostSeedFromDirectory(const char* directory) {
+    if (!directory || !directory[0]) return false;
+    char pattern[MAX_PATH] = {};
+    _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*.v2", directory);
+    WIN32_FIND_DATAA data = {};
+    HANDLE find = FindFirstFileA(pattern, &data);
+    if (find == INVALID_HANDLE_VALUE) return false;
+    char newest[MAX_PATH] = {};
+    uint64_t newestTime = 0;
+    do {
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (_stricmp(data.cFileName, kRehostSaveName) == 0) continue;
+        const uint64_t stamp =
+            (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+            data.ftLastWriteTime.dwLowDateTime;
+        if (stamp >= newestTime) {
+            newestTime = stamp;
+            _snprintf_s(newest, sizeof(newest), _TRUNCATE, "%s\\%s",
+                        directory, data.cFileName);
+        }
+    } while (FindNextFileA(find, &data));
+    FindClose(find);
+    if (!newest[0]) return false;
+    if (!CopyFileA(newest, g_rehostSavePath, TRUE)) return false;
+    if (g_log) {
+        HostJoinLog("auto_rehost: copied '%s' to '%s' so the startup save scan lists it",
+              newest, g_rehostSavePath);
+    }
+    return true;
+}
+
+// V2Mod_Init runs before the startup save scan, so seed the rehost save with the
+// newest existing save to make sure the lobby list contains a selectable item;
+// the host overwrites the file when it presses Rehost. The mod's own save folder
+// is searched first because that is where the engine keeps its saves.
 void PrepareRehostSaveCopy() {
     if (!g_autoRehost) return;
+    ResolveRehostSavePath();
+    char saveDir[MAX_PATH] = {};
+    _snprintf_s(saveDir, sizeof(saveDir), _TRUNCATE, "%s", g_rehostSavePath);
+    char* slash = strrchr(saveDir, '/');
+    if (!slash) slash = strrchr(saveDir, '\\');
+    if (slash) *slash = '\0';
+    if (saveDir[0]) CreateDirectoryA(saveDir, nullptr);
+    if (RehostFileExists(g_rehostSavePath)) {
+        if (g_log) {
+            HostJoinLog("auto_rehost: '%s' already exists; the host overwrites it on Rehost",
+                  g_rehostSavePath);
+        }
+        return;
+    }
+    const char* modDir = ActiveModDirectory();
+    if (g_log) {
+        HostJoinLog("auto_rehost: active mod='%s' api modFolder='%s' save path='%s'",
+              modDir ? modDir : "", g_modFolderPath, g_rehostSavePath);
+    }
+    if (RehostSeedFromDirectory(saveDir)) return;
+    if (_stricmp(saveDir, "save games") != 0 &&
+        RehostSeedFromDirectory("save games")) {
+        return;
+    }
     char exePath[MAX_PATH] = {};
     char exeSaveDir[MAX_PATH] = {};
-    const char* directories[2] = { "save games", nullptr };
+    char exeModPattern[MAX_PATH] = {};
     if (GetModuleFileNameA(nullptr, exePath, MAX_PATH)) {
-        char* slash = strrchr(exePath, '\\');
-        if (!slash) slash = strrchr(exePath, '/');
-        if (slash) {
-            *slash = '\0';
+        char* exeSlash = strrchr(exePath, '\\');
+        if (!exeSlash) exeSlash = strrchr(exePath, '/');
+        if (exeSlash) {
+            *exeSlash = '\0';
             _snprintf_s(exeSaveDir, sizeof(exeSaveDir), _TRUNCATE,
                         "%s\\save games", exePath);
-            directories[1] = exeSaveDir;
+            _snprintf_s(exeModPattern, sizeof(exeModPattern), _TRUNCATE,
+                        "%s\\mod\\*", exePath);
+            if (RehostSeedFromDirectory(exeSaveDir)) return;
         }
     }
-    for (int i = 0; i < 2; ++i) {
-        if (!directories[i]) continue;
-        char target[MAX_PATH] = {};
-        _snprintf_s(target, sizeof(target), _TRUNCATE, "%s\\r.v2", directories[i]);
-        if (RehostFileExists(target)) {
-            if (g_log) {
-                HostJoinLog("auto_rehost: '%s' already exists; the host overwrites it on Rehost",
-                      target);
-            }
-            return;
-        }
-        char pattern[MAX_PATH] = {};
-        _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*.v2", directories[i]);
+    // Last resort: every installed mod's save folder. The launcher may be
+    // started from a different working directory than the exe, so both roots are
+    // scanned.
+    const char* modRoots[2] = { "mod\\*", exeModPattern };
+    for (int r = 0; r < 2; ++r) {
+        if (!modRoots[r] || !modRoots[r][0]) continue;
         WIN32_FIND_DATAA data = {};
-        HANDLE find = FindFirstFileA(pattern, &data);
+        HANDLE find = FindFirstFileA(modRoots[r], &data);
         if (find == INVALID_HANDLE_VALUE) continue;
-        char newest[MAX_PATH] = {};
-        uint64_t newestTime = 0;
         do {
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            if (_stricmp(data.cFileName, "r.v2") == 0) continue;
-            const uint64_t stamp =
-                (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
-                data.ftLastWriteTime.dwLowDateTime;
-            if (stamp >= newestTime) {
-                newestTime = stamp;
-                _snprintf_s(newest, sizeof(newest), _TRUNCATE, "%s\\%s",
-                            directories[i], data.cFileName);
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (data.cFileName[0] == '.') continue;
+            char folder[MAX_PATH] = {};
+            const char* prefix = (r == 0) ? "mod" : "";
+            if (prefix[0]) {
+                _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%s\\%s\\save games",
+                            prefix, data.cFileName);
+            } else {
+                char* exeSlash = strrchr(exeModPattern, '\\');
+                if (exeSlash) *exeSlash = '\0';
+                _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%s\\%s\\save games",
+                            exeModPattern, data.cFileName);
+            }
+            if (RehostSeedFromDirectory(folder)) {
+                FindClose(find);
+                return;
             }
         } while (FindNextFileA(find, &data));
         FindClose(find);
-        if (newest[0] && CopyFileA(newest, target, TRUE)) {
-            if (g_log) {
-                HostJoinLog("auto_rehost: copied '%s' to '%s' so the startup save scan lists it",
-                      newest, target);
-            }
-            return;
-        }
     }
     if (g_log) {
         HostJoinLog("auto_rehost: no .v2 save found to seed '%s'; save once before rehosting",
-              kRehostSavePath);
+              g_rehostSavePath);
     }
 }
 
 // The lobby activation (FUN_0076B4B0) copies netmgr+0x130 into lobby+0x5C0 and
-// does not check it for null. Rehost calls the host dialog handlers directly,
-// which sets netmgr+0x12C through CFrontEnd::SetSession but never netmgr+0x130
-// (only the MP frontend's Host button does), so the lobby ended up with a null
-// session and the state machine stalled at host:wait-lobby. Bridge the two
-// fields, write the save path the activation sends to the clients, and re-run
-// the activation. If the activation still leaves it null, set it directly.
+// does not check it for null. Pressing the real Host button (mode 4) sets
+// netmgr+0x130 to the 0x260 session, so the lobby is populated by the engine.
+// Only when that field is still null does the plugin copy the session from
+// netmgr+0x12C, and the save path is always written before the activation so
+// the host and the clients agree on the file.
 bool RehostPrepareLobbySession(void* lobby) {
     if (!lobby || !g_gameImageBase) return false;
     if (!RehostReadableBytes(lobby, kLobbySessionOffset + sizeof(void*))) return false;
@@ -5005,12 +5547,13 @@ bool RehostPrepareLobbySession(void* lobby) {
                         static_cast<unsigned>(reinterpret_cast<uintptr_t>(netSession)));
         }
     }
-    RehostSetString(netmgr, kNetMgrSavePathOffset, kRehostSavePath);
-    RehostSetString(netmgr, kNetMgrSaveNameOffset, "r.v2");
+    ResolveRehostSavePath();
+    RehostSetString(netmgr, kNetMgrSavePathOffset, g_rehostSavePath);
+    RehostSetString(netmgr, kNetMgrSaveNameOffset, g_rehostSaveName);
     if (lobbySession) return true;
-    if (!netSession) {
+    if (!netLobbySession) {
         if (g_log) {
-            HostJoinLog("rehost: no session in netmgr+0x12C; the lobby cannot start");
+            HostJoinLog("rehost: netmgr+0x130 is still null; the lobby cannot start");
         }
         return false;
     }
@@ -5025,14 +5568,15 @@ bool RehostPrepareLobbySession(void* lobby) {
     lobbySession = *reinterpret_cast<void**>(
         static_cast<char*>(lobby) + kLobbySessionOffset);
     if (!lobbySession) {
-        // The lobby only checks this pointer for null and then uses the
-        // session's +0x1B8 and +0x38, which the SetSession object has.
+        // +0x130 is the 0x260 session the host flow created; +0x12C is the
+        // CFrontEnd::SetSession object and does not own +0x1B8/+0x38, so it is
+        // never used as the lobby session.
         *reinterpret_cast<void**>(
-            static_cast<char*>(lobby) + kLobbySessionOffset) = netSession;
-        lobbySession = netSession;
+            static_cast<char*>(lobby) + kLobbySessionOffset) = netLobbySession;
+        lobbySession = netLobbySession;
         if (g_log) {
-            HostJoinLog("rehost: forced lobby+0x5C0 = netmgr+0x12C=0x%08X",
-                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(netSession)));
+            HostJoinLog("rehost: forced lobby+0x5C0 = netmgr+0x130=0x%08X",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(netLobbySession)));
         }
     }
     return lobbySession != nullptr;
@@ -5125,11 +5669,20 @@ void RehostTickFrontend(void* manager) {
         if (screens && index == static_cast<int>(kMpFrontendScreen)) {
             void* menu = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
             if (menu) {
-                if (!RehostCallMenuAction(g_gameImageBase + kMpHostPrepareRva, menu)) {
+                // The real Host button (CMetaserverInterface::vtable[0], mode 4)
+                // creates the session, netmgr+0x130 and the launcher exactly like
+                // the vanilla dialog OK. FUN_00764B30/FUN_00767C30 are dead code
+                // in 3.05, so they are only a fallback.
+                if (RehostCallMetaServerHost(manager)) {
+                    InterlockedExchange(&g_rehostNativeHostPressed, 1);
+                    RehostSetStage(kRehostHostWaitLobby,
+                                   "native host button pressed; waiting for the lobby");
+                } else if (!RehostCallMenuAction(g_gameImageBase + kMpHostPrepareRva, menu)) {
                     RehostFinish("host prepare handler faulted");
                     break;
+                } else {
+                    RehostSetStage(kRehostHostWaitDialog, "host dialog prepared");
                 }
-                RehostSetStage(kRehostHostWaitDialog, "host dialog prepared");
             }
         }
         break;
@@ -5157,25 +5710,68 @@ void RehostTickFrontend(void* manager) {
                     HostJoinLog("rehost: host lobby ready; starting the game in %u ms",
                           g_rehostHostLobbyWaitMs);
                 }
+            } else if (InterlockedIncrement(&g_rehostLobbySessionLogged) == 1 && g_log) {
+                HostJoinLog("rehost: the lobby is open but its session is not ready yet; "
+                            "retrying every frame");
+            }
+        } else if (screens && (now - g_rehostStageTick) >= kRehostLobbyNavFallbackMs) {
+            // The native chain (Host button -> launcher -> FUN_007A73B0) normally
+            // opens the lobby by itself. When it does not, navigate directly so
+            // the state machine does not stall on the multiplayer menu.
+            if (g_log && InterlockedIncrement(&g_rehostLobbyNavLogged) == 1) {
+                HostJoinLog("rehost: the game stayed on screen %d after the host button; "
+                            "opening the lobby directly", index);
+            }
+            if (!RehostGotoScreen(manager, static_cast<int>(kLobbyScreen))) {
+                RehostFinish("cannot open the lobby after hosting");
             }
         }
         break;
     case kRehostHostWaitClients:
         if ((now - g_rehostStageTick) >= g_rehostHostLobbyWaitMs) {
             void* lobby = RehostGetScreen(manager, static_cast<int>(kLobbyScreen));
-            if (lobby && *reinterpret_cast<void**>(
-                    static_cast<char*>(lobby) + kLobbySessionOffset)) {
-                // The save's draw counter is not part of the save; realign the generator from the
-                // host's vector on the first comparison so the reloaded game starts in sync.
-                cp::features::request_sync_realign();
-                if (!RehostCallLobbyPlay(g_gameImageBase + kLobbyPlayRva, lobby)) {
-                    RehostFinish("play handler faulted");
-                    break;
-                }
-                RehostFinish("host started the game");
-            } else {
+            void* session = lobby
+                ? *reinterpret_cast<void**>(static_cast<char*>(lobby) + kLobbySessionOffset)
+                : nullptr;
+            if (!lobby || !session) {
                 RehostFinish("lobby disappeared before the host could play");
+                break;
             }
+            // FUN_00772300 dereferences [[lobby+0x5C0]+0x1B8] without a null
+            // check. A null +0x1B8 was the "play handler faulted" crash, so the
+            // command is built first and Play is never called without it.
+            void* command = RehostReadableBytes(
+                    static_cast<char*>(session) + kSessionStartCommandOffset, sizeof(void*))
+                ? *reinterpret_cast<void**>(
+                      static_cast<char*>(session) + kSessionStartCommandOffset)
+                : nullptr;
+            if (!command) {
+                RehostBuildSessionStartCommand(manager, session);
+                command = RehostReadableBytes(
+                        static_cast<char*>(session) + kSessionStartCommandOffset,
+                        sizeof(void*))
+                    ? *reinterpret_cast<void**>(
+                          static_cast<char*>(session) + kSessionStartCommandOffset)
+                    : nullptr;
+            }
+            if (!command) {
+                // Stay in the lobby instead of crashing. The native play button
+                // remains usable and the tick retries on the next frame.
+                if (InterlockedIncrement(&g_rehostPlayMissingLogged) == 1 && g_log) {
+                    HostJoinLog("rehost: session+0x%X is null, so Play is not called; the host "
+                                "stays in the lobby (press Start once). Retrying each frame",
+                                kSessionStartCommandOffset);
+                }
+                break;
+            }
+            // The save's draw counter is not part of the save; realign the generator from the
+            // host's vector on the first comparison so the reloaded game starts in sync.
+            cp::features::request_sync_realign();
+            if (!RehostCallLobbyPlay(g_gameImageBase + kLobbyPlayRva, lobby)) {
+                RehostFinish("play handler faulted");
+                break;
+            }
+            RehostFinish("host started the game");
         }
         break;
     case kRehostClientDelay:
@@ -5424,14 +6020,1832 @@ void __fastcall v2dll_MainMenuUpdateHook(void* self, void* edx, int arg) {
     RehostFinish("landed on the single-player main menu");
 }
 
+// ---------------------------------------------------------------------------
+// lan_scan: UDP discovery for Radmin/Hamachi lobbies.
+//
+// The vanilla Scan button only asks the metaserver, so direct IP play over
+// Radmin/Hamachi cannot list games. The host in the lobby broadcasts a beacon
+// with its player/game/checksum/mod; clients on the multiplayer frontend send
+// a query and collect the answers. The results are inserted as native
+// CSessionConfiguration entries into CMultiplayerMenuView+0x374 right after the
+// engine's own merge, so the normal refresh builds the listbox items and the
+// normal Join path connects to the address/port in the entry.
+// ---------------------------------------------------------------------------
+
+// Defined with the kick code below; reused here to read the local player name.
+void CopyPlayerNameForKick(const void* player, char* out, size_t outSize,
+                           uint32_t* outLength);
+
+constexpr int kLanMaxEntries = 32;
+constexpr int kLanMaxBroadcasts = 32;
+
+struct LanScanEntry {
+    char instance[48];
+    char player[64];
+    char game[128];
+    char checksum[16];
+    char mod[128];
+    char ip[64];
+    uint16_t port;
+    uint32_t passwordHash;  // 0 = no password
+    DWORD lastSeen;
+};
+
+LanScanEntry g_lanScanEntries[kLanMaxEntries] = {};
+int g_lanScanEntryCount = 0;
+SOCKET g_lanScanSocket = INVALID_SOCKET;
+bool g_lanScanWsaStarted = false;
+bool g_lanScanSocketLogged = false;
+bool g_lanScanSocketFailureLogged = false;
+bool g_lanScanFaultLogged = false;
+DWORD g_lanScanLastSocketAttempt = 0;
+DWORD g_lanScanLastQuery = 0;
+DWORD g_lanScanLastBeacon = 0;
+char g_lanHostPassword[128] = {};
+bool g_lanHostPasswordReady = false;
+bool g_lanHostDialogWasVisible = false;
+bool g_lanHostPasswordFieldLoggedMissing = false;
+bool g_lanHostPasswordCheckLoggedFailure = false;
+char g_lanScanInstance[48] = {};
+// Set when the last discovered session expires so the next menu refresh rebuilds
+// the engine list once and removes the stale row even if the host stopped
+// hosting without the user pressing Scan.
+bool g_lanScanForceMerge = false;
+
+// The multiplayer frontend manager is captured every frame. The join gate and
+// the beacon need it to reach the metaserver interface without relying on the
+// register state of the engine callback that happens to be running.
+void* g_frontendManager = nullptr;
+// Join prompt state. `g_joinPromptHash` is the beacon hash of the row the user
+// clicked; `g_joinPromptView` is the CMultiplayerMenuView to join once the
+// password matches.
+uint32_t g_joinPromptHash = 0;
+void* g_joinPromptView = nullptr;
+bool g_joinPromptActive = false;
+bool g_joinPromptError = false;
+unsigned char* g_joinTrampoline = nullptr;
+unsigned char* g_joinConfirmTrampoline = nullptr;
+unsigned char* g_directJoinTrampoline = nullptr;
+bool g_joinPromptDirect = false;
+char g_joinPromptIp[64] = {};
+uint16_t g_joinPromptPort = 0;
+bool g_directProbePending = false;
+void* g_directProbeView = nullptr;
+char g_directProbeIp[64] = {};
+DWORD g_directProbeStarted = 0;
+DWORD g_directProbeSent = 0;
+using JoinHandlerFn = void (__fastcall*)(void*);
+using JoinConfirmFn = void (__fastcall*)(void*);
+
+constexpr int kLanMaxDirectServers = 8;
+struct LanScanDirectServer {
+    char host[128];
+    uint16_t port;
+    uint32_t address;  // network byte order, 0 = not resolved
+    bool resolved;
+};
+LanScanDirectServer g_lanDirectServers[kLanMaxDirectServers] = {};
+int g_lanDirectServerCount = 0;
+bool g_lanDirectLoaded = false;
+DWORD g_lanDirectLastResolve = 0;
+
+extern "C" {
+volatile LONG g_v2dllLanEntryCount = 0;
+volatile LONG g_v2dllLanBranchTake = 0;
+uintptr_t g_v2dllLanNotActive = 0;
+uintptr_t g_v2dllLanMergeOriginal = 0;
+void __cdecl v2dll_MpMergeInsert(void* list);
+}
+
+void LanScanEnsureInstance() {
+    if (g_lanScanInstance[0]) return;
+    _snprintf_s(g_lanScanInstance, sizeof(g_lanScanInstance), _TRUNCATE, "%08lX-%08lX",
+                static_cast<unsigned long>(GetTickCount()),
+                static_cast<unsigned long>(GetCurrentProcessId()));
+}
+
+void LanScanCopyField(char* out, size_t outSize, const char* in) {
+    if (!out || outSize == 0) return;
+    size_t length = 0;
+    for (size_t i = 0; in && in[i] && length + 1 < outSize; ++i) {
+        unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c < 0x20 || c == 0x7F) c = ' ';
+        out[length++] = static_cast<char>(c);
+    }
+    while (length > 0 && out[length - 1] == ' ') --length;
+    out[length] = '\0';
+    size_t start = 0;
+    while (out[start] == ' ') ++start;
+    if (start > 0 && out[start]) {
+        memmove(out, out + start, length - start + 1);
+    } else if (start > 0) {
+        out[0] = '\0';
+    }
+}
+
+bool LanScanEnsureSocket() {
+    if (g_lanScanSocket != INVALID_SOCKET) return true;
+    const DWORD now = GetTickCount();
+    if (g_lanScanLastSocketAttempt &&
+        now - g_lanScanLastSocketAttempt < 5000) {
+        return false;
+    }
+    g_lanScanLastSocketAttempt = now;
+    if (!g_lanScanWsaStarted) {
+        WSADATA data = {};
+        const int error = WSAStartup(MAKEWORD(2, 2), &data);
+        if (error != 0) {
+            if (!g_lanScanSocketFailureLogged) {
+                g_lanScanSocketFailureLogged = true;
+                HostJoinLog("lan_scan: Winsock startup failed (%d); discovery stays "
+                            "disabled and the game continues normally", error);
+            }
+            return false;
+        }
+        g_lanScanWsaStarted = true;
+    }
+    const SOCKET socketHandle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socketHandle == INVALID_SOCKET) {
+        if (!g_lanScanSocketFailureLogged) {
+            g_lanScanSocketFailureLogged = true;
+            HostJoinLog("lan_scan: UDP socket creation failed (%d); discovery stays "
+                        "disabled and the game continues normally", WSAGetLastError());
+        }
+        return false;
+    }
+    BOOL enabled = TRUE;
+    setsockopt(socketHandle, SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&enabled),
+               static_cast<int>(sizeof(enabled)));
+    setsockopt(socketHandle, SOL_SOCKET, SO_BROADCAST,
+               reinterpret_cast<const char*>(&enabled),
+               static_cast<int>(sizeof(enabled)));
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(static_cast<u_short>(g_lanScanPort));
+    if (bind(socketHandle, reinterpret_cast<const sockaddr*>(&address),
+             static_cast<int>(sizeof(address))) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(socketHandle);
+        if (!g_lanScanSocketFailureLogged) {
+            g_lanScanSocketFailureLogged = true;
+            HostJoinLog("lan_scan: UDP %u bind failed (%d); discovery stays disabled "
+                        "and the game continues normally",
+                        static_cast<unsigned>(g_lanScanPort), error);
+        }
+        return false;
+    }
+    u_long nonBlocking = 1;
+    if (ioctlsocket(socketHandle, FIONBIO, &nonBlocking) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(socketHandle);
+        HostJoinLog("lan_scan: nonblocking socket setup failed (%d); discovery skipped", error);
+        return false;
+    }
+    g_lanScanSocket = socketHandle;
+    if (!g_lanScanSocketLogged) {
+        g_lanScanSocketLogged = true;
+        HostJoinLog("lan_scan: discovery socket bound to UDP %u; broadcasting on every "
+                    "local subnet so Radmin/Hamachi adapters are covered",
+                    static_cast<unsigned>(g_lanScanPort));
+    }
+    return true;
+}
+
+void LanScanAddBroadcast(uint32_t* list, int* count, uint32_t address) {
+    for (int i = 0; i < *count; ++i) {
+        if (list[i] == address) return;
+    }
+    if (*count < kLanMaxBroadcasts) list[(*count)++] = address;
+}
+
+void LanScanCollectBroadcasts(uint32_t* list, int* count) {
+    *count = 0;
+    LanScanAddBroadcast(list, count, htonl(INADDR_BROADCAST));
+    LanScanAddBroadcast(list, count, htonl(INADDR_LOOPBACK));
+    ULONG size = 16 * 1024;
+    PIP_ADAPTER_ADDRESSES addresses =
+        reinterpret_cast<PIP_ADAPTER_ADDRESSES>(malloc(size));
+    if (!addresses) return;
+    ULONG result = GetAdaptersAddresses(
+        AF_INET,
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+        nullptr, addresses, &size);
+    if (result == ERROR_BUFFER_OVERFLOW) {
+        free(addresses);
+        addresses = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(malloc(size));
+        if (!addresses) return;
+        result = GetAdaptersAddresses(
+            AF_INET,
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            nullptr, addresses, &size);
+    }
+    if (result == NO_ERROR) {
+        for (PIP_ADAPTER_ADDRESSES adapter = addresses; adapter;
+             adapter = adapter->Next) {
+            if (adapter->OperStatus != IfOperStatusUp) continue;
+            for (PIP_ADAPTER_UNICAST_ADDRESS unicast = adapter->FirstUnicastAddress;
+                 unicast; unicast = unicast->Next) {
+                if (!unicast->Address.lpSockaddr ||
+                    unicast->Address.lpSockaddr->sa_family != AF_INET) {
+                    continue;
+                }
+                const sockaddr_in* ipv4 = reinterpret_cast<const sockaddr_in*>(
+                    unicast->Address.lpSockaddr);
+                const uint32_t host =
+                    static_cast<uint32_t>(ntohl(ipv4->sin_addr.s_addr));
+                ULONG prefix = unicast->OnLinkPrefixLength;
+                if (prefix == 0 || prefix >= 31) continue;
+                const uint32_t mask = (prefix == 0)
+                    ? 0u
+                    : (0xFFFFFFFFu << (32 - prefix));
+                const uint32_t broadcast = (host & mask) | ~mask;
+                if (broadcast != 0 && broadcast != 0xFFFFFFFFu) {
+                    LanScanAddBroadcast(list, count, htonl(broadcast));
+                }
+            }
+        }
+    }
+    free(addresses);
+}
+
+void LanScanSendPacket(const char* message, int length, const sockaddr_in* destination) {
+    if (g_lanScanSocket == INVALID_SOCKET || !message || length <= 0) return;
+    if (destination) {
+        sendto(g_lanScanSocket, message, length, 0,
+               reinterpret_cast<const sockaddr*>(destination),
+               static_cast<int>(sizeof(*destination)));
+        return;
+    }
+    uint32_t broadcasts[kLanMaxBroadcasts] = {};
+    int count = 0;
+    LanScanCollectBroadcasts(broadcasts, &count);
+    for (int i = 0; i < count; ++i) {
+        sockaddr_in address = {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = broadcasts[i];
+        address.sin_port = htons(static_cast<u_short>(g_lanScanPort));
+        sendto(g_lanScanSocket, message, length, 0,
+               reinterpret_cast<const sockaddr*>(&address),
+               static_cast<int>(sizeof(address)));
+    }
+}
+
+void LanScanSendQuery() {
+    char message[160] = {};
+    const int length = _snprintf_s(message, sizeof(message), _TRUNCATE,
+                                   "V2DLLSCAN\037Q\037%s\n", g_lanScanInstance);
+    if (length > 0) LanScanSendPacket(message, length, nullptr);
+}
+
+// Create v2dll_direct.ini next to the plugin INI the first time lan_scan runs.
+// The example is active but harmless: if the host does not answer the unicast
+// query, nothing is added to the list.
+void LanScanEnsureDirectIni() {
+    if (!g_directIniPath[0]) return;
+    if (GetFileAttributesA(g_directIniPath) != INVALID_FILE_ATTRIBUTES) return;
+    HANDLE file = CreateFileA(g_directIniPath, GENERIC_WRITE, FILE_SHARE_READ,
+                              nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    static const char kDefaultDirectIni[] =
+        "; Direct hosts probed by lan_scan.\r\n"
+        "; One per line or comma separated. Use host or host:port.\r\n"
+        "; The port defaults to lan_scan_port (1639).\r\n"
+        "; A host only appears in the list when it answers with a beacon.\r\n"
+        "[Direct]\r\n"
+        "servers=victoria2.ddns.net\r\n";
+    DWORD written = 0;
+    WriteFile(file, kDefaultDirectIni,
+              static_cast<DWORD>(strlen(kDefaultDirectIni)), &written, nullptr);
+    CloseHandle(file);
+    HostJoinLog("lan_scan: created direct-host list '%s'", g_directIniPath);
+}
+
+void LanScanAddDirectServer(const char* text) {
+    if (!text || g_lanDirectServerCount >= kLanMaxDirectServers) return;
+    char item[160] = {};
+    if (strncpy_s(item, sizeof(item), text, _TRUNCATE) != 0) return;
+    char* start = item;
+    while (*start == ' ' || *start == '\t') ++start;
+    char* end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' ||
+                           end[-1] == '\r' || end[-1] == '\n')) {
+        --end;
+    }
+    *end = '\0';
+    if (!start[0] || start[0] == ';' || start[0] == '#') return;
+    uint16_t port = static_cast<uint16_t>(g_lanScanPort);
+    char* colon = strrchr(start, ':');
+    if (colon) {
+        const int parsed = atoi(colon + 1);
+        if (parsed > 0 && parsed <= 65535) {
+            port = static_cast<uint16_t>(parsed);
+            *colon = '\0';
+        }
+    }
+    if (!start[0]) return;
+    for (int i = 0; i < g_lanDirectServerCount; ++i) {
+        if (g_lanDirectServers[i].port == port &&
+            _stricmp(g_lanDirectServers[i].host, start) == 0) {
+            return;
+        }
+    }
+    LanScanDirectServer& server = g_lanDirectServers[g_lanDirectServerCount++];
+    strncpy_s(server.host, sizeof(server.host), start, _TRUNCATE);
+    server.port = port;
+    server.address = 0;
+    server.resolved = false;
+}
+
+void LanScanLoadDirectServers() {
+    if (g_lanDirectLoaded) return;
+    g_lanDirectLoaded = true;
+    g_lanDirectServerCount = 0;
+    if (!g_directIniPath[0]) return;
+    LanScanEnsureDirectIni();
+
+    char value[1024] = {};
+    GetPrivateProfileStringA("Direct", "servers", "", value, sizeof(value),
+                             g_directIniPath);
+    char* cursor = value;
+    while (*cursor) {
+        while (*cursor == ',' || *cursor == ';' || *cursor == ' ' ||
+               *cursor == '\t' || *cursor == '\r' || *cursor == '\n') {
+            ++cursor;
+        }
+        if (!*cursor) break;
+        char* start = cursor;
+        while (*cursor && *cursor != ',' && *cursor != ';' && *cursor != ' ' &&
+               *cursor != '\t' && *cursor != '\r' && *cursor != '\n') {
+            ++cursor;
+        }
+        char token[160] = {};
+        const size_t length = static_cast<size_t>(cursor - start);
+        if (length > 0 && length < sizeof(token)) {
+            memcpy(token, start, length);
+            token[length] = '\0';
+            LanScanAddDirectServer(token);
+        }
+        if (!*cursor) break;
+        ++cursor;
+    }
+    for (int i = 1; i <= kLanMaxDirectServers; ++i) {
+        char key[16] = {};
+        _snprintf_s(key, sizeof(key), _TRUNCATE, "server%d", i);
+        char item[160] = {};
+        if (GetPrivateProfileStringA("Direct", key, "", item, sizeof(item),
+                                     g_directIniPath) > 0) {
+            LanScanAddDirectServer(item);
+        }
+    }
+    HostJoinLog("lan_scan: %d direct host(s) from '%s'",
+                g_lanDirectServerCount, g_directIniPath);
+}
+
+void LanScanResolveDirectServers(DWORD now, bool force) {
+    if (g_lanDirectServerCount <= 0) return;
+    if (!force && g_lanDirectLastResolve != 0 &&
+        (now - g_lanDirectLastResolve) < 60000) {
+        return;
+    }
+    g_lanDirectLastResolve = now ? now : 1;
+    for (int i = 0; i < g_lanDirectServerCount; ++i) {
+        LanScanDirectServer& server = g_lanDirectServers[i];
+        server.address = 0;
+        server.resolved = false;
+        sockaddr_in parsed = {};
+        if (InetPtonA(AF_INET, server.host, &parsed.sin_addr) == 1) {
+            server.address = parsed.sin_addr.s_addr;
+            server.resolved = true;
+            continue;
+        }
+        addrinfo hints = {};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* result = nullptr;
+        if (getaddrinfo(server.host, nullptr, &hints, &result) == 0 && result) {
+            for (addrinfo* entry = result; entry; entry = entry->ai_next) {
+                if (entry->ai_family == AF_INET && entry->ai_addr) {
+                    server.address = reinterpret_cast<const sockaddr_in*>(
+                        entry->ai_addr)->sin_addr.s_addr;
+                    server.resolved = server.address != 0;
+                    if (server.resolved) break;
+                }
+            }
+            freeaddrinfo(result);
+        }
+    }
+}
+
+void LanScanSendDirectQueries(DWORD now) {
+    LanScanLoadDirectServers();
+    if (g_lanDirectServerCount <= 0) return;
+    LanScanResolveDirectServers(now, false);
+    char message[160] = {};
+    const int length = _snprintf_s(message, sizeof(message), _TRUNCATE,
+                                   "V2DLLSCAN\037Q\037%s\n", g_lanScanInstance);
+    if (length <= 0) return;
+    for (int i = 0; i < g_lanDirectServerCount; ++i) {
+        const LanScanDirectServer& server = g_lanDirectServers[i];
+        if (!server.resolved || server.address == 0) continue;
+        sockaddr_in destination = {};
+        destination.sin_family = AF_INET;
+        destination.sin_addr.s_addr = server.address;
+        destination.sin_port = htons(server.port);
+        LanScanSendPacket(message, length, &destination);
+    }
+}
+
+// Copy a legacy engine string for the LAN beacon. The host starts beaconing as
+// soon as it enters the lobby, and at that point the engine object can still
+// hold a heap pointer from a previous session. RehostReadableBytes only checks
+// the struct itself, not the heap buffer, so a stale pointer used to reach
+// strncpy_s and crash the host with stable_checksum=0. The whole read is under
+// SEH and only short printable text is accepted; anything else is rejected so
+// the caller can fall back to a safe placeholder.
+bool LanScanCopyLegacyString(const LegacyEngineString* value, char* out,
+                             size_t outSize, size_t maxLength) {
+    if (!value || !out || outSize < 2) return false;
+    out[0] = '\0';
+    if (maxLength == 0 || maxLength > outSize - 1) maxLength = outSize - 1;
+    bool copied = false;
+    __try {
+        const char* text = RehostLegacyStringText(value);
+        if (text && RehostReadableBytes(text, 1)) {
+            size_t length = 0;
+            while (length < maxLength && text[length] >= 0x20 &&
+                   text[length] <= 0x7E) {
+                ++length;
+            }
+            if (length > 0 && text[length] == '\0') {
+                memcpy(out, text, length);
+                out[length] = '\0';
+                copied = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = '\0';
+        copied = false;
+    }
+    return copied;
+}
+
+// The lobby may not expose a player list yet; CSettings keeps the name the
+// player typed in the "playername" edit (+0x108, legacy engine string).
+void LanScanReadSettingsPlayerName(char* out, size_t outSize) {
+    if (!g_gameImageBase || !out || outSize == 0) return;
+    void* settings = *reinterpret_cast<void**>(g_gameImageBase + kSettingsGlobalRva);
+    if (!settings ||
+        !RehostReadableBytes(settings,
+                             kSettingsPlayerNameOffset + sizeof(LegacyEngineString))) {
+        return;
+    }
+    const LegacyEngineString* stored = reinterpret_cast<const LegacyEngineString*>(
+        static_cast<const char*>(settings) + kSettingsPlayerNameOffset);
+    LanScanCopyLegacyString(stored, out, outSize, outSize - 1);
+}
+
+void LanScanReadPlayerName(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!g_gameImageBase) return;
+    void* game = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
+    if (game && RehostReadableBytes(game, 0x40)) {
+        using GetLocalPlayerFn = void* (__cdecl*)(void* list);
+        const GetLocalPlayerFn getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
+            g_gameImageBase + kGetLocalPlayerRva);
+        if (getLocalPlayer &&
+            LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getLocalPlayer))) {
+            void* node = nullptr;
+            __try {
+                node = getLocalPlayer(game);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                node = nullptr;
+            }
+            if (node && node != static_cast<char*>(game) + 0x28) {
+                CopyPlayerNameForKick(node, out, outSize, nullptr);
+            }
+        }
+    }
+    if (!out[0]) LanScanReadSettingsPlayerName(out, outSize);
+}
+
+// The engine uses the active idler's vtable+0x100 checksum object while it
+// activates the lobby. This fallback is only reached while answering a beacon
+// query in the lobby, after the cached checksum string has been read safely.
+bool LanScanReadChecksumFromIdler(char (&out)[5]) {
+    memcpy(out, "????", 5);
+    if (!g_gameImageBase) return false;
+    __try {
+        const uintptr_t appSlot = g_gameImageBase + kPlayerListGlobalRva;
+        if (!RehostReadableBytes(reinterpret_cast<const void*>(appSlot),
+                                 sizeof(void*))) {
+            return false;
+        }
+        void* app = *reinterpret_cast<void**>(appSlot);
+        if (!app ||
+            !RehostReadableBytes(app, kAppIdlerOffset + sizeof(void*))) {
+            return false;
+        }
+        void* idler = *reinterpret_cast<void**>(
+            static_cast<char*>(app) + kAppIdlerOffset);
+        if (!idler || !RehostReadableBytes(idler, sizeof(void*))) return false;
+        void** vtable = *reinterpret_cast<void***>(idler);
+        if (!vtable || !LooksLikeGamePointer(vtable) ||
+            !RehostReadableBytes(vtable + 0x100 / sizeof(void*), sizeof(void*))) {
+            return false;
+        }
+        using GetChecksumObjectFn = void* (__thiscall*)(void*);
+        const GetChecksumObjectFn getChecksumObject =
+            reinterpret_cast<GetChecksumObjectFn>(
+                vtable[0x100 / sizeof(void*)]);
+        if (!getChecksumObject ||
+            !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getChecksumObject))) {
+            return false;
+        }
+        void* checksumObject = getChecksumObject(idler);
+        if (!checksumObject ||
+            !RehostReadableBytes(static_cast<char*>(checksumObject) + 0x2C,
+                                 sizeof(uint32_t) * 2)) {
+            return false;
+        }
+        const uint32_t low =
+            *reinterpret_cast<uint32_t*>(static_cast<char*>(checksumObject) + 0x2C);
+        const uint32_t high =
+            *reinterpret_cast<uint32_t*>(static_cast<char*>(checksumObject) + 0x30);
+        lobby_checksum::Encode(low + high, out);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        memcpy(out, "????", 5);
+        return false;
+    }
+}
+
+void LanScanReadChecksum(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    char value[5] = "????";
+    if (g_stableChecksumActive) memcpy(value, "AAAA", 5);
+    else if (g_gameImageBase) {
+        if (!lobby_checksum::ReadGlobal(
+                g_gameImageBase + kPlayerListGlobalRva,
+                kGameChecksumStringOffset, value)) {
+            LanScanReadChecksumFromIdler(value);
+        }
+    }
+    strncpy_s(out, outSize, value, _TRUNCATE);
+}
+
+void LanScanReadGameName(void* manager, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (!manager || !g_gameImageBase) return;
+    if (!RehostReadableBytes(
+            static_cast<char*>(manager) + kFrontendHostConfigOffset,
+            sizeof(void*))) {
+        return;
+    }
+    void* config = *reinterpret_cast<void**>(
+        static_cast<char*>(manager) + kFrontendHostConfigOffset);
+    if (config && RehostReadableBytes(config, 0xA0)) {
+        if (LanScanCopyLegacyString(
+                reinterpret_cast<const LegacyEngineString*>(
+                    static_cast<char*>(config) + kLanEntryVisibleOffset),
+                out, outSize, outSize - 1)) {
+            return;
+        }
+    }
+    if (RehostReadableBytes(static_cast<char*>(manager) + kFrontendSessionNameOffset,
+                            sizeof(LegacyEngineString))) {
+        LanScanCopyLegacyString(
+            reinterpret_cast<const LegacyEngineString*>(
+                static_cast<char*>(manager) + kFrontendSessionNameOffset),
+            out, outSize, outSize - 1);
+    }
+}
+
+void LanScanReadModName(char* out, size_t outSize) {
+    if (!g_gameImageBase || !out || outSize == 0) return;
+    void* settings = *reinterpret_cast<void**>(g_gameImageBase + kSettingsGlobalRva);
+    if (!settings ||
+        !RehostReadableBytes(settings,
+                             kSettingsModDirOffset + sizeof(LegacyEngineString))) {
+        return;
+    }
+    LanScanCopyLegacyString(
+        reinterpret_cast<const LegacyEngineString*>(
+            static_cast<const char*>(settings) + kSettingsModDirOffset),
+        out, outSize, outSize - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Hosted-session password
+// ---------------------------------------------------------------------------
+// FNV-1a 32 bits. 0 is reserved for "no password", so a real password never
+// produces 0.
+uint32_t JoinPasswordHash(const char* text) {
+    if (!text || !text[0]) return 0;
+    uint32_t hash = 2166136261u;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text);
+         *p; ++p) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return hash ? hash : 1u;
+}
+
+void LanScanFreeLegacyString(LegacyEngineString* value) {
+    if (!value || !g_gameImageBase) return;
+    if (value->capacity >= 16) {
+        using FreeFn = void (__cdecl*)(void*);
+        const FreeFn freeFunction =
+            reinterpret_cast<FreeFn>(g_gameImageBase + kGameFreeRva);
+        void* heap = *reinterpret_cast<void**>(value->buffer);
+        if (heap && freeFunction) freeFunction(heap);
+    }
+    value->capacity = 15;
+    value->size = 0;
+    value->buffer[0] = '\0';
+}
+
+// Control text lives in the listener at control+0x54: slot 0x4C fills a
+// std::string and slot 0x40 sets it (this is exactly what FUN_007A8180 does
+// with HostEditBox). The slots are called through the listener vtable so the
+// same helper works for every edit-box class.
+bool ReadControlText(void* control, char* out, size_t outSize) {
+    if (!control || !out || outSize == 0) return false;
+    out[0] = '\0';
+    if (!RehostReadableBytes(control, kControlListenerOffset + sizeof(void*))) {
+        return false;
+    }
+    void* listener = static_cast<char*>(control) + kControlListenerOffset;
+    if (!RehostReadableBytes(listener, sizeof(void*))) return false;
+    void** vtable = *reinterpret_cast<void***>(listener);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return false;
+    using GetTextFn = void (__thiscall*)(void*, LegacyEngineString*);
+    const GetTextFn getText =
+        reinterpret_cast<GetTextFn>(vtable[0x4C / sizeof(void*)]);
+    if (!getText || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getText))) {
+        return false;
+    }
+    LegacyEngineString value;
+    InitLegacyEngineString(&value, "");
+    __try {
+        getText(listener, &value);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    strncpy_s(out, outSize, RehostLegacyStringText(&value), _TRUNCATE);
+    LanScanFreeLegacyString(&value);
+    return true;
+}
+
+bool SetControlText(void* control, const char* text) {
+    if (!control || !text) return false;
+    if (!RehostReadableBytes(control, kControlListenerOffset + sizeof(void*))) {
+        return false;
+    }
+    void* listener = static_cast<char*>(control) + kControlListenerOffset;
+    if (!RehostReadableBytes(listener, sizeof(void*))) return false;
+    void** vtable = *reinterpret_cast<void***>(listener);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return false;
+    using SetTextFn = void (__thiscall*)(void*, const LegacyEngineString*);
+    const SetTextFn setText =
+        reinterpret_cast<SetTextFn>(vtable[0x40 / sizeof(void*)]);
+    if (!setText || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(setText))) {
+        return false;
+    }
+    LegacyEngineString value;
+    InitLegacyEngineString(&value, "");
+    RehostSetString(&value, 0, text);
+    __try {
+        setText(listener, &value);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LanScanFreeLegacyString(&value);
+        return false;
+    }
+    LanScanFreeLegacyString(&value);
+    return true;
+}
+
+void LanScanReadHostPassword(void* manager, char* out, size_t outSize) {
+    (void)manager;
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    if (g_lanHostPasswordReady) {
+        strncpy_s(out, outSize, g_lanHostPassword, _TRUNCATE);
+    }
+}
+
+// Native constructor at VA 0x00763B5E stores naming_window at menu+0x36C.
+// CFixedWindow's visible CControl is embedded at +0x18 (native hide at 0x00763C26).
+bool LanNamingPasswordTick(void* manager) {
+    if (RehostScreenIndex(manager) != static_cast<int>(kMpFrontendScreen)) return false;
+    void* menu = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
+    if (!menu || !RehostReadableBytes(menu, 0x370)) return false;
+    void* window = *reinterpret_cast<void**>(static_cast<char*>(menu) + 0x36C);
+    if (!window || !RehostReadableBytes(window, 0x68) ||
+        !*reinterpret_cast<unsigned char*>(static_cast<char*>(window) + 0x18 + kControlVisibleOffset)) {
+        return false;
+    }
+    void* box = FindNamedControl(window, 0x40, "v2dll_password");
+    if (!box || !LooksLikeGuiControl(box)) return false;
+    if (!g_lanHostDialogWasVisible) {
+        SetControlText(box, "");
+        g_lanHostPassword[0] = '\0';
+        g_lanHostPasswordReady = false;
+        HostJoinLog("lan_host: naming_window password field opened");
+    }
+    g_lanHostDialogWasVisible = true;
+    SetControlVisibleInternal(box, true, false);
+    char password[sizeof(g_lanHostPassword)] = {};
+    if (ReadControlText(box, password, sizeof(password))) {
+        strncpy_s(g_lanHostPassword, sizeof(g_lanHostPassword), password, _TRUNCATE);
+        g_lanHostPasswordReady = true;
+    }
+    return true;
+}
+
+void LanHostPasswordFieldTick(void* manager) {
+    if (!g_lanScan || !manager || !g_gameImageBase) return;
+    if (LanNamingPasswordTick(manager)) return;
+    void* meta = RehostMetaServer(manager);
+    if (!meta ||
+        !RehostReadableBytes(static_cast<char*>(meta) + kCreateMetaGameWindowOffset,
+                             sizeof(void*))) {
+        return;
+    }
+    void* window = *reinterpret_cast<void**>(
+        static_cast<char*>(meta) + kCreateMetaGameWindowOffset);
+    if (!window || !RehostReadableBytes(window, kControlVisibleOffset + 1) ||
+        !*reinterpret_cast<unsigned char*>(
+            static_cast<char*>(window) + kControlVisibleOffset)) {
+        g_lanHostDialogWasVisible = false;
+        return;
+    }
+    const bool hostDialogOpened = !g_lanHostDialogWasVisible;
+    if (hostDialogOpened) {
+        g_lanHostDialogWasVisible = true;
+        g_lanHostPasswordReady = false;
+        g_lanHostPassword[0] = '\0';
+    }
+    void* box = FindNamedControl(window, 0x40, "HostPassEditBox");
+    if (!box) box = FindNamedControl(window, 0x34, "HostPassEditBox");
+    if (!box || !LooksLikeGuiControl(box)) {
+        if (!g_lanHostPasswordFieldLoggedMissing) {
+            g_lanHostPasswordFieldLoggedMissing = true;
+            HostJoinLog("lan_join: HostPassEditBox not found in CreateMetaGameWindow");
+        }
+        g_lanHostPasswordReady = false;
+        return;
+    }
+    SetControlVisibleInternal(box, true, false);
+    const char* const relatedControls[] = {
+        "PasswordTextBox", "CreateMPGamePasswordTextBox"};
+    for (const char* name : relatedControls) {
+        void* control = FindNamedControl(window, 0x34, name);
+        if (control && LooksLikeGuiControl(control)) {
+            SetControlVisibleInternal(control, true, false);
+        }
+    }
+    void* passwordCheckBox = FindNamedControl(window, 0x48, "UsePasswordCheckBox");
+    if (!passwordCheckBox) {
+        passwordCheckBox = FindNamedControl(window, 0x34, "UsePasswordCheckBox");
+    }
+    if (!passwordCheckBox || !LooksLikeGuiControl(passwordCheckBox)) {
+        passwordCheckBox = nullptr;
+        if (!g_lanHostPasswordCheckLoggedFailure) {
+            g_lanHostPasswordCheckLoggedFailure = true;
+            HostJoinLog("lan_host: UsePasswordCheckBox not found; host password may not be enabled");
+        }
+    } else {
+        SetControlVisibleInternal(passwordCheckBox, true, false);
+        if (hostDialogOpened && !SetCheckBoxCheckedInternal(passwordCheckBox, false) &&
+            !g_lanHostPasswordCheckLoggedFailure) {
+            g_lanHostPasswordCheckLoggedFailure = true;
+            HostJoinLog("lan_host: could not initialize UsePasswordCheckBox");
+        }
+    }
+    char password[sizeof(g_lanHostPassword)] = {};
+    if (ReadControlText(box, password, sizeof(password))) {
+        const bool passwordChanged = strcmp(g_lanHostPassword, password) != 0;
+        strncpy_s(g_lanHostPassword, sizeof(g_lanHostPassword), password, _TRUNCATE);
+        g_lanHostPasswordReady = true;
+        if (passwordChanged && passwordCheckBox &&
+            !SetCheckBoxCheckedInternal(passwordCheckBox, password[0] != '\0') &&
+            !g_lanHostPasswordCheckLoggedFailure) {
+            g_lanHostPasswordCheckLoggedFailure = true;
+            HostJoinLog("lan_host: could not sync UsePasswordCheckBox with HostPassEditBox");
+        }
+    }
+}
+
+void LanHostPasswordFieldTickGuarded(void* manager) {
+    __try {
+        LanHostPasswordFieldTick(manager);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_lanHostPassword[0] = '\0';
+        g_lanHostPasswordReady = false;
+        if (!g_lanHostPasswordFieldLoggedMissing) {
+            g_lanHostPasswordFieldLoggedMissing = true;
+            HostJoinLog("lan_join: host password field access failed; LAN scanning "
+                        "remains active");
+        }
+    }
+}
+
+// The engine joins the selected row by asking the "games" listbox for its
+// current selection (FUN_007651F0). This mirrors that walk: listbox -> 0x7C ->
+// 0x34 -> 0x34, then the item embeds the CSessionConfiguration at +0x98.
+void* LanScanSelectedConfig(void* view) {
+    if (!view || !g_gameImageBase) return nullptr;
+    if (!RehostReadableBytes(static_cast<char*>(view) + kMpMenuListOffset,
+                             sizeof(void*))) {
+        return nullptr;
+    }
+    void* listbox = *reinterpret_cast<void**>(
+        static_cast<char*>(view) + kMpMenuListOffset);
+    if (!listbox || !RehostReadableBytes(listbox, sizeof(void*))) return nullptr;
+    void** listVtable = *reinterpret_cast<void***>(listbox);
+    if (!listVtable || !LooksLikeGamePointer(listVtable)) return nullptr;
+    using GetSelectionFn = void* (__thiscall*)(void*, const LegacyEngineString*);
+    const GetSelectionFn getSelection = reinterpret_cast<GetSelectionFn>(
+        listVtable[0x7C / sizeof(void*)]);
+    if (!getSelection ||
+        !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getSelection))) {
+        return nullptr;
+    }
+    LegacyEngineString empty;
+    InitLegacyEngineString(&empty, "");
+    void* selection = nullptr;
+    __try {
+        selection = getSelection(listbox, &empty);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    LanScanFreeLegacyString(&empty);
+    if (!selection || !RehostReadableBytes(selection, sizeof(void*))) return nullptr;
+    void** selectionVtable = *reinterpret_cast<void***>(selection);
+    if (!selectionVtable || !LooksLikeGamePointer(selectionVtable)) return nullptr;
+    using GetItemFn = void* (__thiscall*)(void*);
+    const GetItemFn getItem = reinterpret_cast<GetItemFn>(
+        selectionVtable[0x34 / sizeof(void*)]);
+    if (!getItem || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getItem))) {
+        return nullptr;
+    }
+    void* holder = nullptr;
+    void* item = nullptr;
+    __try {
+        holder = getItem(selection);
+        if (!holder || *reinterpret_cast<int*>(static_cast<char*>(holder) + 8) == 0) {
+            return nullptr;
+        }
+        holder = getItem(selection);
+        if (!holder) return nullptr;
+        void* itemHolder = *reinterpret_cast<void**>(holder);
+        if (!itemHolder) return nullptr;
+        item = *reinterpret_cast<void**>(itemHolder);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!item ||
+        !RehostReadableBytes(static_cast<char*>(item) + kLanEntryConfigOffset,
+                             kLanEntryPortOffset + sizeof(uint32_t))) {
+        return nullptr;
+    }
+    return static_cast<char*>(item) + kLanEntryConfigOffset;
+}
+
+int LanScanFindEntryByEndpoint(const char* ip, uint16_t port) {
+    if (!ip || !ip[0]) return -1;
+    int fallback = -1;
+    for (int i = 0; i < g_lanScanEntryCount; ++i) {
+        if (g_lanScanEntries[i].port != port) continue;
+        if (_stricmp(g_lanScanEntries[i].ip, ip) != 0) continue;
+        if (g_lanScanEntries[i].passwordHash) return i;
+        if (fallback < 0) fallback = i;
+    }
+    return fallback;
+}
+
+bool LanScanIsMyGameLabel(const char* label) {
+    return label && strncmp(label, "My game ", 8) == 0;
+}
+
+void LanScanBuildVisibleLabel(const LanScanEntry& entry, char* out,
+                              size_t outSize) {
+    if (!out || outSize == 0) return;
+    _snprintf_s(out, outSize, _TRUNCATE, "My game %s %s",
+                entry.player, entry.checksum);
+}
+
+int LanScanFindEntryByVisibleLabel(const char* label) {
+    if (!LanScanIsMyGameLabel(label)) return -1;
+    int match = -1;
+    for (int i = 0; i < g_lanScanEntryCount; ++i) {
+        char candidate[224] = {};
+        LanScanBuildVisibleLabel(g_lanScanEntries[i], candidate,
+                                 sizeof(candidate));
+        if (strcmp(candidate, label) != 0) continue;
+        if (match >= 0) return -2;
+        match = i;
+    }
+    return match;
+}
+
+int LanScanFindUniqueProtectedEntry() {
+    int match = -1;
+    for (int i = 0; i < g_lanScanEntryCount; ++i) {
+        if (!g_lanScanEntries[i].passwordHash) continue;
+        if (match >= 0) return -2;
+        match = i;
+    }
+    return match;
+}
+
+void* JoinPasswordMeta() {
+    return RehostMetaServer(g_frontendManager);
+}
+
+void* JoinPasswordWindow(void* meta) {
+    if (!meta ||
+        !RehostReadableBytes(static_cast<char*>(meta) + kJoinGamePasswordOffset,
+                             sizeof(void*))) {
+        return nullptr;
+    }
+    void* window = *reinterpret_cast<void**>(
+        static_cast<char*>(meta) + kJoinGamePasswordOffset);
+    if (!window || !RehostReadableBytes(window, 0x20)) return nullptr;
+    return window;
+}
+
+void ShowJoinPasswordWindow(void* meta) {
+    void* window = JoinPasswordWindow(meta);
+    if (!window) return;
+    void* embedded = static_cast<char*>(window) + 0x18;
+    void** embeddedVtable = *reinterpret_cast<void***>(embedded);
+    if (embeddedVtable && LooksLikeGamePointer(embeddedVtable)) {
+        using ShowFn = void (__thiscall*)(void*);
+        const ShowFn show =
+            reinterpret_cast<ShowFn>(embeddedVtable[0x34 / sizeof(void*)]);
+        if (show && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(show))) {
+            __try {
+                show(embedded);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    void** windowVtable = *reinterpret_cast<void***>(window);
+    if (windowVtable && LooksLikeGamePointer(windowVtable)) {
+        using ShowFn = void (__thiscall*)(void*);
+        const ShowFn show =
+            reinterpret_cast<ShowFn>(windowVtable[0x2C / sizeof(void*)]);
+        if (show && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(show))) {
+            __try {
+                show(window);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+}
+
+void HideJoinPasswordWindow(void* meta) {
+    void* window = JoinPasswordWindow(meta);
+    if (!window) return;
+    void* embedded = static_cast<char*>(window) + 0x18;
+    void** embeddedVtable = *reinterpret_cast<void***>(embedded);
+    if (!embeddedVtable || !LooksLikeGamePointer(embeddedVtable)) return;
+    using HideFn = void (__thiscall*)(void*);
+    const HideFn hide =
+        reinterpret_cast<HideFn>(embeddedVtable[0x38 / sizeof(void*)]);
+    if (!hide || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(hide))) return;
+    __try {
+        hide(embedded);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void* JoinPasswordEditBox(void* meta) {
+    void* window = JoinPasswordWindow(meta);
+    if (!window) return nullptr;
+    void* box = FindNamedControl(window, 0x40, "HostEditBox");
+    return box;
+}
+
+// The JoinGamePassword window ships a heading text box ("MS_JOIN_GAME"). Set it
+// through the text-box getter (0x3C), not the generic/button getter.
+// The heading displays the password request or the rejection message.
+bool SetJoinPasswordHeading(void* meta, const char* text) {
+    void* window = JoinPasswordWindow(meta);
+    if (!window) return false;
+    void* heading = FindNamedControl(window, 0x3C, "CreateMPGameHeadingTextBox");
+    if (!heading) return false;
+    return SetControlText(heading, text);
+}
+
+// The prompt state must not leak into a later native join (for example a
+// vanilla host that uses the engine's own password window). Clearing it before
+// every native join keeps the two paths separate.
+void ResetJoinPromptState() {
+    g_joinPromptIp[0] = 0;
+    g_joinPromptPort = 0;
+    g_joinPromptDirect = false;
+    g_joinPromptActive = false;
+    g_joinPromptError = false;
+    g_joinPromptHash = 0;
+    g_joinPromptView = nullptr;
+}
+
+void ShowJoinPasswordPrompt(void* view, uint32_t hash, bool error) {
+    void* meta = JoinPasswordMeta();
+    if (!meta || !JoinPasswordWindow(meta)) {
+        ResetJoinPromptState();
+        HostJoinLog("lan_join: password window unavailable; join suppressed");
+        return;
+    }
+    g_joinPromptView = view;
+    g_joinPromptHash = hash;
+    g_joinPromptError = error;
+    g_joinPromptActive = !error;
+    ShowJoinPasswordWindow(meta);
+    const bool headingSet =
+        SetJoinPasswordHeading(meta, error ? "Name already in use" : "Password");
+    void* box = JoinPasswordEditBox(meta);
+    if (box) SetControlText(box, (error && !headingSet) ? "Name already in use" : "");
+}
+
+// Entry hook helper: copies the first whole instructions, appends a jump back,
+// and rewrites the entry with a jump to the replacement. Used for the two join
+// handlers, whose prologues are stable in 3.05.
+bool InstallEntryHook(uintptr_t imageBase, uint32_t rva,
+                      const unsigned char* expected, size_t copiedBytes,
+                      void* replacement, unsigned char** outTrampoline) {
+    if (!imageBase || !expected || !replacement || !outTrampoline ||
+        copiedBytes < 5) {
+        return false;
+    }
+    auto* entry = reinterpret_cast<unsigned char*>(imageBase + rva);
+    if (memcmp(entry, expected, copiedBytes) != 0) {
+        if (g_log) {
+            g_log("join_password: prologue at RVA 0x%06X differs; native join retained",
+                  rva);
+        }
+        return false;
+    }
+    auto* trampoline = static_cast<unsigned char*>(VirtualAlloc(
+        nullptr, copiedBytes + 5, MEM_COMMIT | MEM_RESERVE,
+        PAGE_EXECUTE_READWRITE));
+    if (!trampoline) return false;
+    memcpy(trampoline, expected, copiedBytes);
+    trampoline[copiedBytes] = 0xE9;
+    const int64_t backDisplacement =
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(entry + copiedBytes)) -
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(
+            trampoline + copiedBytes + 5));
+    if (backDisplacement < INT32_MIN || backDisplacement > INT32_MAX) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    const int32_t back32 = static_cast<int32_t>(backDisplacement);
+    memcpy(trampoline + copiedBytes + 1, &back32, sizeof(back32));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, copiedBytes + 5);
+
+    const int64_t hookDisplacement =
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(replacement)) -
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(entry + 5));
+    if (hookDisplacement < INT32_MIN || hookDisplacement > INT32_MAX) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    const int32_t hook32 = static_cast<int32_t>(hookDisplacement);
+
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(entry, copiedBytes, PAGE_EXECUTE_READWRITE,
+                        &oldProtection)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    if (memcmp(entry, expected, copiedBytes) != 0) {
+        DWORD ignored = 0;
+        VirtualProtect(entry, copiedBytes, oldProtection, &ignored);
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    entry[0] = 0xE9;
+    memcpy(entry + 1, &hook32, sizeof(hook32));
+    for (size_t i = 5; i < copiedBytes; ++i) entry[i] = 0x90;
+    DWORD ignored = 0;
+    const BOOL restored =
+        VirtualProtect(entry, copiedBytes, oldProtection, &ignored);
+    const BOOL flushed =
+        FlushInstructionCache(GetCurrentProcess(), entry, copiedBytes);
+    if (g_log && (!restored || !flushed)) {
+        g_log("join_password: hook at RVA 0x%06X protection_restored=%u "
+              "cache_flushed=%u",
+              rva, static_cast<unsigned>(restored),
+              static_cast<unsigned>(flushed));
+    }
+    *outTrampoline = trampoline;
+    return true;
+}
+
+// Gate on FUN_007651F0: the native join handler is entered with ECX = the
+// CMultiplayerMenuView. If the selected row's beacon carries a password, show
+// the native prompt instead of connecting. The duplicate-name crash is blocked
+// here too, before the engine starts the handshake.
+void __fastcall v2dll_JoinGate(void* self, void* edx) {
+    (void)edx;
+    g_joinPromptDirect = false;
+    g_directProbePending = false;
+    if (!g_joinTrampoline) return;
+    void* view = self;
+    if (!view ||
+        !RehostReadableBytes(static_cast<char*>(view) + kMpMenuListOffset,
+                             sizeof(void*))) {
+        view = RehostGetScreen(g_frontendManager,
+                               static_cast<int>(kMpFrontendScreen));
+    }
+    if (!view) {
+        ResetJoinPromptState();
+        LobbyPasswordUi::Error(L"Unable to verify room. Connection cancelled.");
+        return;
+    }
+    void* config = LanScanSelectedConfig(view);
+    char ip[64] = {};
+    char visible[224] = {};
+    uint16_t port = 0;
+    bool visibleAvailable = false;
+    if (config) {
+        strncpy_s(ip, sizeof(ip),
+                  RehostLegacyStringText(reinterpret_cast<const LegacyEngineString*>(
+                      static_cast<char*>(config) + kLanEntryAddressOffset)),
+                  _TRUNCATE);
+        port = static_cast<uint16_t>(*reinterpret_cast<uint32_t*>(
+            static_cast<char*>(config) + kLanEntryPortOffset));
+        const auto* visibleString = reinterpret_cast<const LegacyEngineString*>(
+            static_cast<char*>(config) + kLanEntryVisibleOffset);
+        if (RehostReadableBytes(visibleString, sizeof(*visibleString))) {
+            const char* label = RehostLegacyStringText(visibleString);
+            if (label) {
+                strncpy_s(visible, sizeof(visible), label, _TRUNCATE);
+                visibleAvailable = visible[0] != '\0';
+            }
+        }
+    }
+    const bool pluginRow = visibleAvailable && LanScanIsMyGameLabel(visible);
+    int index = -1;
+    bool uniqueBeaconFallback = false;
+    if (config && (!visibleAvailable || pluginRow)) {
+        index = LanScanFindEntryByEndpoint(ip, port);
+    }
+    if (index < 0 && pluginRow) {
+        index = LanScanFindEntryByVisibleLabel(visible);
+    }
+    if (!visibleAvailable && index < 0) {
+        const int protectedIndex = LanScanFindUniqueProtectedEntry();
+        if (protectedIndex >= 0) {
+            index = protectedIndex;
+            uniqueBeaconFallback = true;
+        } else if (protectedIndex == -2) {
+            ResetJoinPromptState();
+            HostJoinLog("password-ui-v3: row label unavailable and multiple protected beacons; join blocked");
+            LobbyPasswordUi::Error(L"Unable to identify the protected room. Refresh the server list and try again.");
+            return;
+        }
+    }
+    if (!pluginRow && index < 0) {
+        ResetJoinPromptState();
+        HostJoinLog(visibleAvailable
+            ? "password-ui-v3: native Internet Game row; using native password flow"
+            : "password-ui-v3: selected row label unavailable; using native password flow");
+        reinterpret_cast<JoinHandlerFn>(g_joinTrampoline)(view);
+        return;
+    }
+    if (index < 0) {
+        ResetJoinPromptState();
+        HostJoinLog("password-ui-v3: no unique room beacon for list row '%s'; join blocked",
+                    visibleAvailable ? visible : "(label unavailable)");
+        LobbyPasswordUi::Error(L"Unable to verify room password. Refresh the server list and use this DLL on both computers.");
+        return;
+    }
+    const LanScanEntry entry = g_lanScanEntries[index];
+    char localPlayer[64] = {};
+    LanScanReadPlayerName(localPlayer, sizeof(localPlayer));
+    if (localPlayer[0] && entry.player[0] && _stricmp(localPlayer, entry.player) == 0) {
+        LobbyPasswordUi::Error(L"Name already in use");return;
+    }
+    HostJoinLog("password-ui-v3: selected room protection=%s match=%s",
+                entry.passwordHash ? "protected" : "public",
+                uniqueBeaconFallback ? "unique protected beacon" : "selected row");
+    if (!LobbyPasswordUi::Ask(entry.passwordHash, JoinPasswordHash)) return;
+    ResetJoinPromptState();
+    reinterpret_cast<JoinHandlerFn>(g_joinTrampoline)(view);
+}
+
+void* DirectAddressBox(void* view);
+
+// Gate on FUN_007A8180: the JoinGamePassword Join button. When the prompt is
+// ours, compare the typed text with the beacon hash and either hide the prompt
+// and run the LAN join, or leave the native window open with the error text.
+void __fastcall v2dll_JoinPasswordConfirm(void* self, void* edx) {
+    (void)edx;
+    if (!g_joinConfirmTrampoline) return;
+    void* meta = self;
+    if (!g_joinPromptActive && !g_joinPromptError) {
+        reinterpret_cast<JoinConfirmFn>(g_joinConfirmTrampoline)(meta);
+        return;
+    }
+    if (g_joinPromptError) {
+        g_joinPromptError = false;
+        g_joinPromptActive = false;
+        HideJoinPasswordWindow(meta);
+        return;
+    }
+    char currentIp[64] = {};
+    uint16_t currentPort = static_cast<uint16_t>(kLanGamePort);
+    if (g_joinPromptDirect) {
+        void* addressBox = DirectAddressBox(g_joinPromptView);
+        if (addressBox) ReadControlText(addressBox, currentIp, sizeof(currentIp));
+    } else {
+        void* config = LanScanSelectedConfig(g_joinPromptView);
+        if (config) {
+            strncpy_s(currentIp, sizeof(currentIp),
+                RehostLegacyStringText(reinterpret_cast<const LegacyEngineString*>(
+                    static_cast<char*>(config) + kLanEntryAddressOffset)), _TRUNCATE);
+            currentPort = static_cast<uint16_t>(*reinterpret_cast<uint32_t*>(
+                static_cast<char*>(config) + kLanEntryPortOffset));
+        }
+    }
+    if (strcmp(currentIp, g_joinPromptIp) != 0 || currentPort != g_joinPromptPort) {
+        g_joinPromptError = true;
+        g_joinPromptActive = false;
+        SetJoinPasswordHeading(meta, "Room changed. Please join again");
+        return;
+    }
+    void* box = JoinPasswordEditBox(meta);
+    char typed[128] = {};
+    if (!box || !ReadControlText(box, typed, sizeof(typed)) ||
+        JoinPasswordHash(typed) != g_joinPromptHash) {
+        const bool headingSet = SetJoinPasswordHeading(meta, "Incorrect Password");
+        if (box) SetControlText(box, headingSet ? "" : "Incorrect Password");
+        HostJoinLog("lan_join: wrong password for the selected session");
+        return;
+    }
+    g_joinPromptActive = false;
+    g_joinPromptHash = 0;
+    HideJoinPasswordWindow(meta);
+    void* view = g_joinPromptView;
+    g_joinPromptView = nullptr;
+    HostJoinLog("lan_join: password accepted; joining the selected session");
+    const bool direct = g_joinPromptDirect;
+    g_joinPromptDirect = false;
+    if (view && direct && g_directJoinTrampoline) {
+        reinterpret_cast<JoinHandlerFn>(g_directJoinTrampoline)(view);
+    } else if (view && g_joinTrampoline) {
+        reinterpret_cast<JoinHandlerFn>(g_joinTrampoline)(view);
+    }
+}
+
+// FUN_00767140 reads naming_window's "edit" field as the direct IPv4
+// address and connects on 1638. Query the host asynchronously before invoking
+// that routine; a missing discovery reply must not bypass the password gate.
+void* DirectAddressBox(void* view) {
+    if (!view || !RehostReadableBytes(static_cast<char*>(view) + 0x36C,
+                                     sizeof(void*))) return nullptr;
+    void* window = *reinterpret_cast<void**>(static_cast<char*>(view) + 0x36C);
+    return window ? FindNamedControl(window, 0x40, "edit") : nullptr;
+}
+
+void DirectJoinError(void* view, const char* message) {
+    (void)view;
+    wchar_t wide[256] = {};
+    MultiByteToWideChar(CP_ACP,0,message,-1,wide,256);
+    LobbyPasswordUi::Error(wide);
+}
+
+void __fastcall v2dll_DirectJoinGate(void* self, void* edx) {
+    (void)edx;
+    if (!g_directJoinTrampoline) return;
+    ResetJoinPromptState();
+    g_directProbePending = false;
+    char address[64] = {};
+    void* box = DirectAddressBox(self);
+    IN_ADDR ipv4 = {};
+    if (!box || !ReadControlText(box, address, sizeof(address)) ||
+        InetPtonA(AF_INET, address, &ipv4) != 1) {
+        DirectJoinError(self, "Enter a valid IPv4 address");
+        return;
+    }
+    if (!g_lanScan || !LanScanEnsureSocket()) {
+        DirectJoinError(self, "Unable to verify room password");
+        return;
+    }
+    LanScanEnsureInstance();
+    strncpy_s(g_directProbeIp, sizeof(g_directProbeIp), address, _TRUNCATE);
+    g_directProbeView = self;
+    g_directProbeStarted = GetTickCount();
+    g_directProbeSent = g_directProbeStarted - 500;
+    g_directProbePending = true;
+}
+
+void DirectJoinProbeTick(bool onMenu, DWORD now) {
+    if (!g_directProbePending) return;
+    char address[64] = {};
+    void* box = onMenu ? DirectAddressBox(g_directProbeView) : nullptr;
+    // Changing the address or leaving/cancelling the address dialog cancels
+    // this attempt. Never join a different endpoint after checking a password.
+    void* window = onMenu && g_directProbeView
+        ? *reinterpret_cast<void**>(static_cast<char*>(g_directProbeView) + 0x36C)
+        : nullptr;
+    if (!box || !window ||
+        !RehostReadableBytes(static_cast<char*>(window) + 0x67, 1) ||
+        !*reinterpret_cast<unsigned char*>(static_cast<char*>(window) + 0x67) ||
+        !ReadControlText(box, address, sizeof(address)) ||
+        strcmp(address, g_directProbeIp) != 0) {
+        g_directProbePending = false;
+        return;
+    }
+    const int index = LanScanFindEntryByEndpoint(g_directProbeIp,
+                                                static_cast<uint16_t>(kLanGamePort));
+    if (index >= 0 && static_cast<LONG>(g_lanScanEntries[index].lastSeen -
+                                      g_directProbeStarted) >= 0) {
+        g_directProbePending = false;
+        const uint32_t hash = g_lanScanEntries[index].passwordHash;
+        HostJoinLog("password-ui-v3: direct room protection=%s",hash?"protected":"public");
+        if (LobbyPasswordUi::Ask(hash, JoinPasswordHash)) {
+            ResetJoinPromptState();
+            reinterpret_cast<JoinHandlerFn>(g_directJoinTrampoline)(g_directProbeView);
+        }
+        return;
+    }
+    if (now - g_directProbeStarted >= 4000) {
+        g_directProbePending = false;
+        DirectJoinError(g_directProbeView, "Unable to verify room password");
+        return;
+    }
+    if (now - g_directProbeSent >= 500) {
+        g_directProbeSent = now;
+        sockaddr_in target = {};
+        target.sin_family = AF_INET;
+        target.sin_port = htons(static_cast<u_short>(g_lanScanPort));
+        InetPtonA(AF_INET, g_directProbeIp, &target.sin_addr);
+        char query[160] = {};
+        const int length = _snprintf_s(query, sizeof(query), _TRUNCATE,
+                                       "V2DLLSCAN\037Q\037%s\n", g_lanScanInstance);
+        if (length > 0) LanScanSendPacket(query, length, &target);
+    }
+}
+
+bool InstallJoinPasswordHooks(uintptr_t imageBase) {
+    if (!imageBase) return false;
+    unsigned char list[10] = {0x55,0x8B,0xEC,0x6A,0xFF,0x68,0,0,0,0};
+    unsigned char direct[10] = {0x55,0x8B,0xEC,0x6A,0xFF,0x68,0,0,0,0};
+    const uint32_t listTarget =
+        static_cast<uint32_t>(imageBase + kMpJoinHandlerOperandRva);
+    const uint32_t directTarget =
+        static_cast<uint32_t>(imageBase + kMpJoinConfirmOperandRva);
+    memcpy(list + 6, &listTarget, sizeof(listTarget));
+    memcpy(direct + 6, &directTarget, sizeof(directTarget));
+    if (memcmp(reinterpret_cast<const void*>(imageBase + kMpJoinHandlerRva),
+               list, sizeof(list)) ||
+        memcmp(reinterpret_cast<const void*>(imageBase + kMpJoinConfirmRva),
+               direct, sizeof(direct))) {
+        HostJoinLog("password-ui-v3: unsupported executable; hooks NOT installed");
+        LobbyPasswordUi::Error(L"Password protection unavailable: incompatible game executable. Do not use this build for protected rooms.");
+        return false;
+    }
+    if (!InstallEntryHook(imageBase, kMpJoinHandlerRva, list, sizeof(list),
+                          reinterpret_cast<void*>(&v2dll_JoinGate),
+                          &g_joinTrampoline) ||
+        !InstallEntryHook(imageBase, kMpJoinConfirmRva, direct, sizeof(direct),
+                          reinterpret_cast<void*>(&v2dll_DirectJoinGate),
+                          &g_directJoinTrampoline)) {
+        LobbyPasswordUi::Error(L"Could not install password protection. Do not join protected rooms with this build.");return false;
+    }
+    HostJoinLog("password-ui-v3: independent Windows dialog; list and direct hooks installed");
+    return true;
+}
+
+void LanScanSendBeacon(const sockaddr_in* destination, void* manager) {
+    if(!g_lanHostPasswordReady)return; // Unknown is not an open room.
+    char player[64] = {};
+    char game[128] = {};
+    char checksum[16] = {};
+    char mod[128] = {};
+    char password[128] = {};
+    LanScanReadPlayerName(player, sizeof(player));
+    LanScanReadGameName(manager, game, sizeof(game));
+    LanScanReadChecksum(checksum, sizeof(checksum));
+    LanScanReadModName(mod, sizeof(mod));
+    LanScanReadHostPassword(manager, password, sizeof(password));
+    if (!player[0]) strncpy_s(player, sizeof(player), "Host", _TRUNCATE);
+    if (!game[0]) strncpy_s(game, sizeof(game), "LobbySession", _TRUNCATE);
+    const uint32_t passwordHash = JoinPasswordHash(password);
+    static uint32_t lastAdvertisedHash = 0;
+    if (passwordHash != lastAdvertisedHash) {
+        lastAdvertisedHash = passwordHash;
+        if (passwordHash) {
+            HostJoinLog("lan_scan: host password set; beacon advertises hash %08X",
+                        passwordHash);
+        } else {
+            HostJoinLog("lan_scan: host password cleared; beacon advertises no password");
+        }
+    }
+    char message[640] = {};
+    const int length = _snprintf_s(
+        message, sizeof(message), _TRUNCATE,
+        "V2DLLSCAN\037B\037%s\037%s\037%s\037%s\037%s\037%u\037%08X\n",
+        g_lanScanInstance, player, game, checksum, mod,
+        static_cast<unsigned>(kLanGamePort), passwordHash);
+    if (length > 0) LanScanSendPacket(message, length, destination);
+}
+
+LanScanEntry* LanScanFindOrCreate(const char* instance) {
+    for (int i = 0; i < g_lanScanEntryCount; ++i) {
+        if (strcmp(g_lanScanEntries[i].instance, instance) == 0) {
+            return &g_lanScanEntries[i];
+        }
+    }
+    if (g_lanScanEntryCount < kLanMaxEntries) {
+        return &g_lanScanEntries[g_lanScanEntryCount++];
+    }
+    int oldest = 0;
+    for (int i = 1; i < g_lanScanEntryCount; ++i) {
+        if (g_lanScanEntries[i].lastSeen < g_lanScanEntries[oldest].lastSeen) {
+            oldest = i;
+        }
+    }
+    return &g_lanScanEntries[oldest];
+}
+
+void LanScanHandleBeacon(char** tokens, int count, const sockaddr_in* from) {
+    if (count < 9 || strlen(tokens[8]) != 8 || strspn(tokens[8], "0123456789ABCDEFabcdef") != 8) return;
+    if (!tokens[2][0] || strcmp(tokens[2], g_lanScanInstance) == 0) return;
+    char ip[64] = {};
+    if (!InetNtopA(AF_INET, &from->sin_addr, ip, sizeof(ip))) return;
+    LanScanEntry* entry = LanScanFindOrCreate(tokens[2]);
+    if (!entry) return;
+    const bool isNew = entry->instance[0] == '\0';
+    LanScanCopyField(entry->instance, sizeof(entry->instance), tokens[2]);
+    LanScanCopyField(entry->player, sizeof(entry->player), tokens[3]);
+    LanScanCopyField(entry->game, sizeof(entry->game), tokens[4]);
+    LanScanCopyField(entry->checksum, sizeof(entry->checksum), tokens[5]);
+    LanScanCopyField(entry->mod, sizeof(entry->mod), tokens[6]);
+    LanScanCopyField(entry->ip, sizeof(entry->ip), ip);
+    int port = atoi(tokens[7]);
+    if (port <= 0 || port > 65535) port = static_cast<int>(kLanGamePort);
+    entry->port = static_cast<uint16_t>(port);
+    // Field 8 is the optional password hash. Beacons from older builds stop at
+    // the port, so the hash resets to 0 (no password) instead of going stale.
+    entry->passwordHash = (count > static_cast<int>(kLanPasswordField))
+        ? static_cast<uint32_t>(strtoul(tokens[kLanPasswordField], nullptr, 16))
+        : 0u;
+    entry->lastSeen = GetTickCount();
+    if (isNew) {
+        HostJoinLog("lan_scan: found '%s %s %s' from %s (%s) at %s:%u; password=%s",
+                    entry->player, entry->game, entry->checksum, entry->player,
+                    entry->mod[0] ? entry->mod : "vanilla", entry->ip,
+                    static_cast<unsigned>(entry->port),
+                    entry->passwordHash ? "protected" : "none");
+    }
+}
+
+int LanScanSplit(char* text, char** tokens, int maxTokens) {
+    int count = 0;
+    char* cursor = text;
+    while (cursor && count < maxTokens) {
+        tokens[count++] = cursor;
+        char* separator = strchr(cursor, '\037');
+        if (!separator) break;
+        *separator = '\0';
+        cursor = separator + 1;
+    }
+    if (count > 0) {
+        size_t length = strlen(tokens[count - 1]);
+        while (length > 0 &&
+               (tokens[count - 1][length - 1] == '\n' ||
+                tokens[count - 1][length - 1] == '\r' ||
+                tokens[count - 1][length - 1] == ' ')) {
+            tokens[count - 1][--length] = '\0';
+        }
+    }
+    return count;
+}
+
+void LanScanReceive(void* manager, bool inLobby) {
+    for (int guard = 0; guard < 64; ++guard) {
+        char buffer[1024] = {};
+        sockaddr_in from = {};
+        int fromLength = static_cast<int>(sizeof(from));
+        const int received = recvfrom(
+            g_lanScanSocket, buffer, static_cast<int>(sizeof(buffer)) - 1, 0,
+            reinterpret_cast<sockaddr*>(&from), &fromLength);
+        if (received == SOCKET_ERROR || received <= 0) break;
+        buffer[received] = '\0';
+        if (strncmp(buffer, "V2DLLSCAN\037", 10) != 0) continue;
+        char* tokens[10] = {};
+        const int count = LanScanSplit(buffer, tokens, 10);
+        if (count < 2) continue;
+        if (strcmp(tokens[1], "Q") == 0) {
+            if (inLobby) LanScanSendBeacon(&from, manager);
+        } else if (strcmp(tokens[1], "B") == 0) {
+            LanScanHandleBeacon(tokens, count, &from);
+        }
+    }
+}
+
+void LanScanExpire(DWORD now) {
+    const int before = g_lanScanEntryCount;
+    int write = 0;
+    for (int i = 0; i < g_lanScanEntryCount; ++i) {
+        if ((now - g_lanScanEntries[i].lastSeen) <= g_lanScanTimeoutMs) {
+            if (write != i) g_lanScanEntries[write] = g_lanScanEntries[i];
+            ++write;
+        }
+    }
+    g_lanScanEntryCount = write;
+    if (before > 0 && write == 0) g_lanScanForceMerge = true;
+}
+
+void LanScanFreeConfigStrings(unsigned char* config) {
+    if (!g_gameImageBase) return;
+    using FreeFn = void (__cdecl*)(void*);
+    const FreeFn freeFunction = reinterpret_cast<FreeFn>(g_gameImageBase + kGameFreeRva);
+    static const uint32_t offsets[4] = {0x08, 0x24, 0x40, 0x84};
+    for (int i = 0; i < 4; ++i) {
+        LegacyEngineString* value =
+            reinterpret_cast<LegacyEngineString*>(config + offsets[i]);
+        if (value->capacity >= 16) {
+            void* heap = *reinterpret_cast<void**>(value->buffer);
+            if (heap) freeFunction(heap);
+            value->capacity = 15;
+            value->size = 0;
+            value->buffer[0] = '\0';
+        }
+    }
+}
+
+void LanScanAppendEntry(void* list, const LanScanEntry& entry) {
+    if (!list || !g_gameImageBase) return;
+    alignas(4) unsigned char config[0xB0] = {};
+    *reinterpret_cast<uint32_t*>(config + 0x00) =
+        static_cast<uint32_t>(g_gameImageBase + kLanSessionConfigVtableRva);
+    *reinterpret_cast<uint32_t*>(config + 0x04) = kLanEntryKind;
+    *reinterpret_cast<uint32_t*>(config + 0x5C) = 0;
+    *reinterpret_cast<uint32_t*>(config + 0x60) = 7;
+    *reinterpret_cast<uint32_t*>(config + 0x64) = 1;
+    *reinterpret_cast<uint32_t*>(config + kLanEntryPortOffset) =
+        entry.port ? entry.port : kLanGamePort;
+    *reinterpret_cast<uint32_t*>(config + 0x6C) = 0;
+    *reinterpret_cast<uint32_t*>(config + 0x70) =
+        static_cast<uint32_t>(g_gameImageBase + kLanVersionVtableRva);
+    InitLegacyEngineString(
+        reinterpret_cast<LegacyEngineString*>(config + kLanEntryNameOffset), "");
+    InitLegacyEngineString(
+        reinterpret_cast<LegacyEngineString*>(config + kLanEntryVisibleOffset), "");
+    InitLegacyEngineString(
+        reinterpret_cast<LegacyEngineString*>(config + kLanEntryAddressOffset), "");
+    InitLegacyEngineString(
+        reinterpret_cast<LegacyEngineString*>(config + kLanEntryModOffset), "");
+    // The room name is forced so every discovered session reads the same label
+    // regardless of what the host named its game. Single spaces only: the row is
+    // "My game <player> <checksum>", with the checksum at the end of the line.
+    char visible[224] = {};
+    LanScanBuildVisibleLabel(entry, visible, sizeof(visible));
+    RehostSetString(config, kLanEntryNameOffset, "LobbySession");
+    RehostSetString(config, kLanEntryVisibleOffset, visible);
+    RehostSetString(config, kLanEntryAddressOffset, entry.ip);
+    RehostSetString(config, kLanEntryModOffset, entry.mod);
+    using AppendFn = void (__thiscall*)(void* list, void* value);
+    const AppendFn append = reinterpret_cast<AppendFn>(g_gameImageBase + kLanAppendRva);
+    if (append) append(list, config);
+    LanScanFreeConfigStrings(config);
+}
+
+// Called from the merge thunk right after FUN_007688F0 rebuilt the list. ESI at
+// the call site is CMultiplayerMenuView+0x374, which the thunk forwards here.
+extern "C" void __cdecl v2dll_MpMergeInsert(void* list) {
+    if (!list || !g_gameImageBase) return;
+    if (g_lanScanEntryCount <= 0) return;
+    if (!RehostReadableBytes(list, 0x0C)) return;
+    __try {
+        for (int i = 0; i < g_lanScanEntryCount; ++i) {
+            LanScanAppendEntry(list, g_lanScanEntries[i]);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        HostJoinLog("lan_scan: inserting the discovered sessions faulted; the native "
+                    "list is kept");
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_MpMergeThunk() {
+    // Entry: [esp] = return address, [esp+4] = incoming list, ESI = list at
+    // CMultiplayerMenuView+0x374. FUN_007688F0 pops its argument with RET 4, so
+    // the copy pushed here is consumed by the original and our RET 4 consumes
+    // the caller's copy.
+    __asm {
+        pushfd
+        pushad
+        push dword ptr [esp + 40]
+        call dword ptr [g_v2dllLanMergeOriginal]
+        push esi
+        call v2dll_MpMergeInsert
+        add esp, 4
+        popad
+        popfd
+        ret 4
+    }
+}
+
+// Called from the scan-branch thunk. `nativeActive` is the engine's own
+// "scan running" flag (AL after `test al,al`). When it turns on, the user
+// pressed Scan or the engine started a scan: drop our cached sessions so the
+// rebuilt list cannot keep a host that already stopped hosting. The periodic
+// queries repopulate the list as soon as a host answers again.
+extern "C" int __cdecl v2dll_LanScanBranch(int nativeActive) {
+    static bool scanCleared = false;
+    if (nativeActive) {
+        if (!scanCleared) {
+            scanCleared = true;
+            g_lanScanEntryCount = 0;
+            InterlockedExchange(&g_v2dllLanEntryCount, 0);
+            g_lanScanLastQuery = 0;  // force the next tick to query immediately
+            HostJoinLog("lan_scan: Scan started; cleared discovered sessions and "
+                        "re-querying (hosts that stopped hosting disappear)");
+        }
+        return 1;
+    }
+    scanCleared = false;
+    if (g_lanScanForceMerge) {
+        g_lanScanForceMerge = false;
+        return 1;
+    }
+    return g_lanScanEntryCount > 0 ? 1 : 0;
+}
+
+extern "C" __declspec(naked) void v2dll_MpScanBranchThunk() {
+    // Replaces `je 0x7645FD` (scan inactive). The flags still hold the native
+    // `test al,al`; pass AL to the C helper, which decides whether the native
+    // merge runs. Returning normally executes the merge; the skip path pops the
+    // CALL return address and jumps to the native "no results" branch.
+    __asm {
+        pushfd
+        pushad
+        movzx eax, al
+        push eax
+        call v2dll_LanScanBranch
+        add esp, 4
+        mov dword ptr [g_v2dllLanBranchTake], eax
+        popad
+        popfd
+        cmp dword ptr [g_v2dllLanBranchTake], 0
+        je lan_scan_branch_skip
+        ret
+    lan_scan_branch_skip:
+        add esp, 4
+        jmp dword ptr [g_v2dllLanNotActive]
+    }
+}
+
+void LanScanTickFrontend(void* manager) {
+    if (!g_lanScan || !manager || !g_gameImageBase) {
+        InterlockedExchange(&g_v2dllLanEntryCount, 0);
+        return;
+    }
+    LanScanEnsureInstance();
+    if (!LanScanEnsureSocket()) {
+        InterlockedExchange(&g_v2dllLanEntryCount, 0);
+        return;
+    }
+    const DWORD now = GetTickCount();
+    const int screen = RehostScreenIndex(manager);
+    const int sessionMode =
+        *reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva);
+    const bool onMenu = screen == static_cast<int>(kMpFrontendScreen);
+    const bool inLobby = screen == static_cast<int>(kLobbyScreen) && sessionMode == 1;
+
+    LanScanReceive(manager, inLobby);
+    DirectJoinProbeTick(onMenu, now);
+
+    if (inLobby && (now - g_lanScanLastBeacon) >= g_lanScanIntervalMs) {
+        g_lanScanLastBeacon = now;
+        LanScanSendBeacon(nullptr, manager);
+    }
+    if (onMenu) {
+        if ((now - g_lanScanLastQuery) >= g_lanScanIntervalMs) {
+            g_lanScanLastQuery = now;
+            LanScanSendQuery();
+            LanScanSendDirectQueries(now);
+        }
+        LanScanExpire(now);
+    } else {
+        // Leaving the multiplayer frontend: drop the cached sessions and ask for
+        // one merge so the next frontend frame rebuilds the list without rows
+        // from the previous visit.
+        if (g_lanScanEntryCount > 0) g_lanScanForceMerge = true;
+        g_lanScanEntryCount = 0;
+    }
+    InterlockedExchange(&g_v2dllLanEntryCount, onMenu ? g_lanScanEntryCount : 0);
+}
+
+void LanScanTickFrontendGuarded(void* manager) {
+    __try {
+        LanScanTickFrontend(manager);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const DWORD exceptionCode = GetExceptionCode();
+        g_lanScan = false;
+        g_lanScanEntryCount = 0;
+        g_lanScanForceMerge = true;
+        InterlockedExchange(&g_v2dllLanEntryCount, 0);
+        if (g_lanScanSocket != INVALID_SOCKET) {
+            closesocket(g_lanScanSocket);
+            g_lanScanSocket = INVALID_SOCKET;
+        }
+        if (g_lanScanWsaStarted) {
+            WSACleanup();
+            g_lanScanWsaStarted = false;
+        }
+        if (!g_lanScanFaultLogged) {
+            g_lanScanFaultLogged = true;
+            HostJoinLog("lan_scan: guarded exception 0x%08lX; discovery disabled for "
+                        "this run, native lobby/game left active",
+                        static_cast<unsigned long>(exceptionCode));
+        }
+    }
+}
+
+bool InstallLanScan(uintptr_t imageBase) {
+    if (!imageBase) return false;
+    g_v2dllLanNotActive = imageBase + kLanNotActiveRva;
+    static const unsigned char mergeExpected[5] = {0xE8, 0x6E, 0x45, 0x00, 0x00};
+    if (!PatchCall(imageBase, kLanMergeCallRva, kLanMergeRva, mergeExpected,
+                   reinterpret_cast<uintptr_t>(&v2dll_MpMergeThunk),
+                   &g_v2dllLanMergeOriginal)) {
+        if (g_log) {
+            HostJoinLog("lan_scan: merge CALL at RVA 0x%06X not patched; discovered "
+                        "games will not be listed", kLanMergeCallRva);
+        }
+        return false;
+    }
+    static const unsigned char branchExpected[6] = {0x0F, 0x84, 0xAB, 0x02, 0x00, 0x00};
+    unsigned char branchReplacement[6] = {0xE8, 0x00, 0x00, 0x00, 0x00, 0x90};
+    const uintptr_t thunk = reinterpret_cast<uintptr_t>(&v2dll_MpScanBranchThunk);
+    const int64_t delta = static_cast<int64_t>(thunk) -
+        static_cast<int64_t>(imageBase + kLanScanBranchRva + 5);
+    if (delta < INT32_MIN || delta > INT32_MAX) {
+        if (g_log) {
+            HostJoinLog("lan_scan: scan-branch thunk is out of call range; the "
+                        "vanilla Scan button keeps its native behavior");
+        }
+        return false;
+    }
+    const int32_t delta32 = static_cast<int32_t>(delta);
+    memcpy(branchReplacement + 1, &delta32, sizeof(delta32));
+    if (!PatchBytes(imageBase, kLanScanBranchRva, branchExpected, branchReplacement,
+                    sizeof(branchReplacement), "lan_scan_branch")) {
+        if (g_log) {
+            HostJoinLog("lan_scan: scan branch at RVA 0x%06X not patched; the "
+                        "discovered list cannot be rendered", kLanScanBranchRva);
+        }
+        return false;
+    }
+    if (g_log) {
+        HostJoinLog("lan_scan active: UDP discovery on port %u every %u ms (timeout "
+                    "%u ms); hosts beacon from the lobby and clients list "
+                    "'My game player checksum' on the multiplayer frontend",
+                    static_cast<unsigned>(g_lanScanPort),
+                    static_cast<unsigned>(g_lanScanIntervalMs),
+                    static_cast<unsigned>(g_lanScanTimeoutMs));
+    }
+    // Unsupported binaries produce an explicit warning; this build must not be used for protected rooms if the
+    // join keeps working and only the password prompt is unavailable.
+    if (InstallJoinPasswordHooks(imageBase)) {
+        if (g_log) {
+            HostJoinLog("lan_scan: join password gate installed (join RVA 0x%06X, "
+                        "confirm RVA 0x%06X); hosts advertise a hash, clients get "
+                        "the independent password-ui-v3 dialog",
+                        kMpJoinHandlerRva, kMetaJoinButtonHandlerRva);
+        }
+    } else if (g_log) {
+        HostJoinLog("lan_scan: join password gate NOT installed; hosting works "
+                    "without a password and the native join path is untouched");
+    }
+    return true;
+}
+
 // Frontend manager per-frame hook. The native update runs first so the screen
 // index and lobby session are current; then the rehost stage machine advances.
 void __fastcall v2dll_FrontendUpdateHook(void* self, void* edx, int arg) {
     if (g_originalFrontendUpdate) g_originalFrontendUpdate(self, edx, arg);
+    // Cache the manager for the join gate and the beacon, which run from engine
+    // callbacks where the manager pointer is not in a register.
+    if (RehostIsFrontendManager(self)) g_frontendManager = self;
     // Before the rehost stage machine: it may press Play in this frame, and the
     // cleanup must not run after the reloaded world has been loaded.
     CleanGameStateOnMenu("multiplayer frontend");
     RehostTickFrontend(self);
+    LanScanTickFrontendGuarded(self);
+    LanHostPasswordFieldTickGuarded(self);
 }
 
 // Rehost entry point shared by the Rehost button and the Ctrl+Alt+R shortcut.
@@ -5449,15 +7863,24 @@ void RehostBeginHost(void* app, const char* source) {
     }
     if (InterlockedExchange(&g_rehostRequested, 1) != 0) return;
 
+    InterlockedExchange(&g_rehostNativeHostPressed, 0);
+    InterlockedExchange(&g_rehostPlayMissingLogged, 0);
+    InterlockedExchange(&g_rehostLobbySessionLogged, 0);
+    InterlockedExchange(&g_rehostLobbyNavLogged, 0);
+
     // Undo a patch left behind by a previous run before starting a new one.
     RehostSetLandlessMenuPatch(false);
 
     LegacyEngineString path;
-    InitLegacyEngineString(&path, kRehostSavePath);
+    InitLegacyEngineString(&path, "");
+    ResolveRehostSavePath();
+    // The path can be longer than the 15-byte short-string buffer (a mod folder
+    // name is part of it), so assign it through the engine's own std::string.
+    RehostSetString(&path, 0, g_rehostSavePath);
     const SaveGameFn saveGame = reinterpret_cast<SaveGameFn>(g_gameImageBase + kSaveGameRva);
     if (g_log) {
         HostJoinLog("rehost: %s by the host; saving '%s' before returning everyone to the lobby",
-              source, kRehostSavePath);
+              source, g_rehostSavePath);
     }
     __try {
         saveGame(&path, app);
@@ -5490,7 +7913,7 @@ void RehostBeginHost(void* app, const char* source) {
         HostJoinLog("rehost: save written; leaving the game after %u frames so the quit "
               "notifications reach every client (they return to the menu without saving); "
               "clients auto-join in %u ms and the host loads '%s' after %u ms",
-              g_rehostSettleFrames, g_rehostClientJoinDelayMs, kRehostSavePath,
+              g_rehostSettleFrames, g_rehostClientJoinDelayMs, g_rehostSavePath,
               g_rehostHostLobbyWaitMs);
     }
 }
@@ -5522,18 +7945,34 @@ void RehostPollHotkey() {
     RehostBeginHost(RehostAppObject(), "Ctrl+Alt+R");
 }
 
+// Defined below: redirects the dialog's CONT_AI button to the validated wrapper.
+void InstallPlayerLostAiGuard(void* window);
+
+// The Rehost delegate must live *outside* the player-lost window object.
+// The only free area of that object is +0x70 … +0x8C (0x1C bytes), but the
+// shared callback vtable reads the delegate at +0x08, +0x0C, +0x10, +0x14,
+// +0x18, +0x1C, +0x20, +0x24 and +0x28 (slots 2, 4, 5, 3, 6, 8, 1, 9 and 7),
+// so a 0x30-byte delegate at +0x70 reaches +0x9C and overlaps the lost-player
+// list head/tail/count at +0x90/+0x94/+0x98. Once mode 5 filled that list, any
+// event dispatched to slot 1/7/9 jumped to the list head/tail/count and crashed
+// the game. A single static delegate is enough: old dialogs are hidden before a
+// new one is built, and `self` always points at the current window.
+GuiCallbackDelegate g_rehostDelegate = {};
+void* g_rehostDelegateWindow = nullptr;
+
 // Add the Rehost button to player_lost_window after the native builder has
-// created the dialog. The delegate is stored in the window object's free area
-// at +0x70 (zeroed by the builder) and registered on the rehost_button control
-// listener. The stored handler doubles as the "already registered on this very
-// window object" marker, so a reused address for a fresh dialog still works.
+// created the dialog and register the static delegate on the rehost_button
+// control listener. `g_rehostDelegateWindow` is the "already registered on this
+// very window object" marker, so a reused address for a fresh dialog still
+// works while the delegate itself never lands inside the window object.
 void RegisterRehostButton(void* window) {
     if (!window || !g_gameImageBase) return;
-    GuiCallbackDelegate* delegate = reinterpret_cast<GuiCallbackDelegate*>(
-        static_cast<char*>(window) + kPlayerLostRehostDelegateOffset);
     const uintptr_t handler =
         reinterpret_cast<uintptr_t>(&v2dll_RehostClicked);
-    if (delegate->handler == reinterpret_cast<void*>(handler)) return;
+    if (g_rehostDelegateWindow == window &&
+        g_rehostDelegate.handler == reinterpret_cast<void*>(handler)) {
+        return;
+    }
     void* windowControl = *reinterpret_cast<void**>(static_cast<char*>(window) +
                                                     kPlayerLostWindowControlOffset);
     void* button = FindNamedControl(windowControl, kWindowGetControlSlot, "rehost_button");
@@ -5544,13 +7983,23 @@ void RegisterRehostButton(void* window) {
         }
         return;
     }
-    delegate->vtable = reinterpret_cast<void*>(g_gameImageBase + kGuiCallbackVtableRva);
-    delegate->self = window;
-    delegate->handler = reinterpret_cast<void*>(handler);
-    RegisterGuiCallback(button, delegate);
+    g_rehostDelegate.vtable = reinterpret_cast<void*>(g_gameImageBase + kGuiCallbackVtableRva);
+    g_rehostDelegate.self = window;
+    g_rehostDelegate.handler = reinterpret_cast<void*>(handler);
+    // The shared delegate vtable dispatches other events to +0x0C … +0x28;
+    // those fields must be null so a stray event is a no-op.
+    void** slots = reinterpret_cast<void**>(&g_rehostDelegate);
+    const size_t slotCount = sizeof(GuiCallbackDelegate) / sizeof(void*);
+    for (size_t i = 3; i < slotCount; ++i) slots[i] = nullptr;
+    if (!ControlHasListener(button, &g_rehostDelegate)) {
+        RegisterGuiCallback(button, &g_rehostDelegate);
+    }
+    g_rehostDelegateWindow = window;
     if (g_log) {
-        HostJoinLog("rehost: Rehost button registered on player_lost_window (control 0x%08X)",
-              static_cast<unsigned>(reinterpret_cast<uintptr_t>(button)));
+        HostJoinLog("rehost: Rehost button registered on player_lost_window (control 0x%08X, "
+              "delegate 0x%08X)",
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(button)),
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(&g_rehostDelegate)));
     }
 }
 
@@ -5559,14 +8008,17 @@ void RegisterRehostButton(void* window) {
 // is wired up. The button replaces the old automatic save+return behaviour.
 void __fastcall v2dll_PlayerLostWindowHook(void* app) {
     if (g_originalPlayerLostWindow) g_originalPlayerLostWindow(app);
-    if (!g_autoRehost || !app || !g_gameImageBase) return;
-    // Only the host can rehost; do not register the callback on clients.
+    if (!app || !g_gameImageBase) return;
+    // Only the host owns this dialog (and can hand a country to the AI).
     if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 1) return;
-    // A fresh dialog is a fresh chance to rehost.
-    InterlockedExchange(&g_rehostRequested, 0);
     void* window = *reinterpret_cast<void**>(static_cast<char*>(app) +
                                              kPlayerLostWindowObjectOffset);
     if (!window) return;
+    // Guard the AI button on every dialog, even when auto_rehost is off.
+    InstallPlayerLostAiGuard(window);
+    if (!g_autoRehost) return;
+    // A fresh dialog is a fresh chance to rehost.
+    InterlockedExchange(&g_rehostRequested, 0);
     RegisterRehostButton(window);
 }
 
@@ -5624,7 +8076,7 @@ bool InstallAutoRehost(uintptr_t imageBase) {
         if (g_log) {
             HostJoinLog("auto_rehost active at player-lost vtable slot RVA 0x%06X; the host gets a "
                   "Rehost button that saves '%s' and returns to the lobby",
-                  kPlayerLostWindowSlotRva, kRehostSavePath);
+                  kPlayerLostWindowSlotRva, g_rehostSavePath);
         }
     }
 
@@ -5787,18 +8239,29 @@ void CopyPlayerNameForKick(const void* player, char* out, size_t outSize,
     if (outLength) *outLength = 0;
     if (!player || !out || outSize == 0) return;
     out[0] = '\0';
-    const uint32_t size = *reinterpret_cast<const uint32_t*>(
-        static_cast<const char*>(player) + kPlayerNameSizeOffset);
-    if (size == 0 || size > 0x1000) return;
-    const char* text = size > 15
-        ? *reinterpret_cast<const char* const*>(player)
-        : static_cast<const char*>(player);
-    if (!text) return;
-    size_t length = size;
-    if (length >= outSize) length = outSize - 1;
-    memcpy(out, text, length);
-    out[length] = '\0';
-    if (outLength) *outLength = static_cast<uint32_t>(length);
+    if (!RehostReadableBytes(
+            static_cast<const char*>(player) + kPlayerNameSizeOffset,
+            sizeof(uint32_t))) {
+        return;
+    }
+    __try {
+        const uint32_t size = *reinterpret_cast<const uint32_t*>(
+            static_cast<const char*>(player) + kPlayerNameSizeOffset);
+        if (size == 0 || size > 0x1000) return;
+        const char* text = size > 15
+            ? *reinterpret_cast<const char* const*>(player)
+            : static_cast<const char*>(player);
+        if (!text) return;
+        size_t length = size;
+        if (length >= outSize) length = outSize - 1;
+        if (!RehostReadableBytes(text, length)) return;
+        memcpy(out, text, length);
+        out[length] = '\0';
+        if (outLength) *outLength = static_cast<uint32_t>(length);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = '\0';
+        if (outLength) *outLength = 0;
+    }
 }
 
 // DAT_012588e8+0xB24 is the active idler (CInGameIdler). Its vtable +0x44
@@ -5809,7 +8272,7 @@ int32_t LocalPlayerId() {
     void* playerList = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
     if (!playerList) return -1;
     void* localObject = *reinterpret_cast<void**>(
-        static_cast<char*>(playerList) + 0xB24);
+        static_cast<char*>(playerList) + kAppIdlerOffset);
     if (localObject) {
         void** vtable = *reinterpret_cast<void***>(localObject);
         if (vtable) {
@@ -5835,20 +8298,550 @@ int32_t LocalPlayerId() {
     return *reinterpret_cast<int32_t*>(static_cast<char*>(node) + kPlayerIdOffset);
 }
 
-// Send the kick for one row: remove the player from the session, then broadcast
-// the vanilla CStartAICommand that converts the country to AI.
+// Resolve the live network session. The engine never uses the app object's own
+// vtable for this: it goes through the active idler
+//   DAT_012588e8 + 0xB24 -> vtable + 0x44 -> network object -> +0x38 = session
+// (see FUN_0064F850 at 0x64FD04 and the native kick FUN_007746F0 at 0x77471D,
+// which does the same through `[context+4]`). Using the chat/UI object vtable
+// slot 0x44 returns an unrelated object, so the kick silently did nothing.
+void* KickNetworkObject() {
+    if (!g_gameImageBase) return nullptr;
+    void* app = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
+    if (!app || !RehostReadableBytes(app, kAppIdlerOffset + 4)) return nullptr;
+    void* holder = *reinterpret_cast<void**>(
+        static_cast<char*>(app) + kAppIdlerOffset);
+    if (!holder) return nullptr;
+    void** vtable = *reinterpret_cast<void***>(holder);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return nullptr;
+    const GetNetworkObjectFn getNetworkObject = reinterpret_cast<GetNetworkObjectFn>(
+        vtable[0x44 / sizeof(void*)]);
+    if (!getNetworkObject ||
+        !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getNetworkObject))) {
+        return nullptr;
+    }
+    void* networkObject = nullptr;
+    __try {
+        networkObject = getNetworkObject(holder);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    return networkObject;
+}
+
+void* KickNetworkSessionFrom(void* networkObject) {
+    if (!networkObject ||
+        !RehostReadableBytes(networkObject, kNetworkSessionOffset + 4)) {
+        return nullptr;
+    }
+    void* session = *reinterpret_cast<void**>(
+        static_cast<char*>(networkObject) + kNetworkSessionOffset);
+    if (!session || !RehostReadableBytes(session, 4)) return nullptr;
+    return session;
+}
+
+// FUN_009B1100 is the "queue this player's connection for closing" half of the
+// vanilla kick (FUN_007746F0 calls it at 0x77472E, right before the session
+// removal). It maps the player id to a connection id through
+// `session->vtable[0x44]` and appends the connection to the network object's
+// closing list at +0xE8. Without it the player is dropped from the session list
+// but the socket is never torn down, so the client keeps playing. The function
+// takes the network object in ESI and the player id in EDX, so a naked thunk
+// sets those registers.
+extern "C" __declspec(naked) void v2dll_MarkKickPlayerThunk() {
+    __asm {
+        push esi
+        push edi
+        mov esi, [esp + 12]   // network object
+        mov edx, [esp + 16]   // player id
+        mov eax, [g_kickMarkPlayerTarget]
+        test eax, eax
+        jz done
+        call eax
+    done:
+        pop edi
+        pop esi
+        ret
+    }
+}
+
+bool KickMarkPlayerForRemoval(void* networkObject, uint32_t playerId) {
+    if (!networkObject || !g_gameImageBase) return false;
+    if (!RehostReadableBytes(networkObject,
+                             kNetworkClosingListOffset + 3 * sizeof(void*))) {
+        return false;
+    }
+    if (!g_kickMarkPlayerTarget) {
+        g_kickMarkPlayerTarget = g_gameImageBase + kNetworkMarkPlayerRva;
+    }
+    if (!LooksLikeCodeAddress(g_kickMarkPlayerTarget)) return false;
+    typedef void (__cdecl* MarkPlayerFn)(void*, uint32_t);
+    const MarkPlayerFn mark = reinterpret_cast<MarkPlayerFn>(
+        &v2dll_MarkKickPlayerThunk);
+    __try {
+        mark(networkObject, playerId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// session->vtable[0x44] maps a player id to the connection id the network layer
+// uses, and returns -1 when the id is unknown (see FUN_009B1100). Logging it
+// tells apart "the session never had that player" from "the removal is
+// ignored by the network layer".
+int SessionConnectionIdForPlayer(void* session, uint32_t playerId) {
+    if (!session || !RehostReadableBytes(session, 4)) return -1;
+    void** vtable = *reinterpret_cast<void***>(session);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return -1;
+    typedef int32_t (__thiscall* ConnectionIdFn)(void*, uint32_t);
+    const ConnectionIdFn lookup = reinterpret_cast<ConnectionIdFn>(
+        vtable[kSessionConnectionIdSlot / sizeof(void*)]);
+    if (!lookup || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(lookup))) {
+        return -1;
+    }
+    int32_t id = -1;
+    __try {
+        id = lookup(session, playerId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        id = -1;
+    }
+    return id;
+}
+
+// Walks the live session player list looking for a player id. Used right after
+// the removal to check whether the session really dropped the player.
+bool PlayerIdStillInSession(uint32_t playerId) {
+    if (!g_gameImageBase) return false;
+    void* playerList = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
+    if (!playerList || !RehostReadableBytes(playerList, kPlayerListOffset + 4)) {
+        return false;
+    }
+    void* node = *reinterpret_cast<void**>(
+        static_cast<char*>(playerList) + kPlayerListOffset);
+    uint32_t guard = 0;
+    while (node && guard++ < 256) {
+        if (!RehostReadableBytes(node, kPlayerNextOffset + 4)) return false;
+        if (*reinterpret_cast<uint32_t*>(static_cast<char*>(node) + kPlayerIdOffset) ==
+            playerId) {
+            return true;
+        }
+        node = *reinterpret_cast<void**>(static_cast<char*>(node) + kPlayerNextOffset);
+    }
+    return false;
+}
+
+// The idler is the object at app+0xB24; it owns the player-lost dialog at
+// +0xB54 and its vtable +0x44 returns the live network object.
+void* KickIdlerObject() {
+    if (!g_gameImageBase) return nullptr;
+    void* app = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
+    if (!app || !RehostReadableBytes(app, kAppIdlerOffset + 4)) return nullptr;
+    void* idler = *reinterpret_cast<void**>(
+        static_cast<char*>(app) + kAppIdlerOffset);
+    if (!idler || !RehostReadableBytes(idler, kPlayerLostWindowObjectOffset + 4)) {
+        return nullptr;
+    }
+    return idler;
+}
+
+// FUN_009B0F50(networkObject, playerId): the native "player resigned /
+// disconnected" handler. It appends the id to the lost queue that the
+// player-lost dialog later drains.
+bool KickQueueLostPlayer(void* networkObject, uint32_t playerId) {
+    if (!networkObject || !g_gameImageBase) return false;
+    if (!RehostReadableBytes(networkObject, kNetworkLostQueueCountOffset + 4)) {
+        return false;
+    }
+    const uintptr_t target = g_gameImageBase + kNetworkLostPlayerRva;
+    if (!LooksLikeCodeAddress(target)) return false;
+    using LostPlayerFn = int32_t (__stdcall*)(void*, uint32_t);
+    const LostPlayerFn mark = reinterpret_cast<LostPlayerFn>(target);
+    __try {
+        mark(networkObject, playerId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool PlayerIdInLostQueue(void* networkObject, uint32_t playerId) {
+    if (!networkObject || !g_gameImageBase) return false;
+    if (!RehostReadableBytes(networkObject, kNetworkLostQueueCountOffset + 4)) {
+        return false;
+    }
+    void* node = *reinterpret_cast<void**>(
+        static_cast<char*>(networkObject) + kNetworkLostQueueOffset);
+    uint32_t guard = 0;
+    while (node && guard++ < 256) {
+        if (!RehostReadableBytes(node, kNetworkLostNodeNextOffset + 4)) return false;
+        if (*reinterpret_cast<uint32_t*>(
+                static_cast<char*>(node) + kNetworkLostNodeIdOffset) == playerId) {
+            return true;
+        }
+        node = *reinterpret_cast<void**>(
+            static_cast<char*>(node) + kNetworkLostNodeNextOffset);
+    }
+    return false;
+}
+
+bool WindowHasLostPlayer(void* window, uint32_t playerId) {
+    if (!window) return false;
+    if (!RehostReadableBytes(window, kPlayerLostAiListOffset + 4)) return false;
+    void* node = *reinterpret_cast<void**>(
+        static_cast<char*>(window) + kPlayerLostListOffset);
+    uint32_t guard = 0;
+    while (node && guard++ < 256) {
+        if (!RehostReadableBytes(node, kPlayerLostNodeNextOffset + 4)) return false;
+        if (*reinterpret_cast<uint32_t*>(
+                static_cast<char*>(node) + kPlayerLostNodeIdOffset) == playerId) {
+            return true;
+        }
+        node = *reinterpret_cast<void**>(
+            static_cast<char*>(node) + kPlayerLostNodeNextOffset);
+    }
+    return false;
+}
+
+// Hide a dialog left over from a previous kick. The native show/hide entry
+// points are plain function pointers at control+0x34 / +0x38 (see mode 5 in
+// FUN_006491D0), reached through window+0x08 -> +0x18.
+void HidePlayerLostWindow(void* window) {
+    if (!window || !RehostReadableBytes(window, kPlayerLostWindowControlOffset + 4)) {
+        return;
+    }
+    void* control = *reinterpret_cast<void**>(
+        static_cast<char*>(window) + kPlayerLostWindowControlOffset);
+    if (!control || !RehostReadableBytes(control, 0x1C)) return;
+    void* inner = *reinterpret_cast<void**>(static_cast<char*>(control) + 0x18);
+    if (!inner || !RehostReadableBytes(inner, 0x3C)) return;
+    void* hide = *reinterpret_cast<void**>(static_cast<char*>(inner) + 0x38);
+    if (!hide || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(hide))) return;
+    using HideFn = void (__fastcall*)(void*);
+    __try {
+        reinterpret_cast<HideFn>(hide)(inner);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Build a fresh player-lost dialog through the native slot 0x108 (which also
+// runs the Rehost hook when auto_rehost is on). A previous dialog is hidden
+// first: the native builder always allocates a new object, so reusing it would
+// keep the names of earlier kicks in the list.
+void* RebuildPlayerLostWindow(void* idler) {
+    if (!idler || !g_gameImageBase) return nullptr;
+    void** vtable = *reinterpret_cast<void***>(idler);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return nullptr;
+    const uintptr_t buildTarget =
+        reinterpret_cast<uintptr_t>(vtable[kPlayerLostWindowVtableSlot / sizeof(void*)]);
+    if (!LooksLikeCodeAddress(buildTarget)) return nullptr;
+    void* previous = *reinterpret_cast<void**>(
+        static_cast<char*>(idler) + kPlayerLostWindowObjectOffset);
+    if (previous) HidePlayerLostWindow(previous);
+    using BuildFn = void (__fastcall*)(void*);
+    __try {
+        reinterpret_cast<BuildFn>(buildTarget)(idler);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    void* window = *reinterpret_cast<void**>(
+        static_cast<char*>(idler) + kPlayerLostWindowObjectOffset);
+    if (!window || !RehostReadableBytes(window, kPlayerLostAiListOffset + 4)) {
+        return nullptr;
+    }
+    return window;
+}
+
+// Defined below: redirects the dialog's CONT_AI button to the validated wrapper.
+void InstallPlayerLostAiGuard(void* window);
+
+// window->vtable[1](window, 5): fills the dialog from the network lost queue,
+// sends the native CAddPlayer for each player, fills the {tag,country} list that
+// CONT_AI consumes and shows the window.
+bool KickShowPlayerLostDialog(void* idler, uint32_t playerId) {
+    void* window = RebuildPlayerLostWindow(idler);
+    if (!window) return false;
+    if (WindowHasLostPlayer(window, playerId)) return true;
+    void** vtable = *reinterpret_cast<void***>(window);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return false;
+    const uintptr_t modeTarget = reinterpret_cast<uintptr_t>(vtable[1]);
+    if (!LooksLikeCodeAddress(modeTarget)) return false;
+    using ModeFn = void (__thiscall*)(void*, int);
+    __try {
+        reinterpret_cast<ModeFn>(modeTarget)(window, kPlayerLostMode);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    InstallPlayerLostAiGuard(window);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// "Leave the country to the AI" guard
+// ---------------------------------------------------------------------------
+// window+0x64 is the CButtonObserverGlue of the dialog's AI button
+// ({vtable, self, handler}); the handler lives at +0x6C. The native handler
+// (FUN_0064A580) sends a CStartAICommand (0x18D) for every {tag,country} pair
+// in window+0xA0, and every peer applies it with FUN_00687A70:
+//     *(game+0xAEC)[country] = 0;
+//     (*(DAT_012587e4+4))[country]->+0x208 = ai;
+// Neither the per-country "human" vector nor the country object is validated,
+// so a stale pair (or a dialog built before the world is ready) writes through
+// garbage and takes the game down. The glue is redirected here: the pairs are
+// validated first and only then is the native handler replayed, inside
+// __try/__except, so a bad dialog can no longer crash the game.
+constexpr uint32_t kPlayerLostAiGlueOffset = 0x64;
+constexpr uint32_t kPlayerLostAiHandlerOffset = 0x6C;
+constexpr uint32_t kPlayerLostAiNodeCountryOffset = 0x04;
+constexpr uint32_t kPlayerLostAiNodeNextOffset = 0x0C;
+constexpr uint32_t kGameCountryAiArrayOffset = 0x0AEC;
+constexpr uint32_t kGameCountryAiArrayEndOffset = 0x0AF0;
+constexpr uint32_t kCountryObjectsGlobalRva = 0xE587E4; // DAT_012587e4
+constexpr uint32_t kCountryAiSlotOffset = 0x208;
+// FUN_00687A70(game, tag, country): the function every peer runs when the
+// CStartAICommand (0x18D) arrives.
+constexpr uint32_t kCountryToAiRva = 0x287A70;
+
+// Frees whatever is left of the {tag,country} list. The native handler frees it
+// itself, so this only runs when the replay was skipped or faulted.
+void FreePlayerLostAiList(void* window) {
+    if (!window || !g_gameImageBase) return;
+    if (!RehostReadableBytes(window, kPlayerLostAiListOffset + 4)) return;
+    using FreeFn = void (__cdecl*)(void*);
+    const FreeFn freeBlock = reinterpret_cast<FreeFn>(g_gameImageBase + kOperatorDeleteRva);
+    if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(freeBlock))) return;
+    void* node = *reinterpret_cast<void**>(static_cast<char*>(window) +
+                                           kPlayerLostAiListOffset);
+    uint32_t guard = 0;
+    __try {
+        while (node && guard++ < 64) {
+            void* next = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                                   kPlayerLostAiNodeNextOffset);
+            freeBlock(node);
+            node = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    *reinterpret_cast<void**>(static_cast<char*>(window) + kPlayerLostAiListOffset) = nullptr;
+    *reinterpret_cast<void**>(static_cast<char*>(window) + kPlayerLostAiListOffset + 4) = nullptr;
+    *reinterpret_cast<void**>(static_cast<char*>(window) + kPlayerLostAiListOffset + 8) = nullptr;
+}
+
+// True when every {tag,country} pair in window+0xA0 can be applied safely:
+// the per-country vector exists and both the country index and the country
+// object it points to are in range. `badCountry` receives the first offender.
+bool PlayerLostAiPairsValid(void* window, uint32_t* badCountry) {
+    if (badCountry) *badCountry = 0;
+    if (!window || !g_gameImageBase) return false;
+    if (!RehostReadableBytes(window, kPlayerLostAiListOffset + 0x0C)) return false;
+    void* game = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
+    if (!game || !RehostReadableBytes(game, kGameCountryAiArrayEndOffset + 4)) return false;
+    void* aiArray = *reinterpret_cast<void**>(
+        static_cast<char*>(game) + kGameCountryAiArrayOffset);
+    void* aiArrayEnd = *reinterpret_cast<void**>(
+        static_cast<char*>(game) + kGameCountryAiArrayEndOffset);
+    if (!aiArray || !aiArrayEnd ||
+        reinterpret_cast<uintptr_t>(aiArrayEnd) <
+            reinterpret_cast<uintptr_t>(aiArray)) {
+        return false;
+    }
+    const uintptr_t count = (reinterpret_cast<uintptr_t>(aiArrayEnd) -
+                             reinterpret_cast<uintptr_t>(aiArray)) / sizeof(void*);
+    void* countryObjects = *reinterpret_cast<void**>(
+        g_gameImageBase + kCountryObjectsGlobalRva);
+    if (!countryObjects || !RehostReadableBytes(countryObjects, 8)) return false;
+    void* countryArray = *reinterpret_cast<void**>(
+        static_cast<char*>(countryObjects) + 4);
+    if (!countryArray) return false;
+
+    void* node = *reinterpret_cast<void**>(static_cast<char*>(window) +
+                                           kPlayerLostAiListOffset);
+    uint32_t guard = 0;
+    while (node && guard++ < 64) {
+        if (!RehostReadableBytes(node, kPlayerLostAiNodeNextOffset + 4)) return false;
+        const uint32_t country = *reinterpret_cast<uint32_t*>(
+            static_cast<char*>(node) + kPlayerLostAiNodeCountryOffset);
+        if (country >= count ||
+            !RehostReadableBytes(static_cast<char*>(countryArray) + country * 4, 4)) {
+            if (badCountry) *badCountry = country;
+            return false;
+        }
+        void* countryObject = *reinterpret_cast<void**>(
+            static_cast<char*>(countryArray) + country * 4);
+        if (!countryObject || !RehostReadableBytes(countryObject,
+                                                   kCountryAiSlotOffset + 4)) {
+            if (badCountry) *badCountry = country;
+            return false;
+        }
+        node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                         kPlayerLostAiNodeNextOffset);
+    }
+    return true;
+}
+
+void __fastcall v2dll_PlayerLostAiClicked(void* window) {
+    if (!window || !g_gameImageBase) return;
+    uint32_t badCountry = 0;
+    const bool valid = PlayerLostAiPairsValid(window, &badCountry);
+    void* game = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
+    void* aiArray = nullptr;
+    uintptr_t countryCount = 0;
+    if (game && RehostReadableBytes(game, kGameCountryAiArrayEndOffset + 4)) {
+        aiArray = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                           kGameCountryAiArrayOffset);
+        void* aiArrayEnd = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                    kGameCountryAiArrayEndOffset);
+        if (aiArray && aiArrayEnd &&
+            reinterpret_cast<uintptr_t>(aiArrayEnd) >=
+                reinterpret_cast<uintptr_t>(aiArray)) {
+            countryCount = (reinterpret_cast<uintptr_t>(aiArrayEnd) -
+                            reinterpret_cast<uintptr_t>(aiArray)) / sizeof(void*);
+        }
+    }
+    KickLog("CONT_AI clicked: window=0x%08X game=0x%08X ai-array=0x%08X countries=%u "
+            "world-ready=%u valid=%u",
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(game)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(aiArray)),
+            static_cast<unsigned>(countryCount),
+            static_cast<unsigned>(game && RehostReadableBytes(
+                static_cast<char*>(game) + kGameWorldReadyOffset, 1)
+                ? *reinterpret_cast<unsigned char*>(static_cast<char*>(game) +
+                                                    kGameWorldReadyOffset)
+                : 0u),
+            static_cast<unsigned>(valid ? 1u : 0u));
+
+    // Log every pair, valid or not: this is the only way to tell a stale dialog
+    // apart from a bad country index in the field.
+    void* node = *reinterpret_cast<void**>(static_cast<char*>(window) +
+                                           kPlayerLostAiListOffset);
+    uint32_t guard = 0;
+    __try {
+        while (node && guard++ < 64) {
+            KickLog("CONT_AI pair %u: node=0x%08X tag=0x%X country=%u",
+                    static_cast<unsigned>(guard - 1),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(node)),
+                    static_cast<unsigned>(*reinterpret_cast<uint32_t*>(node)),
+                    static_cast<unsigned>(*reinterpret_cast<uint32_t*>(
+                        static_cast<char*>(node) + kPlayerLostAiNodeCountryOffset)));
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                             kPlayerLostAiNodeNextOffset);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        KickLog("CONT_AI pair walk faulted");
+    }
+
+    if (!valid) {
+        KickLog("CONT_AI refused: country %u cannot be handed to the AI; the dialog is "
+                "closed without sending a CStartAICommand", static_cast<unsigned>(badCountry));
+        FreePlayerLostAiList(window);
+        HidePlayerLostWindow(window);
+        return;
+    }
+
+    const uintptr_t nativeHandler = g_gameImageBase + kPlayerLostQuitRva;
+    const uintptr_t applyTarget = g_gameImageBase + kCountryToAiRva;
+    if (!LooksLikeCodeAddress(nativeHandler) || !LooksLikeCodeAddress(applyTarget)) {
+        KickLog("CONT_AI refused: handler 0x%08X / apply 0x%08X is not code",
+                static_cast<unsigned>(nativeHandler), static_cast<unsigned>(applyTarget));
+        FreePlayerLostAiList(window);
+        HidePlayerLostWindow(window);
+        return;
+    }
+
+    // Dry run: apply the handover locally *before* sending the event, with the
+    // exact function every peer will run (FUN_00687A70). If it faults, the
+    // event is never sent, so no client crashes; the state is still consistent
+    // because a second call for the same country is a no-op (it returns as soon
+    // as an AI with that country exists).
+    using CountryToAiFn = void (__thiscall*)(void*, uint32_t, uint32_t);
+    const CountryToAiFn applyCountryToAi = reinterpret_cast<CountryToAiFn>(applyTarget);
+    DWORD faultCode = 0;
+    void* pairNode = *reinterpret_cast<void**>(static_cast<char*>(window) +
+                                               kPlayerLostAiListOffset);
+    uint32_t applied = 0;
+    __try {
+        while (pairNode && applied < 64) {
+            const uint32_t tag = *reinterpret_cast<uint32_t*>(pairNode);
+            const uint32_t country = *reinterpret_cast<uint32_t*>(
+                static_cast<char*>(pairNode) + kPlayerLostAiNodeCountryOffset);
+            KickLog("CONT_AI applying tag=0x%X country=%u", static_cast<unsigned>(tag),
+                    static_cast<unsigned>(country));
+            applyCountryToAi(game, tag, country);
+            ++applied;
+            pairNode = *reinterpret_cast<void**>(static_cast<char*>(pairNode) +
+                                                 kPlayerLostAiNodeNextOffset);
+        }
+    } __except ((faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)) {
+        KickLog("CONT_AI pre-apply faulted after %u pair(s) (code 0x%08X)",
+                static_cast<unsigned>(applied), static_cast<unsigned>(faultCode));
+    }
+    if (faultCode != 0) {
+        FreePlayerLostAiList(window);
+        HidePlayerLostWindow(window);
+        return;
+    }
+
+    // Replay the native handler: it re-applies the (now existing) AIs and sends
+    // the CStartAICommand so every client ends up with the same state.
+    using AiHandlerFn = void (__fastcall*)(void*);
+    faultCode = 0;
+    __try {
+        reinterpret_cast<AiHandlerFn>(nativeHandler)(window);
+    } __except ((faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)) {
+        KickLog("CONT_AI native handler faulted (code 0x%08X); dialog closed",
+                static_cast<unsigned>(faultCode));
+    }
+    if (faultCode != 0) {
+        FreePlayerLostAiList(window);
+        HidePlayerLostWindow(window);
+        return;
+    }
+    KickLog("CONT_AI applied %u country pair(s) and sent the CStartAICommand",
+            static_cast<unsigned>(applied));
+}
+
+// Points the dialog's AI button glue at the guarded handler. Idempotent, and
+// safe on a half-built window: a missing/unreadable glue is simply skipped.
+void InstallPlayerLostAiGuard(void* window) {
+    if (!window || !g_gameImageBase) return;
+    if (!RehostReadableBytes(window, kPlayerLostAiHandlerOffset + 4)) return;
+    void** handler = reinterpret_cast<void**>(static_cast<char*>(window) +
+                                             kPlayerLostAiHandlerOffset);
+    if (*handler == reinterpret_cast<void*>(&v2dll_PlayerLostAiClicked)) return;
+    void* previous = *handler;
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(handler, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+        KickLog("CONT_AI guard: VirtualProtect failed (%u)", GetLastError());
+        return;
+    }
+    *handler = reinterpret_cast<void*>(&v2dll_PlayerLostAiClicked);
+    VirtualProtect(handler, sizeof(void*), oldProtect, &oldProtect);
+    KickLog("CONT_AI guard installed on window 0x%08X (glue 0x%08X, was 0x%08X)",
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                static_cast<char*>(window) + kPlayerLostAiGlueOffset)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(previous)));
+}
+
+// Send the kick for one row: mark the player as "lost" (the same native path a
+// client takes when it resigns), show the host's player-lost dialog so the
+// country can be handed to the AI, then drop the connection so the kicked
+// client returns to the frontend like a normal resignation.
 void SendRowKickEvent(RowKickTarget* target) {
-    if (!target || !target->gameObject || !g_gameImageBase) return;
+    if (!target || !target->gameObject || !g_gameImageBase) {
+        KickLog("click ignored (bad target)");
+        return;
+    }
     const int sessionMode = *reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva);
     if (sessionMode != 1) {
-        if (InterlockedIncrement(&g_rowKickClientBlockedLogged) == 1 && g_log) {
-            g_log("host_only_kick: only the host can kick from the Tab panel; button ignored");
+        if (InterlockedIncrement(&g_rowKickClientBlockedLogged) == 1) {
+            KickLog("only the host can kick from the Tab panel; button ignored");
         }
         return;
     }
     if (static_cast<int32_t>(target->playerId) == LocalPlayerId()) {
-        if (InterlockedIncrement(&g_rowKickLocalSkippedLogged) == 1 && g_log) {
-            g_log("host_only_kick: refusing to kick the local player");
+        if (InterlockedIncrement(&g_rowKickLocalSkippedLogged) == 1) {
+            KickLog("refusing to kick the local player");
         }
         return;
     }
@@ -5856,7 +8849,10 @@ void SendRowKickEvent(RowKickTarget* target) {
     // session list again and refresh the stored id/tag/country from the live
     // node, so a stale pointer never reaches the network or the name copy.
     void* playerList = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
-    if (!playerList) return;
+    if (!playerList) {
+        KickLog("click ignored (no player list)");
+        return;
+    }
     void* node = *reinterpret_cast<void**>(
         static_cast<char*>(playerList) + kPlayerListOffset);
     while (node && node != target->player) {
@@ -5864,8 +8860,8 @@ void SendRowKickEvent(RowKickTarget* target) {
             static_cast<char*>(node) + kPlayerNextOffset);
     }
     if (!node) {
-        if (InterlockedIncrement(&g_rowKickMissingLogged) == 1 && g_log) {
-            g_log("host_only_kick: that player is no longer in the session; click ignored");
+        if (InterlockedIncrement(&g_rowKickMissingLogged) == 1) {
+            KickLog("that player is no longer in the session; click ignored");
         }
         return;
     }
@@ -5876,107 +8872,158 @@ void SendRowKickEvent(RowKickTarget* target) {
     target->country = *reinterpret_cast<uint32_t*>(
         static_cast<char*>(node) + kPlayerCountryOffset);
 
-    // Locate the network session through the app vtable, exactly like the
-    // vanilla lobby kick and the player-lost Quit handler.
-    void** appVtable = *reinterpret_cast<void***>(target->gameObject);
-    if (!appVtable) return;
-    const GetNetworkObjectFn getNetworkObject = reinterpret_cast<GetNetworkObjectFn>(
-        appVtable[0x44 / sizeof(void*)]);
-    if (!getNetworkObject) return;
-    void* networkObject = getNetworkObject(target->gameObject);
-    if (!networkObject) return;
-    void* session = *reinterpret_cast<void**>(
-        static_cast<char*>(networkObject) + kNetworkSessionOffset);
-    if (!session) return;
+    // Locate the network object and its session through the active idler,
+    // exactly like the engine does (see KickNetworkObject).
+    void* networkObject = KickNetworkObject();
+    void* session = KickNetworkSessionFrom(networkObject);
+    if (!networkObject) {
+        KickLog("click ignored (no network object)");
+        return;
+    }
+    if (!session) {
+        KickLog("click ignored (no network session)");
+        return;
+    }
     void** sessionVtable = *reinterpret_cast<void***>(session);
-    if (!sessionVtable) return;
+    if (!sessionVtable || !LooksLikeGamePointer(sessionVtable)) {
+        KickLog("click ignored (no session vtable)");
+        return;
+    }
     const SendNetworkEventFn send = reinterpret_cast<SendNetworkEventFn>(
         sessionVtable[kSessionSendSlot / sizeof(void*)]);
-    if (!send) return;
+    if (!send || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(send))) {
+        KickLog("click ignored (no session send slot)");
+        return;
+    }
 
     char playerName[64] = {};
     uint32_t nameLength = 0;
     CopyPlayerNameForKick(target->player, playerName, sizeof(playerName), &nameLength);
     (void)nameLength;
+    KickLog("kick target '%s' (node=0x%08X id=%u tag=0x%X country=%u)",
+            playerName[0] ? playerName : "?",
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(target->player)),
+            static_cast<unsigned>(target->playerId),
+            static_cast<unsigned>(target->tag),
+            static_cast<unsigned>(target->country));
 
-    // Remove/disconnect the target player. This is the call the vanilla lobby
-    // kick uses (session vtable +0x40 with the target player id); it is what
-    // makes the kicked client leave the game and return to the frontend.
+    // Step 1: queue the connection for closing. The vanilla kick does this
+    // *before* the session removal (FUN_007746F0 at 0x77472E -> 0x77474C); the
+    // queue is what makes the network layer actually tear the socket down. It
+    // runs before the lost-queue mark so the player-id -> connection-id lookup
+    // still sees an untouched connection node.
     using RemovePlayerFn = void (__thiscall*)(void* session, uint32_t playerId);
     const RemovePlayerFn removePlayer = reinterpret_cast<RemovePlayerFn>(
         sessionVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
-    if (removePlayer) removePlayer(session, target->playerId);
+    KickLog("network object=0x%08X vtable=0x%08X; session=0x%08X vtable=0x%08X; "
+            "send=0x%08X remove=0x%08X connection-id=0x%08X",
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(networkObject)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                *reinterpret_cast<void**>(networkObject))),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(session)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(sessionVtable)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(send)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(removePlayer)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                sessionVtable[kSessionConnectionIdSlot / sizeof(void*)])));
+    const bool canRemove =
+        removePlayer && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removePlayer));
+    const bool marked = canRemove && KickMarkPlayerForRemoval(networkObject, target->playerId);
+    const int connectionId = SessionConnectionIdForPlayer(session, target->playerId);
+    KickLog("removing player id %u (tag 0x%X, country %u, "
+            "connection queued=%u, connection id=%d, net=0x%08X session=0x%08X "
+            "slot=0x%08X)",
+            static_cast<unsigned>(target->playerId),
+            static_cast<unsigned>(target->tag),
+            static_cast<unsigned>(target->country),
+            static_cast<unsigned>(marked ? 1u : 0u),
+            connectionId,
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(networkObject)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(session)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(removePlayer)));
 
-    const OperatorNewFn allocate =
-        reinterpret_cast<OperatorNewFn>(g_gameImageBase + kOperatorNewRvaForKick);
-    if (!allocate) return;
+    // Step 2: queue the player in the native lost list (FUN_009B0F50). This is
+    // the same handler the engine runs when a client resigns or disconnects, and
+    // it is what the host's player-lost dialog consumes.
+    void* idler = KickIdlerObject();
+    const bool queued = KickQueueLostPlayer(networkObject, target->playerId);
+    const bool inQueue = PlayerIdInLostQueue(networkObject, target->playerId);
+    KickLog("lost queue: queued=%u in-queue=%u idler=0x%08X",
+            static_cast<unsigned>(queued ? 1u : 0u),
+            static_cast<unsigned>(inQueue ? 1u : 0u),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(idler)));
 
-    // CAddPlayer: the native kick sends this right after the removal
-    // (FUN_007746F0: allocate 0x60, FUN_0072BA30(event, player, id, 0), send),
-    // and it is what makes every client drop the player from its lists.
-    using AddPlayerCtorFn = void* (__stdcall*)(void* event, void* player,
-                                               uint32_t playerId, uint8_t flag);
-    const AddPlayerCtorFn makeAddPlayer = reinterpret_cast<AddPlayerCtorFn>(
-        g_gameImageBase + kAddPlayerEventRva);
-    void* addPlayer = allocate(kAddPlayerEventSize);
-    if (addPlayer) {
-        memset(addPlayer, 0, kAddPlayerEventSize);
-        if (makeAddPlayer(addPlayer, target->player, target->playerId, 0)) {
-            send(session, addPlayer);
-        }
+    // Step 3: build and show the player-lost dialog *before* the removal, so the
+    // native mode-5 handler can still resolve the player in the session list.
+    // It sends the CAddPlayer that drops the player from every client's lists
+    // and fills the {tag,country} list used by the native CONT_AI button.
+    bool dialogShown = false;
+    if (idler && inQueue) {
+        dialogShown = KickShowPlayerLostDialog(idler, target->playerId);
     }
+    KickLog("player-lost dialog shown=%u for '%s' (id %u, tag 0x%X, country %u)",
+            static_cast<unsigned>(dialogShown ? 1u : 0u),
+            playerName[0] ? playerName : "?",
+            static_cast<unsigned>(target->playerId),
+            static_cast<unsigned>(target->tag),
+            static_cast<unsigned>(target->country));
 
-    // CStartAICommand: the same 0x18D event the vanilla player-lost Quit handler
-    // sends. The legacy string is at +0x08 (size +0x18, capacity +0x1C), the
-    // country tag at +0x3C and the country index at +0x40 (not the player name:
-    // the old code wrote a pointer/length there, which the engine ignored).
-    void* event = allocate(kKickEventSize);
-    if (!event) return;
-    memset(event, 0, kKickEventSize);
-    char* bytes = static_cast<char*>(event);
-    *reinterpret_cast<uint32_t*>(bytes + 0x04) = kKickEventType;
-    bytes[0x08] = '\0';
-    *reinterpret_cast<uint32_t*>(bytes + 0x18) = 0;
-    *reinterpret_cast<uint32_t*>(bytes + 0x1C) = 15;
-    *reinterpret_cast<uint32_t*>(bytes + 0x2C) = 0x496;
-    *reinterpret_cast<uint32_t*>(bytes + 0x30) = 0x496;
-    *reinterpret_cast<uint16_t*>(bytes + 0x34) = 0xFFFF;
-    *reinterpret_cast<uint16_t*>(bytes + 0x36) = 0;
-    *reinterpret_cast<uint32_t*>(bytes + 0x38) = 0;
-    *reinterpret_cast<uint32_t*>(bytes + 0x3C) = target->tag;
-    *reinterpret_cast<uint32_t*>(bytes + 0x40) = target->country;
-    *reinterpret_cast<void**>(bytes) =
-        reinterpret_cast<void*>(g_gameImageBase + kKickEventVtableRva);
-
-    send(session, event);
-    if (g_log) {
-        g_log("host_only_kick: kicked '%s' (id %u, tag 0x%X, country %u); session remove + "
-              "CAddPlayer + CStartAICommand 0x%X sent",
-              playerName[0] ? playerName : "?",
-              static_cast<unsigned>(target->playerId),
-              static_cast<unsigned>(target->tag),
-              static_cast<unsigned>(target->country),
-              kKickEventType);
+    // Step 4: remove the player from the session. This makes the kicked client
+    // return to the frontend, exactly like pressing Resign. The country is *not*
+    // handed to the AI here: the host decides with the native CONT_AI button.
+    if (canRemove) {
+        removePlayer(session, target->playerId);
+        KickLog("after removal, player id %u still listed=%u",
+                static_cast<unsigned>(target->playerId),
+                static_cast<unsigned>(PlayerIdStillInSession(target->playerId) ? 1u : 0u));
+    } else {
+        KickLog("no session remove slot; the client may stay connected");
     }
+    KickLog("kick done: '%s' (id %u, tag 0x%X, country %u); lost dialog=%u, "
+            "connection closed; AI left to the host (CONT_AI)",
+            playerName[0] ? playerName : "?",
+            static_cast<unsigned>(target->playerId),
+            static_cast<unsigned>(target->tag),
+            static_cast<unsigned>(target->country),
+            static_cast<unsigned>(dialogShown ? 1u : 0u));
 }
 
 // GUI callback: the delegate is {vtable 0x00E0A560, self = RowKickTarget*,
 // handler} and the button-click slot calls the handler with ECX = self and no
-// arguments.
+// arguments. Every native call inside the kick is guarded: a stale row must
+// never take the game down.
 void __fastcall v2dll_RowKickClicked(void* self, void* unusedEdx) {
     (void)unusedEdx;
     if (!self) return;
-    SendRowKickEvent(static_cast<RowKickTarget*>(self));
+    {
+        const RowKickTarget* target = static_cast<const RowKickTarget*>(self);
+        const long slot = static_cast<long>(target - &g_rowKickTargets[0]);
+        KickLog("row button clicked (slot=%d self=0x%08X player=0x%08X id=%u tag=0x%X "
+              "country=%u)",
+              (slot >= 0 && slot < static_cast<long>(kMaxRowKickTargets))
+                  ? static_cast<int>(slot) : -1,
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(self)),
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(target->player)),
+              static_cast<unsigned>(target->playerId),
+              static_cast<unsigned>(target->tag),
+              static_cast<unsigned>(target->country));
+    }
+    __try {
+        SendRowKickEvent(static_cast<RowKickTarget*>(self));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (InterlockedIncrement(&g_rowKickClickFaultLogged) == 1) {
+            KickLog("the kick click faulted; nothing was sent");
+        }
+    }
 }
 
 // Called after FUN_0064F850 rebuilt the player rows. Walks the rows and the
 // session players in parallel and registers one `v2dll_kick` delegate per row.
 // The button is shown only on the host and never on the host's own row.
-void RegisterRowKickButtons(void* gameObject) {
-    if (!gameObject || !g_gameImageBase) return;
+void RegisterRowKickButtonsUnsafe(void* gameObject) {
     g_rowKickCount = 0;
     void* playerList = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
-    if (!playerList) return;
+    if (!playerList || !RehostReadableBytes(playerList, 0x40)) return;
     void* player = *reinterpret_cast<void**>(
         static_cast<char*>(playerList) + kPlayerListOffset);
     void* row = *reinterpret_cast<void**>(
@@ -5989,19 +9036,34 @@ void RegisterRowKickButtons(void* gameObject) {
         using GetLocalPlayerFn = void* (__cdecl*)(void* list);
         const GetLocalPlayerFn getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
             g_gameImageBase + kGetLocalPlayerRva);
-        if (getLocalPlayer) {
+        if (getLocalPlayer && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getLocalPlayer))) {
             localNode = getLocalPlayer(playerList);
             if (localNode == static_cast<char*>(playerList) + 0x28) localNode = nullptr;
         }
     }
+    if (InterlockedIncrement(&g_rowKickWalkLogged) == 1) {
+        KickLog("Tab rows=0x%08X players=0x%08X list=0x%08X host=%u localId=%d",
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(row)),
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(player)),
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(playerList)),
+              static_cast<unsigned>(isHost ? 1u : 0u), static_cast<int>(localId));
+    }
+    // The Tab list is rebuilt by the engine; keep the detailed row mapping in
+    // the log for the first few rebuilds only so the file stays readable.
+    const bool logMapping = InterlockedIncrement(&g_rowKickMappingLogs) <= 12;
     uint32_t index = 0;
     while (row && player && index < kMaxRowKickTargets) {
+        if (!RehostReadableBytes(row, 0x10) ||
+            !RehostReadableBytes(player, kPlayerCountryOffset + 4)) {
+            break;
+        }
         void* rowWindow = *reinterpret_cast<void**>(row);
-        // +0x48 is the pure find. +0x34 is create-or-find and dereferences
-        // [window+0x30], which is null while the row is being built: that was
-        // the crash when the Tab player list opened.
-        void* button = rowWindow
-            ? FindNamedControl(rowWindow, kWindowFindControlSlot, "v2dll_kick")
+        // The button is a guiButtonType, so it is fetched with the button
+        // getter (+0x38). +0x48 only finds checkboxes; +0x34 is create-or-find
+        // and faults while the row is still being built.
+        uint32_t buttonSlot = 0;
+        void* button = (rowWindow && RehostReadableBytes(rowWindow, 0x38))
+            ? FindRowControl(rowWindow, "v2dll_kick", &buttonSlot)
             : nullptr;
         const uint32_t playerId = *reinterpret_cast<uint32_t*>(
             static_cast<char*>(player) + kPlayerIdOffset);
@@ -6009,7 +9071,10 @@ void RegisterRowKickButtons(void* gameObject) {
             (localNode != nullptr && player == localNode) ||
             (localId >= 0 && static_cast<int32_t>(playerId) == localId);
         if (button) {
-            SetControlVisible(button, isHost && !isLocal);
+            // Flag only: the row list is being walked inside the engine's own
+            // rebuild, so the Show/Hide virtuals (which notify the parent
+            // window) must not run here.
+            SetControlVisibleInternal(button, isHost && !isLocal, false);
             if (isHost && !isLocal) {
                 RowKickTarget& target = g_rowKickTargets[index];
                 target.gameObject = gameObject;
@@ -6028,27 +9093,84 @@ void RegisterRowKickButtons(void* gameObject) {
                     RegisterGuiCallback(button, &g_rowKickDelegates[index]);
                 }
                 g_rowKickControls[index] = button;
+                if (logMapping) {
+                    KickLog("row slot %u -> row=0x%08X player=0x%08X id=%u tag=0x%X "
+                            "country=%u button=0x%08X (getter +0x%02X)",
+                            static_cast<unsigned>(index),
+                            static_cast<unsigned>(reinterpret_cast<uintptr_t>(row)),
+                            static_cast<unsigned>(reinterpret_cast<uintptr_t>(player)),
+                            static_cast<unsigned>(playerId),
+                            static_cast<unsigned>(target.tag),
+                            static_cast<unsigned>(target.country),
+                            static_cast<unsigned>(reinterpret_cast<uintptr_t>(button)),
+                            static_cast<unsigned>(buttonSlot));
+                }
                 ++index;
             } else if (isLocal) {
-                if (InterlockedIncrement(&g_rowKickLocalSkippedLogged) == 1 && g_log) {
-                    g_log("host_only_kick: the local player row has no kick button");
+                if (InterlockedIncrement(&g_rowKickLocalSkippedLogged) == 1) {
+                    KickLog("the local player row has no kick button");
                 }
             }
+        } else if (logMapping) {
+            // The row exists but has no kick control. Probe one control of each
+            // type through its own getter, so the log tells apart "the loaded
+            // menubar.gui is not ours" from "the name lookup is wrong":
+            // +0x48 checkbox, +0x44 icon, +0x3c text, +0x38 button.
+            auto present = [rowWindow](uint32_t slot, const char* probeName) -> unsigned {
+                if (!rowWindow) return 0;
+                void* control = FindNamedControl(rowWindow, slot, probeName);
+                return (control && LooksLikeGuiControl(control)) ? 1u : 0u;
+            };
+            const uintptr_t vtableValue = rowWindow
+                ? reinterpret_cast<uintptr_t>(*reinterpret_cast<void**>(rowWindow))
+                : 0;
+            KickLog("row 0x%08X vt=0x%08X (rva=0x%06X) has no v2dll_kick control "
+                    "(player=0x%08X id=%u; shield=%u minishield=%u name=%u "
+                    "name_label=%u)",
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(row)),
+                    static_cast<unsigned>(vtableValue),
+                    static_cast<unsigned>(vtableValue - g_gameImageBase),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(player)),
+                    static_cast<unsigned>(playerId),
+                    present(0x48, "shield"), present(0x44, "minishield_strikeout"),
+                    present(0x38, "name"), present(0x3c, "name_label"));
         }
         row = *reinterpret_cast<void**>(
             static_cast<char*>(row) + kTabEntryListNextOffset);
         player = *reinterpret_cast<void**>(
             static_cast<char*>(player) + kPlayerNextOffset);
     }
+    if ((row || player) && logMapping) {
+        KickLog("row/player lists ended unevenly (row=0x%08X player=0x%08X slots=%u)",
+                static_cast<unsigned>(reinterpret_cast<uintptr_t>(row)),
+                static_cast<unsigned>(reinterpret_cast<uintptr_t>(player)),
+                static_cast<unsigned>(index));
+    }
     g_rowKickCount = index;
     if (index > 0) {
-        if (InterlockedIncrement(&g_rowKickInstalledLogged) == 1 && g_log) {
-            g_log("host_only_kick: registered %u per-row kick button(s)", index);
+        if (InterlockedIncrement(&g_rowKickInstalledLogged) == 1) {
+            KickLog("registered %u per-row kick button(s)", index);
         }
     } else if (isHost) {
-        if (InterlockedIncrement(&g_rowKickMissingLogged) == 1 && g_log) {
-            g_log("host_only_kick: no v2dll_kick control found in the Tab player rows; "
+        if (InterlockedIncrement(&g_rowKickMissingLogged) == 1) {
+            KickLog("no v2dll_kick control found in the Tab player rows; "
                   "add it to player_entry and short_player_entry in interface/menubar.gui");
+        }
+    }
+}
+
+// The walk touches engine-owned row/player/control objects that are rebuilt by
+// the native builder. Any fault here must not take the game down: the next Tab
+// rebuild registers the buttons again.
+void RegisterRowKickButtons(void* gameObject) {
+    if (!gameObject || !g_gameImageBase) return;
+    __try {
+        RegisterRowKickButtonsUnsafe(gameObject);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rowKickCount = 0;
+        if (InterlockedIncrement(&g_rowKickFaultLogged) == 1) {
+            KickLog("walking the Tab player rows faulted; the kick buttons "
+                  "are retried on the next rebuild");
         }
     }
 }
@@ -6074,10 +9196,10 @@ bool InstallTabKick(uintptr_t imageBase) {
                                   secondCall,
                                   reinterpret_cast<uintptr_t>(&v2dll_TabPlayerListHook),
                                   &original);
-    if (g_log) {
-        g_log("host_only_kick: Tab player-list hooks first=%u second=%u; the per-row "
-              "v2dll_kick buttons are wired when the Tab panel is rebuilt",
-              static_cast<unsigned>(first), static_cast<unsigned>(second));
+    {
+        KickLog("Tab player-list hooks first=%u second=%u; the per-row "
+                "v2dll_kick buttons are wired when the Tab panel is rebuilt",
+                static_cast<unsigned>(first), static_cast<unsigned>(second));
     }
     return first || second;
 }
@@ -6117,6 +9239,7 @@ static bool InstallDailyHotspotHooks(
         !g_fireOnTime &&
         !g_guardMissingModifiers &&
         !g_kickFeatureEnabled &&
+        !g_lanScan &&
         g_greatNationsCountOverride <= 8 &&
         g_eventScanIntervalDays == 2 &&
         !g_disableMap3DSceneRender) {
@@ -6357,22 +9480,24 @@ static bool InstallDailyHotspotHooks(
         }
     }
     if (g_stableChecksum) {
-        if (InstallStableLobbyChecksum(imageBase)) {
+        g_stableChecksumActive = InstallStableLobbyChecksum(imageBase);
+        if (g_stableChecksumActive) {
             installed = true;
             logFunction("stable_checksum active: map/cache/time contribution at RVA 0x%06X is zero and the lobby checksum string is fixed to AAAA at RVA 0x%06X",
                         kLobbyChecksumTimeCallRva, kLobbyChecksumStringRva);
             WriteSkipLogLine("--- stable_checksum enabled; the lobby checksum string is always AAAA and map/cache/time is ignored, so rehosts keep the same checksum ---\r\n");
         } else {
+            g_stableChecksumActive = false;
             logFunction("stable_checksum rejected by guarded byte check at RVA 0x%06X/0x%06X",
                         kLobbyChecksumTimeCallRva, kLobbyChecksumStringRva);
         }
     }
-    if (g_autoRehost || g_cleanStateOnMenu) {
+    if (g_autoRehost || g_cleanStateOnMenu || g_lanScan) {
         if (InstallAutoRehost(imageBase)) {
             installed = true;
             if (g_autoRehost) {
                 logFunction("auto_rehost active at player-lost vtable slot RVA 0x%06X; the player-lost dialog gets a Rehost button that saves '%s', returns everyone to the multiplayer frontend and rehosts automatically (host_lobby_wait_ms=%lu client_join_delay_ms=%lu timeout=%lu)",
-                            kPlayerLostWindowSlotRva, kRehostSavePath,
+                            kPlayerLostWindowSlotRva, g_rehostSavePath,
                             static_cast<unsigned long>(g_rehostHostLobbyWaitMs),
                             static_cast<unsigned long>(g_rehostClientJoinDelayMs),
                             static_cast<unsigned long>(g_rehostTimeoutMs));
@@ -6385,6 +9510,20 @@ static bool InstallDailyHotspotHooks(
             }
         } else {
             logFunction("auto_rehost rejected by vtable check; native player-lost window retained");
+        }
+    }
+    if (g_lanScan) {
+        if (InstallLanScan(imageBase)) {
+            installed = true;
+            logFunction("lan_scan active: UDP discovery on port %u every %u ms; hosts in "
+                        "the lobby beacon and clients on the multiplayer frontend list "
+                        "'My game player checksum' (Radmin/Hamachi)",
+                        static_cast<unsigned>(g_lanScanPort),
+                        static_cast<unsigned>(g_lanScanIntervalMs));
+            WriteSkipLogLine("--- lan_scan enabled; direct-play lobbies on Radmin/Hamachi are "
+                             "discovered over UDP and listed as 'My game player checksum' ---\r\n");
+        } else {
+            logFunction("lan_scan rejected by guarded CALL/branch check; native Scan retained");
         }
     }
     if (g_disableMap3DSceneRender) {
@@ -6487,11 +9626,24 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     if (!api || api->size < sizeof(V2ModAPI) || api->apiVersion != V2MOD_API_VERSION || !api->gameBase) {
         return 0;
     }
+    // Remember the mod the launcher passed (-mod=mod/<name>.mod) and resolve the
+    // save folder before anything logs or writes a path. The engine saves in
+    // "mod/<moddir>/save games/" while a mod is active, so a hard-coded
+    // "save games/r.v2" would point at a folder the game never reads.
+    if (api->modFolder && api->modFolder[0]) {
+        _snprintf_s(g_modFolderPath, sizeof(g_modFolderPath), _TRUNCATE, "%s",
+                    api->modFolder);
+    }
+    ResolveRehostSavePath();
     const bool optimizerInitialized = InstallDailyHotspotHooks(api->gameBase, api->modFolder, api->Log);
+    // Log where the Tab kick button is expected. The engine loads the mod's
+    // interface/menubar.gui instead of the game one when it exists, so both are
+    // reported.
+    LogKickGuiOverlayCheck(api->modFolder);
 
     // The lobby save list is populated once, at startup, right after this
-    // plugin returns. Seed "save games/r.v2" with the newest existing save so
-    // the automatic rehost lobby always has a selectable item.
+    // plugin returns. Seed the rehost save with the newest existing save so the
+    // automatic rehost lobby always has a selectable item.
     PrepareRehostSaveCopy();
 
     // Install the multiplayer features from The Grand Loader in this V2DLL plugin.

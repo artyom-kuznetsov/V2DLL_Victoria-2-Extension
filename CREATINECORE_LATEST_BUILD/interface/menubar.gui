@@ -1127,7 +1127,8 @@ guiTypes = {
 				shortcut = "<"
 				Orientation = "LOWER_RIGHT"
 		}
-	
+
+
 
 ##### CHAT WINDOW
 		
@@ -1207,7 +1208,6 @@ guiTypes = {
 				Orientation = "UPPER_LEFT"
 				shortcut = ""
 			}
-			
 			guiButtonType = {
 				name = "closebutton"
 				position = { x = 586 y = -3 }
@@ -1621,6 +1621,21 @@ guiTypes = {
 			position = { x= 0 y = 0 }
 			Orientation = "UPPER_LEFT"
 		}
+
+		# Per-player kick button ([Multiplayer] host_only_kick=1). Only the
+		# host sees it, and never on its own flag. Sits above the country
+		# flag because this short entry is used when there are many players.
+		guiButtonType = {
+			name = "v2dll_kick"
+			position = { x = 7 y = -13 }
+			quadTextureSprite = "GFX_button_kick_small"
+			tooltip = ""
+			tooltipText = ""
+			delayedTooltipText = ""
+			buttonText = ""
+			buttonFont = "vic_18_black"
+			Orientation = "UPPER_LEFT"
+		}
 	}
 	## chat player entry	
 	windowType = {
@@ -1678,6 +1693,21 @@ guiTypes = {
 			name ="minishield_strikeout"
 			spriteType = "GFX_minishield_strikeout"
 			position = { x= 0 y = 0 }
+			Orientation = "UPPER_LEFT"
+		}
+
+		# Per-player kick button ([Multiplayer] host_only_kick=1). Only the
+		# host sees it, and never on its own name. Sits above the player name
+		# because this full entry is used when there are few players.
+		guiButtonType = {
+			name = "v2dll_kick"
+			position = { x = 22 y = -13 }
+			quadTextureSprite = "GFX_button_kick_small"
+			tooltip = ""
+			tooltipText = ""
+			delayedTooltipText = ""
+			buttonText = ""
+			buttonFont = "vic_18_black"
 			Orientation = "UPPER_LEFT"
 		}
 		

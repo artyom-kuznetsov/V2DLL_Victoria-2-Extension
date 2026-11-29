@@ -362,58 +362,180 @@ que ejecuta la función nativa y después recorre las filas:
 1. Camina en paralelo la lista de filas (`gameObj+0x1618`; nodo: `[0]` ventana,
    `[1]` anterior, `[2]` siguiente) y la lista de jugadores de la sesión
    (`DAT_012588e8+0x18`; siguiente en `+0x3C`), igual que el constructor nativo.
-   En cada fila busca el control `v2dll_kick` con el slot `+0x48` de la
-   ventana, que es **solo búsqueda** (`0x009A4610`). No se puede usar `+0x34`:
-   ese slot es "crear o buscar" (`0x009A34F0`) y desreferencia `[ventana+0x30]`,
-   que todavía es nulo mientras la fila se está construyendo; era la causa del
-   cuelgue al abrir la lista de países del Tab. El `v2dll_kick` es un botón
-   **nuevo e independiente** declarado en `interface/menubar.gui`, dentro de
-   `player_entry` (`22,-13`, encima del nombre) y de `short_player_entry`
-   (`7,-13`, encima de la bandera). No se usa el `button_kick` nativo.
+   En cada fila busca el control `v2dll_kick`. Los getters de la ventana
+   (`CFixedWindow`) son **por tipo**: `+0x38` botón (`guiButtonType`), `+0x3c`
+   texto, `+0x40` edit, `+0x44` icono y `+0x48` checkbox. El constructor nativo
+   usa `+0x48` para `shield` y `+0x44` para `minishield_strikeout`
+   (`0x00650301` / `0x00650334`), por eso `+0x48` nunca encontraba un botón.
+   El plugin prueba `+0x38`, `+0x40`, `+0x48`, `+0x44` y `+0x3c` y se queda con
+   el primer control que valida (puntero legible, vtable dentro de la imagen y
+   primer slot de código); así no depende de una única ranura. **No se usa
+   `+0x34`**: en esta clase es el *create-or-find* y revienta mientras la fila
+   se está construyendo. El `v2dll_kick` es un botón **nuevo e independiente**
+   declarado en `interface/menubar.gui`, dentro de `player_entry` (`22,-13`,
+   encima del nombre) y de `short_player_entry` (`7,-13`, encima de la
+   bandera). No se usa el `button_kick` nativo.
 2. Decide la visibilidad: el botón solo se muestra si el rol de sesión
    (`DAT_012589AC`; `1` = anfitrión) es `1` y la fila no es el jugador local.
    El jugador local se resuelve como `FUN_0068B610`: `DAT_012588e8+0xB24` →
    vtable `+0x44` → objeto `+0x6C` (id); como respaldo se compara el puntero
-   del nodo devuelto por `FUN_0068B610` (RVA `0x0028B610`). La visibilidad se
-   cambia con los slots correctos de `CEU3Button` (vtable `0x00E08BEC`):
-   `+0x34` = `Show()` (`0x009EFEF0`, pone `control+0x4F = 1`) y `+0x38` =
-   `Hide()` (`0x009EFEB0`, pone `control+0x4F = 0`). El byte que lee el render
-   es `+0x4F` (`0x009A3CCC`), no `+0x64`; versiones anteriores llamaban a
-   `+0x38` para mostrar y por eso ocultaban el botón.
+   del nodo devuelto por `FUN_0068B610` (RVA `0x0028B610`). En esta ruta solo
+   se escribe el byte de visibilidad `control+0x4F` (el que lee el render,
+   `0x009A3CCC`) y **no** se llaman `Show()`/`Hide()` (`0x009EFEF0` /
+   `0x009EFEB0`): esos slots avisan a la ventana padre
+   (`[control+0xA0]->vtable[0x34]`, `0x009A34F0`) y reentran el layout justo
+   mientras se recorre la lista de filas. El byte basta para dibujar u ocultar.
 3. Registra un delegado por fila `{vtable 0x00E0A560, self = RowKickTarget*,
    handler}`. El slot 2 de esa vtable (`0x00737D00`) llama al handler con
-   `ECX = self` y sin argumentos de pila. `RowKickTarget` guarda
-   `gameObject`, el nodo del jugador, su id (`+0x1C`), el tag (`+0x20`) y el
-   índice de país (`+0x24`). Al ser `self` un puntero propio, cada botón sabe
-   exactamente a qué jugador expulsa; no hay que seleccionar el nombre primero.
+   `ECX = self` y sin argumentos de pila. **El objeto debe medir 0x30 bytes**:
+   la misma vtable tiene otros siete slots que saltan a `+0x0C`, `+0x10`,
+   `+0x14`, `+0x18`, `+0x20` y `+0x28`, y el motor los despacha con eventos de
+   actualización/ratón. Con un delegado de 12 bytes esos campos caían en el
+   delegado siguiente (o fuera del array), de modo que el juego saltaba a un
+   puntero de `.rdata` o llamaba al handler de otra fila: eso era el cuelgue al
+   abrir el Tab. Los campos `+0x0C … +0x2C` van a nulo, y cada slot nativo
+   comprueba el nulo antes de saltar, así que cualquier evento que no sea el
+   clic es inofensivo. `RowKickTarget` guarda `gameObject`, el nodo del
+   jugador, su id (`+0x1C`), el tag (`+0x20`) y el índice de país (`+0x24`). Al
+   ser `self` un puntero propio, cada botón sabe exactamente a qué jugador
+   expulsa; no hay que seleccionar el nombre primero.
 
 Al pulsar un botón, el handler vuelve a comprobar el rol (solo `1` =
 anfitrión), rechaza el id local y recorre otra vez la lista de la sesión para
 refrescar id/tag/país desde el nodo vivo; si el jugador ya no está, ignora el
 clic (la fila puede sobrevivir al jugador). Después:
 
-1. Localiza la sesión por `gameObj->vtable+0x44` (objeto de red) y
-   `[objetoRed+0x38]` (sesión), igual que el kick nativo del lobby
-   (`FUN_00696360`) y el handler de Quit de `player_lost_window`
-   (`FUN_0064A580`).
-2. Llama al slot `+0x40` de la vtable de sesión con el id del jugador
-   objetivo: es la misma llamada que usa el kick nativo del lobby para
-   quitarlo y desconectarlo; el cliente expulsado vuelve al frontend.
-3. Construye `CAddPlayer` con `FUN_0072BA30` (RVA `0x0032BA30`, `__stdcall`,
-   4 argumentos, `ret 0x10`, objeto de 0x60 bytes: evento `0x18D`, vtable
-   `0x00E121DC`, nombre del jugador en `+0x3C`, id en `+0x58`) y lo manda por
-   el slot `+0x18`: es lo que hace que todos los clientes quiten al jugador de
-   sus listas, igual que el kick nativo.
-4. Construye y envía `CStartAICommand` (evento `0x18D`, vtable `0x00E121DC`,
-   0x44 bytes) con el tag en `+0x3C` y el índice de país en `+0x40` (no el
-   nombre: versiones anteriores escribían ahí un puntero y una longitud, que el
-   motor ignoraba), y lo manda por el slot `+0x18` de la vtable de sesión. Así
-   el país pasa a la IA y la partida sigue.
+1. Localiza la sesión por el idler activo:
+   `DAT_012588e8+0xB24 -> vtable+0x44` (objeto de red) y
+   `[objetoRed+0x38]` (sesión). Es la cadena que usa el motor en todas partes
+   (`FUN_0064F850` en `0x64FD04`, kick nativo `FUN_007746F0` en `0x77471D`) y
+   la misma que resuelve el id local. **No** vale la vtable del objeto de chat
+   (`gameObj->vtable+0x44`): devuelve un objeto distinto y el kick se quedaba
+   en un `return` silencioso.
+2. Encóla la conexión para cierre con `FUN_009B1100` (RVA `0x005B1100`),
+   exactamente como el kick nativo (`FUN_007746F0` en `0x77472E`, justo antes
+   del borrado). Toma el objeto de red en `ESI` y el id en `EDX` (por eso va por
+   un thunk *naked*), mapea el id a un id de conexión con `sesión->vtable+0x44`
+   y añade la conexión a la lista de cierre del objeto de red (`+0xE8`).
+   **Sin este paso el jugador sale de la lista de la sesión pero el socket no
+   se cierra y el cliente sigue jugando.** Va antes de marcar al jugador como
+   perdido para que el mapeo id→conexión vea el nodo de conexión intacto.
+3. **Marca al jugador como "perdido" con `FUN_009B0F50`** (RVA `0x005B0F50`,
+   `__stdcall`, `ret 8`, argumentos `(objetoRed, idJugador)`). Es el mismo
+   manejador que el motor ejecuta cuando un cliente se rinde o se desconecta:
+   marca el nodo de conexión, pone `objetoRed+0x64 = 1` y añade el id a la cola
+   de perdidos `objetoRed+0x70` (nodos `+0` id, `+4` prev, `+8` next; cola en
+   `+0x74`, contador en `+0x78`). Si el id no aparece en la lista de conexiones
+   (`+0x58`) la cola queda vacía y el diálogo no se muestra (se registra en el
+   log). Esta cola es exactamente lo que consume el diálogo nativo.
+4. **Crea y muestra el diálogo de jugador perdido** con la ruta nativa:
+   - idler = `DAT_012588e8+0xB24`; la ventana vive en `idler+0xB54`.
+   - Si ya había una ventana de un kick anterior se oculta (`window+0x08 ->
+     +0x18`, puntero de `Hide` en `+0x38`) y se **recrea**: el constructor
+     nativo siempre asigna una ventana nueva, y reutilizarla acumularía los
+     nombres de kicks anteriores en la lista `+0x90`.
+   - La ventana se crea llamando al slot `+0x108` de la vtable del idler
+     (`FUN_0064EF50`, RVA `0x0024EF50`). Si `auto_rehost=1` ese slot es el hook
+     del plugin, así que el botón Rehost se registra igual que en la ruta nativa.
+   - Se rellena con `ventana->vtable[1](ventana, 5)` (`FUN_006491D0`, RVA
+     `0x002491D0`, modo `5`): drena la cola `objetoRed+0x70`, copia cada jugador
+     a la lista `ventana+0x90` (id en `+0x1C`, next en `+0x3C`), manda el
+     `CAddPlayer` nativo (así todos los clientes quitan al jugador de sus
+     listas), rellena la lista `{tag,país}` de `ventana+0xA0` y muestra la
+     ventana. El país y el nombre que ve el host salen de aquí.
+   - Se hace **antes** del borrado de sesión, porque el modo 5 resuelve el
+     jugador con `FUN_0068B500(DAT_012588e8, id)` y necesita que siga en la
+     sesión.
+5. Llama al slot `+0x40` de la vtable de sesión con el id del jugador objetivo:
+   es la misma llamada que usa el kick nativo del lobby para quitarlo y
+   desconectarlo; el cliente expulsado vuelve al frontend, igual que si hubiera
+   pulsado *Resign*. **No se envía `CStartAICommand` automático**: la IA la
+   asigna el host con el botón nativo `CONT_AI` del diálogo (que consume la
+   lista `{tag,país}` de `ventana+0xA0`).
 
-En los clientes los botones se ocultan (`Hide()`, `control+0x4F = 0`) y el
-handler se ignora aunque llegue un clic. Antes de registrar el delegado se
-recorre la lista de listeners (`control+0x54`: cabeza en `+0x04`, siguiente del
-nodo en `+0x08`, delegado en `+0x00`) para no añadirlo dos veces.
+En los clientes los botones se ocultan escribiendo solo el flag de visibilidad
+(`control+0x4F = 0`, sin llamar a `Hide()`, que notifica al padre y reentra en el
+layout durante el rebuild) y el handler se ignora aunque llegue un clic. Antes de
+registrar el delegado se recorre la lista de listeners (`control+0x54`: cabeza en
+`+0x04`, siguiente del nodo en `+0x08`, delegado en `+0x00`) para no añadirlo dos
+veces.
+
+**Botón `CONT_AI` (dejar el país a la IA).** El botón es el `quit_button` del
+`.gui`; `FUN_00648CC0` lo enlaza con `FUN_0064A580` y guarda el glue en
+`ventana+0x64` (`{vtable, self, handler}` con el handler en `ventana+0x6C`). El
+handler nativo envía un `CStartAICommand` (`0x18D`) por cada par `{tag,país}` de
+`ventana+0xA0`; cada peer lo aplica con `FUN_00687A70`, que **no valida nada**:
+
+```c
+*(uint32_t *)(*(uint32_t *)(juego + 0xAEC) + pais * 4) = 0;
+*(uint32_t *)((*(uint32_t **)(DAT_012587e4 + 4))[pais] + 0x208) = ia;
+```
+
+Si el par es viejo (o `juego+0xAEC` todavía no existe, p. ej. en el lobby) la
+escritura pasa por basura y el juego cae al pulsar el botón. El plugin
+redirige `ventana+0x6C` a `v2dll_PlayerLostAiClicked`, que:
+
+1. Valida que `juego+0xAEC`/`+0xAF0` existan, que `país < nº de países` y que
+   `(DAT_012587e4+4)[país]` sea un objeto de país legible.
+2. Registra en el log cada par (`CONT_AI pair N: node=... tag=... country=...`)
+   y el estado del mundo (`ai-array=...`, `countries=...`, `world-ready=...`).
+3. Si todo es válido, **aplica primero la IA en local** llamando a
+   `FUN_00687A70(juego, tag, país)` para cada par, dentro de `__try/__except`.
+   Es la misma función que ejecuta cada peer al recibir el evento, y repetirla
+   es inocuo (`FUN_00687A70` sale en cuanto existe una IA para ese país). Si
+   falla, el `CStartAICommand` **no se envía** y ningún cliente puede caer.
+4. Si la aplicación local va bien, reejecuta el handler nativo
+   (`FUN_0064A580`) dentro de `__try/__except`: vuelve a aplicar (no-op) y
+   envía el `CStartAICommand` para que todos los peers converjan.
+5. Si algo no cuadra, libera la lista `+0xA0`, oculta la ventana y escribe
+   `CONT_AI refused: ...` (o `CONT_AI pre-apply faulted ...`) sin enviar el
+   `CStartAICommand`.
+
+**El delegado del botón Rehost es estático, no vive en la ventana.** El único
+hueco libre de `player_lost_window` es `+0x70 … +0x8C`, pero la vtable de
+callbacks lee el delegado hasta `+0x28` (`+0x08` clic, `+0x0C`, `+0x10`,
+`+0x14`, `+0x18`, `+0x1C`, `+0x20`, `+0x24`, `+0x28`). Un delegado en `+0x70`
+llegaba hasta `+0xA0` y machacaba la lista de perdidos (`+0x90`) y la de
+`{tag,país}` (`+0xA0`); en cuanto el modo 5 las rellenaba, cualquier evento
+despachado al slot 1/7/9 saltaba a la cabeza/cola/cuenta de la lista y
+crasheaba. Ahora `g_rehostDelegate` es global y solo se guarda el puntero a la
+ventana actual en `g_rehostDelegateWindow`.
+
+**Log del kick.** Todo el flujo escribe en `v2dll_country_daily_optimizer.log`
+(el mismo fichero del plugin, junto al INI) con el prefijo `kick:` y también se
+reenvía al log del lanzador. Líneas útiles:
+
+- `row slot N -> row=... player=... id=... tag=... country=... button=...
+  (getter +0x38)`: mapeo fila→jugador al reconstruir el Tab (solo las 12
+  primeras reconstrucciones, para no inundar el fichero). El `getter` dice qué
+  ranura del vtable devolvió el botón; lo normal es `+0x38`.
+- `row 0x... vt=0x... (rva=0x......) has no v2dll_kick control (... shield=...
+  minishield=... name=... name_label=...)`: la fila no tiene el botón.
+  `shield=1 minishield=1 name=1 name_label=1` confirma que el `menubar.gui`
+  cargado sí es el de la plantilla (`name` es un `guiButtonType` que ya existía,
+  así que `name=1` valida el getter `+0x38`); si además no aparece
+  `v2dll_kick`, al fichero cargado le falta el bloque del botón.
+- `row button clicked (slot=N ...)`: qué slot recibió el clic. Si el `id` no es
+  el del jugador cuya fila se pulsó, el problema es el emparejamiento
+  fila/jugador, no la red.
+- `kick target '<nombre>' (node=... id=... tag=... country=...)`: jugador real
+  que se va a expulsar.
+- `lost queue: queued=1 in-queue=1 idler=0x...`: el jugador entró en la cola de
+  perdidos nativa. Si `in-queue=0`, el id no estaba en la lista de conexiones
+  (`objetoRed+0x58`) y el diálogo no se mostrará (el kick seguirá cerrando la
+  conexión).
+- `player-lost dialog shown=1 for '<nombre>' (... tag=... country=...)`: el
+  diálogo nativo se creó y se mostró con ese jugador; el host ya puede pulsar
+  `CONT_AI` o `continue`.
+- `network object=... vtable=...; session=... vtable=...; send=... remove=...
+  connection-id=...`: objetos de red resueltos y direcciones de los slots.
+- `removing player id N (... connection queued=... connection id=...)`: el
+  `connection id` es lo que devuelve `sesión->vtable+0x44`; **si sale `-1` la
+  sesión no conoce ese id** y el kick no puede funcionar.
+- `after removal, player id N still listed=0|1`: confirma si el borrado se
+  aplicó de verdad.
+- `kick done: '<nombre>' (...) lost dialog=1, connection closed; AI left to the
+  host (CONT_AI)`: resumen final.
 
 
 ### Checksum estable del lobby (`[Multiplayer]`)
@@ -449,6 +571,37 @@ registradas aunque el lobby no las compare. Todos los jugadores deben usar el
 mismo valor. Sin estos parches, el flujo de guardar y rehospedar puede rechazar
 a un cliente cuyo `time` se regeneró después.
 
+Con `stable_checksum=0` el parche no se instala y el beacon de `lan_scan` lee el
+checksum real de `game+0xDC` (cadena legacy: `char buffer[16]`, tamaño en `+0x10`
+y capacidad en `+0x14`). Esa lectura es la única del camino de red que dependía
+de memoria del motor: al entrar al lobby el anfitrión empieza a emitir beacons y
+el objeto puede conservar un puntero heap de una sesión anterior, así que el
+acceso se hace con `__try/__except`, se valida el puntero con
+`VirtualQuery` (`RehostReadableBytes`) y solo se aceptan 4 caracteres
+imprimibles. Si la cadena todavía no está escrita, el beacon recalcula el
+checksum igual que el motor: `idler = [game+0xB24]`,
+`obj = idler->vtable[0x100]()`, `suma = [obj+0x2c] + [obj+0x30]` y cuatro letras
+`A`–`Z` con `suma % 26`, `(suma>>4) % 26`, `(suma>>8) % 26` y `(suma>>12) % 26`.
+Solo si tampoco se puede calcular usa `????` y escribe una sola línea en
+`hostjoin.log`; la partida se sigue listando y se puede entrar.
+El nombre del jugador y el nombre de la partida usan la misma copia protegida.
+La lista muestra `My game jugador checksum` (el nombre de la sala se fuerza a
+`My game`).
+
+Además de los beacons broadcast, `lan_scan` lee `v2dll_direct.ini` (se crea
+junto al INI del plugin) con una lista de hosts directos:
+
+```ini
+[Direct]
+servers=victoria2.ddns.net
+```
+
+También acepta `server1=`, `server2=`, etc. Cada entrada puede ser `host` o
+`host:puerto` (por defecto `lan_scan_port`, 1639). El plugin resuelve el nombre
+por DNS, envía una consulta `V2DLLSCAN Q` unicast y solo agrega la partida a la
+lista si el host contesta con su beacon, es decir, si está en el lobby y se
+puede unir.
+
 
 ### Guardado y rehospedaje desde el diálogo (`auto_rehost`)
 
@@ -481,10 +634,14 @@ la misma entrada (`RehostBeginHost`):
 1. Guarda la partida con la entrada nativa `FUN_00675A80` (RVA `0x00275A80`),
    firma `__thiscall(std::string* ruta, app*)`: la ruta va en `ECX` y el objeto
    de partida en la pila. El plugin construye un `std::string` legacy de 24
-   bytes (`char buffer[16]`, `size`, `capacity`) con `save games/r.v2`. Son
-   exactamente 15 caracteres, el límite de la optimización de cadena corta del
-   motor, así que no hace falta reservar memoria en el heap ni arriesgar el
-   layout. El nombre es fijo y se sobrescribe en cada rehospedaje.
+   bytes (`char buffer[16]`, `size`, `capacity`) y le asigna la ruta con la
+   propia asignación del motor (`FUN_00408ED0`), porque con un mod activo la
+   ruta es `mod/<mod>/save games/r.v2` y ya no cabe en el buffer corto de 15
+   caracteres. La carpeta se resuelve en tiempo de ejecución igual que
+   `FUN_00675870` y `FillSaveList` (`0x76C0A0`): si `CSettings+0xA4` no está
+   vacío, `mod/<moddir>/save games/`; si no, `<api->modFolder>/save games/`; y
+   como último recurso `save games/`. El nombre es fijo y se sobrescribe en cada
+   rehospedaje.
 2. **No** llama a `FUN_0064A580` (el Quit nativo). Hacerlo construía un comando
    de red `0x18D` (`FUN_009E80F0`) por cada jugador perdido y la partida
    rompía dentro de ese constructor. El desmontaje multijugador nativo ya cierra
@@ -517,23 +674,37 @@ La automatización se ejecuta en los dos ticks por frame que el plugin engancha:
 
 Flujo del anfitrión: espera a que el gestor nuevo tenga la tabla de pantallas
 (`+0x74C`), salta a la pantalla 4 (multijugador) con `FUN_007580E0` (que
-necesita EAX = gestor y EDI = índice; se llama con un thunk `naked`), llama a
-`FUN_00764B30` (prepara el diálogo de host) y `FUN_00767C30` (confirma el host),
-espera a la pantalla 3 (lobby) y a que `lobby+0x5C0` (sesión) no sea nulo.
-Ese campo lo escribe la activación del lobby `FUN_0076B4B0` copiándolo de
-**`netmgr+0x130`**, pero el único código que rellena `netmgr+0x130` es el botón
-Host del frontend multijugador; `FUN_00767C30` solo llama a
-`CFrontEnd::SetSession`, que escribe **`netmgr+0x12C`**. Como el rehost llama a
-los handlers del diálogo directamente, `netmgr+0x130` quedaba nulo y el flujo se
-quedaba en `host:wait-lobby`. El plugin ahora: (1) copia `netmgr+0x130 =
-netmgr+0x12C`; (2) escribe la ruta del guardado en `netmgr+0x150`
-(`save games/r.v2`) y el nombre en `netmgr+0x134` (`r.v2`), que es lo que la
-activación manda a los clientes; (3) vuelve a ejecutar `FUN_0076B4B0`; y (4) si
-aun así sigue nulo, escribe `lobby+0x5C0 = netmgr+0x12C` directamente. Después
-marca el ítem de la lista `save_games_list` (ventana `save_games` de
-`interface/lobby.gui`), espera `host_lobby_wait_ms` y pulsa Play con
-`FUN_00772300`. Play no lee la lista: usa `netmgr+0x150` y `netmgr+0x134`, por
-eso la selección es solo cosmética y no aborta el rehost si no aparece.
+necesita EAX = gestor y EDI = índice; se llama con un thunk `naked`) y **pulsa
+el botón Host real**: `CMetaserverInterface::vtable[0]` (`FUN_007A6910`). Ese
+objeto lo guarda el constructor del frontend como `interfaz+8` en `pantalla+0x14`
+(`0x75A641`), así que su base es ese puntero menos 8 y se valida comparando la
+vtable con `0x00E179C4`. `FUN_007A6910` despacha según el modo del diálogo
+(`[metaserver+0x3A8]+0x4C`): el modo **4** es exactamente el OK del diálogo de
+host y hace todo lo que el rehost necesita: reserva la sesión de `0x260` bytes,
+la guarda en `metaserver+0x3A0` **y en `netmgr+0x130`**, pone la bandera de
+host `+0x3C4 = 1` y crea el `CEU3GameLauncher` en `+0x3C0`. El plugin fuerza el
+modo 4, llama a la vtable y restaura el modo. `FUN_00764B30` / `FUN_00767C30`
+son código muerto en 3.05 (no tienen ni una llamada) y solo se usan como
+respaldo.
+
+Ese campo `lobby+0x5C0` lo escribe la activación del lobby `FUN_0076B4B0`
+copiándolo de **`netmgr+0x130`**; con el botón nativo ya viene relleno, así que
+el plugin solo copia `netmgr+0x130 = netmgr+0x12C` si sigue nulo, escribe la
+ruta del guardado en `netmgr+0x150` y el nombre en `netmgr+0x134` (lo que la
+activación manda a los clientes), y si la cadena nativa (Host → launcher →
+`FUN_007A73B0`) no cambia de pantalla en 1,5 s abre el lobby él mismo con
+`FUN_007580E0`. Después marca el ítem de la lista `save_games_list` (ventana
+`save_games` de `interface/lobby.gui`), espera `host_lobby_wait_ms` y pulsa Play
+con `FUN_00772300`.
+
+Play **no comprueba nulos**: hace `[[lobby+0x5C0]+0x1B8]+0x68` y por eso un
+`session+0x1B8` nulo era el cuelgue al empezar. El comando `0x18D` de arranque
+lo construye `FUN_007A86E0` (solo si `metaserver+0x3C4 == 0`, así que el plugin
+limpia esa bandera durante la llamada y la restaura); antes de llamar a Play se
+verifica que `session+0x1B8` no sea nulo y, si lo es, el anfitrión se queda en
+el lobby y reintenta cada frame en vez de romper. Play no lee la lista: usa
+`netmgr+0x150` y `netmgr+0x134`, por eso la selección es solo cosmética y no
+aborta el rehost si no aparece.
 
 Flujo del cliente: la única instrucción que pone `0x1D22` en la partida es
 `0x006553BD` (RVA `0x002553BD`), la rama de "el anfitrión ha desaparecido". El
@@ -553,9 +724,10 @@ dirección quedó vacía.
 
 La lista de partidas del lobby se rellena **una sola vez al arrancar** (el
 escaneo de `0x637540`), antes de que el plugin termine. Por eso `V2Mod_Init`
-copia la partida `.v2` más reciente a `save games/r.v2` si aún no existe, para
-que la lista contenga un ítem seleccionable; el anfitrión la sobrescribe al
-pulsar Rehost.
+copia la partida `.v2` más reciente a la misma ruta que usará el rehost
+(`mod/<mod>/save games/r.v2` con mod activo, `save games/r.v2` sin él) si aún no
+existe, para que la lista contenga un ítem seleccionable; el anfitrión la
+sobrescribe al pulsar Rehost.
 
 Diagnóstico del frontend: cada vez que cambia el gestor o el índice de pantalla,
 el tick escribe `rehost: frontend manager=… screens=… vector=… index=… active=…
@@ -576,8 +748,8 @@ anfitrión en el lobby antes de Play, 3–600 s), `client_join_delay_ms=10000`
 pedir el frontend; máximo 600) y `hostjoin_log=1` (log propio del flujo
 anfitrión/cliente).
 
-`hostjoin_log=1` abre `hostjoin.log` en la misma carpeta que
-`v2dll_country_daily_optimizer.log` y escribe ahí, con marca de tiempo, todo lo
+`hostjoin_log=1` abre `hostjoin.log` en `z_CreatineCore\Logs`, la misma carpeta
+que `v2dll_country_daily_optimizer.log`, y escribe ahí, con marca de tiempo, todo lo
 que decide el flujo anfitrión/cliente: rol de sesión, Rehost/Ctrl+Alt+R, cada
 transición de `g_rehostStage` (`host:*` / `client:*`), selección de `r.v2`,
 entrada en el lobby, dirección de auto-unión, diálogo de jugador perdido,
@@ -595,6 +767,72 @@ partidas) se validan antes de usarse, para que un fallo no tumbe la partida.
 El botón necesita el control `rehost_button` en `interface/ingamelobby.gui`
 (el repo lo coloca en `(178,240)`, debajo de `continue_button`). El motor
 transfiere `r.v2` del anfitrión a los clientes por la red; no hay copia manual.
+
+### Descubrimiento de partidas por Radmin/Hamachi (`lan_scan`)
+
+El botón **Scan** nativo solo consulta el metaserver, así que las partidas
+directas por IP (Radmin VPN, Hamachi) nunca aparecen. `lan_scan` añade un
+protocolo UDP propio en el puerto `1639` (`0x667`); el juego sigue conectando
+por el `1638` (`0x666`) que el join nativo lleva fijado.
+
+- El anfitrión, en la pantalla del lobby (`kLobbyScreen = 3`) y con
+  `DAT_012589AC == 1`, emite cada `lan_scan_interval_ms` un beacon
+  `V2DLLSCAN\x1fB\x1f<instancia>\x1f<jugador>\x1f<partida>\x1f<checksum>\x1f<mod>\x1f<puerto>\n`.
+- El cliente, en la pantalla 4 (`kMpFrontendScreen`), envía
+  `V2DLLSCAN\x1fQ\x1f<instancia>\n` y escucha. El anfitrión responde por
+  unidifusión a cada query que recibe.
+- Los broadcasts se envían a `255.255.255.255`, a `127.0.0.1` y a la dirección
+  de broadcast de cada subred local obtenida con `GetAdaptersAddresses`
+  (Radmin/Hamachi crean adaptadores propios; el broadcast limitado no siempre
+  sale por ellos).
+- La instancia es un id por proceso (`tick-pid`); un paquete con la instancia
+  propia se ignora. La IP que se guarda es la **IP origen** del paquete, que es
+  la interfaz realmente alcanzable. Los resultados caducan tras
+  `lan_scan_timeout_ms`.
+- El nombre del jugador sale del nodo local (`FUN_0068B610`); si el lobby
+  todavía no expone la lista, se usa la cadena legacy de `CSettings+0x108`, que
+  es la que rellena el control `playername` (`FUN_00763FE0`).
+
+Las entradas se inyectan en la lista de sesiones del menú
+(`CMultiplayerMenuView+0x374`) justo después del merge nativo
+`FUN_007688F0` (`VA 0x0076437D`, `ESI` = lista destino, argumento en la pila,
+`ret 4`). El thunk llama primero al original y luego a `v2dll_MpMergeInsert`,
+que crea una `CSessionConfiguration` de `0xB0` bytes por resultado:
+
+- `+0x00` vtable `0x00E0A168`, `+0x04 = 0x18D`;
+- `+0x08 = "LobbySession"`; `+0x24 = "My game <jugador> <checksum>"`
+  (texto visible); `+0x40` = IP; `+0x84` = mod;
+- `+0x5C = 0`, `+0x60 = 7`, `+0x64 = 1`, `+0x68 = 0x666`, `+0x6C = 0`;
+- `+0x70` vtable `0x00E0A14C`; `+0x74..+0x80 = 0`; `+0xA0 = 0`.
+
+Se usa el append nativo `FUN_00768AA0` (`ECX` = lista, argumento = entrada,
+`ret 4`), que copia con `FUN_00648AF0`; las cadenas del ejemplar de origen se
+liberan después con el `operator delete` del juego (`FUN_00AAE91B`) cuando
+`capacity >= 16`. Como el merge nativo vacía `+0x374` en cada refresco, las
+entradas se reañaden cada frame y el emparejamiento por `+0x40`/`+0x68`/`+0x5C`
+(`FUN_007689F0`) reutiliza los items en vez de recrearlos.
+
+El refresco solo recorre la lista si el "scanning" nativo está activo
+(`JE` de `VA 0x0076434C` hacia `0x007645FD`). El plugin sustituye ese `JE` de
+6 bytes por `CALL thunk + NOP`: el thunk guarda los flags, pasa `AL` a
+`v2dll_LanScanBranch` y decide si ejecutar el merge nativo o saltar a la rama
+inactiva. Se ejecuta el merge cuando el scan vanilla está activo, cuando hay
+resultados descubiertos o cuando hay que borrar una fila vieja
+(`g_lanScanForceMerge`); solo se salta cuando no hay nada que mostrar.
+
+Al activarse el scan nativo se vacía la caché (`g_lanScanEntryCount = 0`), se
+fuerza una consulta inmediata y el merge reconstruye la lista sin las partidas
+que ya no responden. Además, cuando la última entrada caduca por
+`lan_scan_timeout_ms` (o al salir del frontend), se activa
+`g_lanScanForceMerge` para que el siguiente refresco reconstruya la lista vacía
+y la fila vieja desaparezca aunque el anfitrión haya dejado de hostear sin que
+el usuario pulse **Scan**. El botón **Scan** original sigue funcionando.
+
+El join es el nativo: el item copia su `CSessionConfiguration` a
+`manager+0xB4` (`FUN_007651F0`), `FUN_00765870` construye el launcher y
+`FUN_009AE5F0` conecta con `+0x40` y `+0x68`. El nombre del mod queda en
+`+0x84`; el tooltip nativo de `local_game_entry` todavía no lo muestra (los
+tooltips son vectores de ids de la tabla de textos, no cadenas).
 
 ### OOS instantáneo tras el rehospedaje
 
@@ -952,7 +1190,10 @@ archivo inicial, restaurar `defines.lua.v2dll.bak`. La combinación no se compil
 ni se validó en una partida en este entorno Linux; falta la prueba Win32/Release
 en Windows.
 
-El log se escribe en `v2dll_country_daily_optimizer.log` junto al INI. El
+El log se escribe en `z_CreatineCore\Logs\v2dll_country_daily_optimizer.log`.
+El `.ini` se lee primero del mod activo; si el mod no trae uno, el plugin crea
+y usa el `.ini` local junto a la DLL (`local_config=1`) o dentro del mod
+(`local_config=0`). El
 prefetch de relaciones y el perfil de `Country_DailyUpdate` se habilitan con
 variables de entorno al iniciar el plugin:
 
