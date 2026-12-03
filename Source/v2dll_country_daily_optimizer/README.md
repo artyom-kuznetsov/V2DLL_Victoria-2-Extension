@@ -3,6 +3,17 @@
 Build `v2dll_mod.vcxproj` as Win32/Release. The output is
 `Release/v2dll_mod.dll`.
 
+**Code signing:** Windows 11 Smart App Control blocks new unsigned DLLs with
+`0xc0e90002` (`STATUS_SYSTEM_INTEGRITY_POLICY_VIOLATION`). The old binary only
+loaded because it was already installed or had reputation; a recompiled DLL has
+a new hash. For public distribution sign the compiled DLL with a trusted
+code-signing certificate (OV/EV, Azure Trusted Signing or SignPath for open
+source). A self-signed certificate is only useful for local tests. On Linux use
+`JSIGN_JAR=/path/to/jsign.jar ./sign_release_linux.sh Release/v2dll_mod.dll cert.pfx`;
+on Windows use `signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f cert.pfx /p PASSWORD Release\v2dll_mod.dll`.
+Sign the `.dll` after building it; modifying it afterwards invalidates the
+signature.
+
 On first load, the plugin creates `v2dll_country_daily_optimizer.ini` in the
 active mod folder. Edit its text values and restart the game for changes to
 take effect:
@@ -125,7 +136,7 @@ and `short_player_entry` in `interface/menubar.gui`), one per other player, show
 
 | Key | Effect |
 |---|---|
-| `host_only_kick` | Enables the kick feature and keeps it host-only. In the pre-start lobby the plugin patches the entry refresh (`CLobbyHumanItem` secondary-vtable slot `+0x28`, `FUN_00693D20`) and clears the entry's "not the local player" byte on every client. In the in-game Tab panel the plugin hooks the two `FUN_0064F850` call sites, walks the rows (`gameObj+0x1618`) and the session player list (`DAT_012588e8+0x18`) in parallel, and registers one `v2dll_kick` delegate per row (the delegate object is 0x30 bytes, the size the engine's shared callback vtable needs: its other slots dispatch update/mouse events through `+0x0C … +0x28` and are left null so they are no-ops). Visibility is written straight to the control's `+0x4F` render byte instead of calling `Show()`/`Hide()`, because those notify the parent window and re-enter the layout while the rows are being rebuilt. Each button is shown only on the host and never on the host's own row; clicking it makes the kicked player follow the native resign/lost path: the plugin queues the player in the engine's lost list (`FUN_009B0F50`), builds and shows the host's player-lost dialog (`FUN_0064EF50` + dialog mode `5`) with the player's name and country, and then closes the connection (`FUN_009B1100` + session `+0x40`) so the kicked client returns to the frontend. The dialog sends the vanilla `CAddPlayer` itself; the country is handed to the AI by the host with the dialog's native `CONT_AI` button, not automatically. The role is read from `DAT_012589AC` (`1` = host/server, `2` = client, `0` = singleplayer). Set `host_only_kick=0` to disable everything. |
+| `host_only_kick` | Enables the kick feature and keeps it host-only. In the pre-start lobby the plugin patches the entry refresh (`CLobbyHumanItem` secondary-vtable slot `+0x28`, `FUN_00693D20`) and sets the entry's hide-kick byte on every client (the native refresh calls `button_kick->Hide()` when that byte is non-zero). It also installs a click-time guard on the native kick (`FUN_007746F0`) so a client cannot kick even if the control is somehow reached. In the in-game Tab panel the plugin hooks the two `FUN_0064F850` call sites, walks the rows (`gameObj+0x1618`) and the session player list (`DAT_012588e8+0x18`) in parallel, and registers one `v2dll_kick` delegate per row (the delegate object is 0x30 bytes, the size the engine's shared callback vtable needs: its other slots dispatch update/mouse events through `+0x0C … +0x28` and are left null so they are no-ops). Visibility is written straight to the control's `+0x4F` render byte instead of calling `Show()`/`Hide()`, because those notify the parent window and re-enter the layout while the rows are being rebuilt. Each button is shown only on the host and never on the host's own row; clicking it makes the kicked player follow the native resign/lost path: the plugin queues the player in the engine's lost list (`FUN_009B0F50`), builds and shows the host's player-lost dialog (`FUN_0064EF50` + dialog mode `5`) with the player's name and country, and then closes the connection (`FUN_009B1100` + session `+0x40`) so the kicked client returns to the frontend. The dialog sends the vanilla `CAddPlayer` itself; the country is handed to the AI by the host with the dialog's native `CONT_AI` button, not automatically. The role is read from `DAT_012589AC` (`1` = host/server, `2` = client, `0` = singleplayer). Set `host_only_kick=0` to disable everything. |
 | `kick_button_x` | Ignored (kept for old INI files). The pre-start kick button uses the position from `interface/ingamelobby.gui` (`205,2`); the in-game per-row buttons use the `v2dll_kick` positions in `interface/menubar.gui` (`22,-13` in `player_entry`, `7,-13` in `short_player_entry`). Edit the `.gui` files to move them. |
 | `kick_button_y` | Ignored (kept for old INI files). See `kick_button_x`. |
 | `stable_checksum` | Makes the lobby checksum stable across rehosts. The plugin replaces the `CALL 0x009DA400` that contributes `map/cache/time` (`VA 0x00638441`) with `xor eax,eax; nop; nop; nop`, and replaces the encoder's `MOV EDI,[EAX+0x10] / ADD EDI,[EAX+0xc]` at `VA 0x009DA9C9` with `xor edi,edi; nop*4`, so the four-letter lobby string is always `AAAA`. The real file checksum (`common`, `events`, `history`, `map/default.map`, `v2game.exe`, …) is still computed and logged. Every player must use the same value. With `stable_checksum=0` the LAN beacon reports the real four-letter checksum instead; that read is guarded (SEH plus pointer validation) and falls back to `????` if the engine string is not available, so hosting with the patch disabled no longer crashes. |
@@ -160,14 +171,30 @@ servers=victoria2.ddns.net
 ```
 
 A host is added to the session list only when it answers the unicast query with its beacon, so
-entries that cannot be joined do not appear. The list row shows `My game player checksum`.
+entries that cannot be joined do not appear. The list row shows `My game player checksum`. The
+manual direct-IP dialog also accepts a host name (for example `machetechad.ddns.net`): the plugin
+resolves it with DNS, probes that IPv4 for the room, and substitutes the resolved address only for
+the native join call, so the field keeps the name the player typed.
 
-The host dialog (`CreateMetaGameWindow`) has a native `HostPassEditBox` and password label beneath
-the room-name field. The plugin keeps the edit box, label, and `UsePasswordCheckBox` visible while
-the host dialog is open, so the password can be entered alongside the room name. Entering a
-password automatically enables the native checkbox used by the Host/Create flow; clearing the
-field disables it. The host hashes the text with FNV-1a and sends only the hash in the discovery
-beacon, never the password itself.
+The plugin's room password lives in the native host dialog. At startup the plugin first ensures the
+game's `interface/temp_frontend.gui` contains the `v2dll_passlabel` and `v2dll_password` controls
+(inserting them into `naming_window` if missing). It then scans every folder under `<game>\mod` and,
+for each `interface/temp_frontend.gui` that lacks the password controls, keeps the mod's original as
+`temp_frontend.gui.v2dll.bak` and replaces it with the game copy. This deliberately drops those mods'
+frontend customizations in favour of the game layout; restore the `.v2dll.bak` to undo it. Mods that
+already have `v2dll_password` are left untouched. Scanning every mod (instead of only the active one)
+is intentional: the CreatineCore loader's `api->modFolder` points at `z_CreatineCore\dll_Submods`, so
+the active mod name is not reliable at plugin-init time. `interface/password.gui` is also created in
+the game and active-mod `interface/` folders as an overlay fallback for files that cannot be written;
+the overlay is shown only while the native `naming_window` is visible. If neither the native field nor
+the overlay is available (for example the GUI list was already read before the file was written), the
+plugin shows a Windows `Room password (empty = none)` prompt when the Host dialog opens.
+The native `CreateMetaGameWindow` `HostPassEditBox` and `UsePasswordCheckBox` remain the game's own
+password controls; the plugin still reads them as a fallback when `password.gui` is not installed.
+The host hashes the plugin password with FNV-1a and sends only the hash in the discovery beacon,
+never the password itself. If no password field was ever read (for example an automatic rehost that
+creates the room without opening the dialog), the beacon advertises no plugin password so the room
+is still listed; the game's own native password, if any, is still enforced by the engine.
 A client running this plugin that selects a beacon carrying a hash gets the plugin's independent
 Windows password dialog before the LAN join runs. The correct password joins; a wrong one keeps the
 dialog open with an error. The same gate compares the local player name with the selected host
@@ -222,10 +249,12 @@ event rolls then differ. No new key: it runs whenever the `Vector_Equals` hook i
 
 The pre-start kick button keeps the native `button_kick` click handler, so a kick uses exactly the
 same removal path as resigning from the lobby. The pre-start button keeps the position declared in
-`interface/ingamelobby.gui` (`205,2`); the plugin no longer moves it at runtime. Set
-`host_only_kick=0` to disable the whole kick feature (pre-start host gating and the in-game
-Tab-panel buttons). The old `kick_button_x` / `kick_button_y` keys are accepted but ignored: edit the
-`position` in the `.gui` files instead.
+`interface/ingamelobby.gui` (`205,2`); the plugin no longer moves it at runtime. On clients the
+plugin sets the entry's hide-kick byte and also guards the native kick entry (`FUN_007746F0`) at
+click time, so a stale layout or a modified client cannot kick. The pre-start and Tab-panel buttons
+are both host-only. Set `host_only_kick=0` to disable the whole kick feature. The old
+`kick_button_x` / `kick_button_y` keys are accepted but ignored: edit the `position` in the `.gui`
+files instead.
 
 In the in-game player list, the host sees one small kick button above each other player's name
 (`player_entry`, few players) or flag (`short_player_entry`, many players). The button is a separate

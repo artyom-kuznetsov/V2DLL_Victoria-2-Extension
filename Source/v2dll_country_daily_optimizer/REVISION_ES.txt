@@ -1,3 +1,20 @@
+REVISION 2026-12-02 - PASSWORD.GUI, DNS Y KICK
+
+- Nuevo interface/password.gui: el campo de password del anfitrion se carga
+  como .gui independiente y ya no depende de temp_frontend.gui. El overlay se
+  muestra sobre naming_window mientras el dialogo de Host esta abierto.
+- El beacon de lan_scan ya no se bloquea si no se pudo leer un campo de
+  password: la sala se anuncia igualmente (hash 0 si no hay password), de modo
+  que el servidor de [Direct] aparece en la lista aunque el mod tenga su propio
+  temp_frontend.gui.
+- La IP directa manual acepta nombres DNS; se resuelven a IPv4 y solo se
+  sustituye la IP resuelta en la llamada nativa de join.
+- host_only_kick: el byte que oculta button_kick estaba invertido; ahora se
+  pone a 1 en clientes y ademas se guarda FUN_007746F0 para bloquear el kick
+  en el clic, no solo la visibilidad.
+- Codigo fuente listo para el proyecto MSVC v143. La DLL se compila en Windows;
+  no se sustituye Release/v2dll_mod.dll desde Linux.
+
 REVISION SOBRE v2dll_country_daily_optimizer (1).zip - 2026-11-29
 
 Estado: compilada para Win32 con MSVC v143. No instalada en el juego.
@@ -46,7 +63,9 @@ LIMITES Y PRUEBAS PENDIENTES
 
 ENTREGA
 Release/v2dll_mod.dll: complemento compilado, requiere el cargador del autor.
-interface/temp_frontend.gui: fusionar con el archivo del mod si ya tiene cambios.
+interface/password.gui: copiar a interface/ del juego o del mod. Es el campo de
+  password del anfitrion y no depende de temp_frontend.gui.
+interface/temp_frontend.gui: opcional, solo respaldo del campo anterior.
 v2dll_mod.cpp y lobby_checksum_safe.h: codigo actualizado.
 checksum_tests.cpp: pruebas de lectura de checksum.
 No sustituir dinput8.dll ni otras DLL graficas con este complemento.
@@ -84,5 +103,6 @@ PRUEBA PARA EL AUTOR
 5. Repetir sin VPN y con checksum estable apagado/encendido.
 
 ENTREGA: sustituir el complemento Release/v2dll_mod.dll por esta compilacion
-con el mismo cargador del autor. Se incluye el GUI de hosting de la revision
-anterior; fusionarlo si ya fue personalizado. No sustituir la DLL grafica local.
+con el mismo cargador del autor y copiar interface/password.gui a interface/.
+El temp_frontend.gui modificado queda solo como respaldo. No sustituir la DLL
+grafica local.

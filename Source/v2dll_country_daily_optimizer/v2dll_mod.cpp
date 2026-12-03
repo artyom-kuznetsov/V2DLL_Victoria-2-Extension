@@ -59,6 +59,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <ctype.h>
+#include <string>
 #include <xmmintrin.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
@@ -95,6 +97,10 @@ extern "C" volatile LONG g_v2dllKeepPuppetsWhenGreatPowerAsm;
 extern "C" uintptr_t g_v2dllKeepPuppetsResumeAsm;
 extern "C" uintptr_t g_v2dllJustifyPuppetAllowAsm;
 extern "C" uintptr_t g_v2dllJustifyPuppetLoopAsm;
+
+// Defined outside the anonymous namespace, next to the rehost helpers (inside
+// the extern "C" block).
+extern "C" const char* ActiveModDirectory();
 
 namespace {
 
@@ -307,7 +313,10 @@ constexpr uint32_t kMpSessionModeRva = 0xE589AC;          // DAT_012589AC
 constexpr uint32_t kLobbyEntryUpdateSlotRva = 0xA0B3EC;  // vtable 0xE0B3C4 + 0x28
 constexpr uint32_t kLobbyEntryUpdateRva = 0x293D20;      // FUN_00693D20
 constexpr uint32_t kLobbyEntryWindowOffset = 0x04;       // entry+0x20
-constexpr uint32_t kLobbyEntryNotLocalOffset = 0x0C;     // entry+0x28
+// Native FUN_00693D20 reads entry+0x28 and, when it is non-zero, calls
+// GetControl("button_kick")->Hide(). Non-zero therefore means "hide the kick
+// button" (usually the local player's own row), not "not the local player".
+constexpr uint32_t kLobbyEntryHideKickOffset = 0x0C;     // entry+0x28
 // stable_checksum ([Multiplayer]). InitializeHistoryDatabase (FUN_006377A0)
 // adds the contents of map/cache/time to the lobby checksum. That file is
 // rewritten whenever the map cache is regenerated, so two players with identical
@@ -562,6 +571,10 @@ constexpr uint32_t kGetLocalPlayerRva = 0x28B610;        // FUN_0068B610
 constexpr uint32_t kNetworkSessionOffset = 0x38;         // network object -> session
 constexpr uint32_t kNetworkClosingListOffset = 0xE8;     // network object -> closing-connection list
 constexpr uint32_t kNetworkMarkPlayerRva = 0x5B1100;     // FUN_009B1100 (ESI=netobj, EDX=player id)
+// Native lobby kick FUN_007746F0: (network object, player). The pre-start
+// button_kick handler calls it directly, so this entry guard is the last line
+// of defense when a client still reaches the click (host_only_kick).
+constexpr uint32_t kNativeKickRva = 0x3746F0;            // VA 0x007746F0, RET 8
 // FUN_009B0F50 (__stdcall, 2 args) is the native "this client disconnected /
 // resigned" handler: it flags the connection node, sets network+0x64 and appends
 // the player id to the lost queue at network+0x70. The player-lost dialog (mode
@@ -838,6 +851,7 @@ volatile LONG g_rowKickFaultLogged = 0;
 volatile LONG g_rowKickClickFaultLogged = 0;
 volatile LONG g_rowKickMappingLogs = 0;
 uintptr_t g_kickMarkPlayerTarget = 0;
+unsigned char* g_nativeKickTrampoline = nullptr;
 TriggerFactoryFn g_nextTriggerFactory = nullptr;
 void** g_dateTriggerVtable = nullptr;
 void* g_dateTriggerVtableBuf[17] = {};
@@ -2214,6 +2228,294 @@ static bool EnsureDirectoryExists(const char* path) {
     }
     return CreateDirectoryA(path, nullptr) != 0 ||
            GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+// The host password overlay. It is written to the game and active-mod interface
+// folders at startup when missing, so a mod that replaces temp_frontend.gui
+// cannot hide the field and the user does not have to copy the file by hand.
+static const char kPasswordGui[] =
+"guiTypes = {\r\n"
+"\r\n"
+"\twindowType = {\r\n"
+"\t\tname = \"v2dll_password_window\"\r\n"
+"\t\tbackGround = \"\"\r\n"
+"\t\tposition = { x = 87 y = 56 }\r\n"
+"\t\tsize = { x = 300 y = 54 }\r\n"
+"\t\tmoveable = 0\r\n"
+"\t\tdontRender = \"\"\r\n"
+"\t\thorizontalBorder = \"\"\r\n"
+"\t\tverticalBorder = \"\"\r\n"
+"\t\tfullScreen = no\r\n"
+"\t\tOrientation = \"CENTER\"\r\n"
+"\r\n"
+"\t\tinstantTextBoxType = {\r\n"
+"\t\t\tname = \"v2dll_password_label\"\r\n"
+"\t\t\tposition = { x = 0 y = 0 }\r\n"
+"\t\t\ttextureFile = \"\"\r\n"
+"\t\t\tfont = \"vic_18\"\r\n"
+"\t\t\tborderSize = { x = 1 y = 1 }\r\n"
+"\t\t\ttext = \"MS_PASSWORD\"\r\n"
+"\t\t\tmaxWidth = 300\r\n"
+"\t\t\tmaxHeight = 20\r\n"
+"\t\t\tformat = left\r\n"
+"\t\t}\r\n"
+"\r\n"
+"\t\teditBoxType = {\r\n"
+"\t\t\tname = \"v2dll_password\"\r\n"
+"\t\t\tposition = { x = 0 y = 22 }\r\n"
+"\t\t\ttextureFile = \"gfx\\\\interface\\\\small_tiles_dialog.dds\"\r\n"
+"\t\t\tfont = \"vic_18\"\r\n"
+"\t\t\tborderSize = { x = 8 y = 4 }\r\n"
+"\t\t\tsize = { x = 300 y = 32 }\r\n"
+"\t\t\ttext = \"\"\r\n"
+"\t\t\torientation = \"UPPER_LEFT\"\r\n"
+"\t\t}\r\n"
+"\t}\r\n"
+"}\r\n";
+
+// The active game mod is not api->modFolder in the CreatineCore loader: that
+// value is the submod directory (z_CreatineCore\dll_Submods). Try the engine's
+// CSettings string first and fall back to -mod= on the command line.
+static void NormalizeModName(char* value) {
+    if (!value) return;
+    char* start = value;
+    while (*start == ' ' || *start == '\t' || *start == '"') ++start;
+    char* end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' ||
+                           end[-1] == '"' || end[-1] == '\r' ||
+                           end[-1] == '\n')) {
+        --end;
+    }
+    *end = '\0';
+    if (_strnicmp(start, "mod/", 4) == 0 || _strnicmp(start, "mod\\", 4) == 0) {
+        start += 4;
+    }
+    const size_t length = strlen(start);
+    if (length > 4 && _stricmp(start + length - 4, ".mod") == 0) {
+        start[length - 4] = '\0';
+    }
+    if (start != value) memmove(value, start, strlen(start) + 1);
+}
+
+static void GetActiveModName(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    out[0] = '\0';
+    const char* stored = ActiveModDirectory();
+    if (stored && stored[0]) {
+        strncpy_s(out, outSize, stored, _TRUNCATE);
+        NormalizeModName(out);
+        if (out[0]) return;
+    }
+    const char* commandLine = GetCommandLineA();
+    const char* option = commandLine ? strstr(commandLine, "-mod=") : nullptr;
+    if (!option) return;
+    const char* value = option + 5;
+    char token[MAX_PATH] = {};
+    if (*value == '"') {
+        ++value;
+        const char* close = strchr(value, '"');
+        const size_t length = close ? static_cast<size_t>(close - value)
+                                    : strlen(value);
+        if (length >= sizeof(token)) return;
+        memcpy(token, value, length);
+        token[length] = '\0';
+    } else {
+        const char* end = value;
+        while (*end && *end != ' ' && *end != '\t') ++end;
+        const size_t length = static_cast<size_t>(end - value);
+        if (length >= sizeof(token)) return;
+        memcpy(token, value, length);
+        token[length] = '\0';
+    }
+    NormalizeModName(token);
+    if (token[0]) strncpy_s(out, outSize, token, _TRUNCATE);
+}
+
+// Merge the two password controls into a naming_window instead of replacing the
+// whole temp_frontend.gui. Replacing the file would erase the mod's
+// layout/custom controls; inserting only v2dll_passlabel/v2dll_password keeps
+// them and puts the field inside the native Host dialog.
+static void EnsureTempFrontendPasswordAt(const char* path, LogFn logFunction) {
+    if (!path || !path[0] ||
+        GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+
+    HANDLE input = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (input == INVALID_HANDLE_VALUE) return;
+    const DWORD size = GetFileSize(input, nullptr);
+    if (size == INVALID_FILE_SIZE || size == 0 || size > 4u * 1024u * 1024u) {
+        CloseHandle(input);
+        return;
+    }
+    std::string text(size, '\0');
+    DWORD read = 0;
+    const BOOL readOk = ReadFile(input, &text[0], size, &read, nullptr);
+    CloseHandle(input);
+    if (!readOk || read != size) return;
+    text.resize(read);
+    if (text.find("v2dll_password") != std::string::npos) return;
+
+    const size_t naming = text.find("\"naming_window\"");
+    if (naming == std::string::npos) return;
+    const size_t hostButton = text.find("\"ok_host_button\"", naming);
+    if (hostButton == std::string::npos) return;
+    const size_t buttonBlock = text.rfind("guiButtonType", hostButton);
+    if (buttonBlock == std::string::npos || buttonBlock < naming) return;
+
+    static const char kControls[] =
+        "\r\n"
+        "\t\tinstantTextBoxType = {\r\n"
+        "\t\t\tname = \"v2dll_passlabel\"\r\n"
+        "\t\t\tposition = { x=70 y=136 }\r\n"
+        "\t\t\ttextureFile = \"\"\r\n"
+        "\t\t\tfont = \"vic_18\"\r\n"
+        "\t\t\ttext = \"MS_PASSWORD\"\r\n"
+        "\t\t\tmaxWidth = 300\r\n"
+        "\t\t\tmaxHeight = 20\r\n"
+        "\t\t\tformat = left\r\n"
+        "\t\t}\r\n"
+        "\r\n"
+        "\t\teditBoxType = {\r\n"
+        "\t\t\tname = \"v2dll_password\"\r\n"
+        "\t\t\tposition = { x=70 y=158 }\r\n"
+        "\t\t\ttextureFile = \"gfx\\\\interface\\\\small_tiles_dialog.dds\"\r\n"
+        "\t\t\tfont = \"vic_18\"\r\n"
+        "\t\t\tborderSize = { x=8 y=4 }\r\n"
+        "\t\t\tsize = { x=300 y=32 }\r\n"
+        "\t\t\ttext = \"\"\r\n"
+        "\t\t\torientation = \"UPPER_LEFT\"\r\n"
+        "\t\t}\r\n";
+    text.insert(buttonBlock, kControls);
+
+    char backup[MAX_PATH] = {};
+    _snprintf_s(backup, sizeof(backup), _TRUNCATE, "%s.v2dll.bak", path);
+    CopyFileA(path, backup, FALSE);
+    HANDLE output = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output == INVALID_HANDLE_VALUE) {
+        if (logFunction) {
+            logFunction("temp_frontend.gui: cannot write '%s' (error %lu); the "
+                        "password overlay/Windows prompt is used instead",
+                        path, static_cast<unsigned long>(GetLastError()));
+        }
+        return;
+    }
+    DWORD written = 0;
+    const BOOL writeOk = WriteFile(output, text.data(),
+                                   static_cast<DWORD>(text.size()), &written,
+                                   nullptr);
+    CloseHandle(output);
+    if (writeOk && written == static_cast<DWORD>(text.size()) && logFunction) {
+        logFunction("temp_frontend.gui: password controls merged into '%s' "
+                    "(backup '%s')", path, backup);
+    }
+}
+
+static void EnsureTempFrontendPassword(LogFn logFunction) {
+    char gameDirectory[MAX_PATH] = {};
+    if (!GetGameDirectory(gameDirectory, sizeof(gameDirectory))) return;
+    if (logFunction) {
+        logFunction("password-ui-v4: automatic temp_frontend.gui replacement active");
+    }
+    char basePath[MAX_PATH] = {};
+    if (_snprintf_s(basePath, sizeof(basePath), _TRUNCATE,
+                    "%s\\interface\\temp_frontend.gui", gameDirectory) < 0) {
+        return;
+    }
+    // Make sure the game copy has the host password controls first; it is the
+    // source used to replace a mod copy that lacks them.
+    EnsureTempFrontendPasswordAt(basePath, logFunction);
+    bool baseExists = false;
+    if (!FileContainsText(basePath, "v2dll_password", &baseExists) || !baseExists) {
+        return;
+    }
+
+    char modRoot[MAX_PATH] = {};
+    if (_snprintf_s(modRoot, sizeof(modRoot), _TRUNCATE, "%s\\mod",
+                    gameDirectory) < 0) {
+        return;
+    }
+    char pattern[MAX_PATH] = {};
+    if (_snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*", modRoot) < 0) {
+        return;
+    }
+    WIN32_FIND_DATAA data = {};
+    HANDLE find = FindFirstFileA(pattern, &data);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (strcmp(data.cFileName, ".") == 0 ||
+            strcmp(data.cFileName, "..") == 0) {
+            continue;
+        }
+        char modPath[MAX_PATH] = {};
+        if (_snprintf_s(modPath, sizeof(modPath), _TRUNCATE,
+                        "%s\\%s\\interface\\temp_frontend.gui",
+                        modRoot, data.cFileName) < 0) {
+            continue;
+        }
+        bool modExists = false;
+        if (FileContainsText(modPath, "v2dll_password", &modExists) ||
+            !modExists) {
+            // Missing, or the mod already has its own password controls.
+            continue;
+        }
+        char backup[MAX_PATH] = {};
+        _snprintf_s(backup, sizeof(backup), _TRUNCATE, "%s.v2dll.bak", modPath);
+        CopyFileA(modPath, backup, FALSE);
+        if (!CopyFileA(basePath, modPath, FALSE)) {
+            if (logFunction) {
+                logFunction("temp_frontend.gui: could not replace mod copy '%s' "
+                            "with the game copy '%s' (error %lu)", modPath,
+                            basePath, static_cast<unsigned long>(GetLastError()));
+            }
+            continue;
+        }
+        if (logFunction) {
+            logFunction("temp_frontend.gui: replaced mod copy '%s' with the game "
+                        "copy '%s' (backup '%s')", modPath, basePath, backup);
+        }
+    } while (FindNextFileA(find, &data));
+    FindClose(find);
+}
+
+static void EnsurePasswordGuiFile(LogFn logFunction) {
+    char gameDirectory[MAX_PATH] = {};
+    if (!GetGameDirectory(gameDirectory, sizeof(gameDirectory))) return;
+    auto ensureAt = [&](const char* interfaceDirectory) {
+        if (!interfaceDirectory || !interfaceDirectory[0]) return;
+        char path[MAX_PATH] = {};
+        if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\password.gui",
+                        interfaceDirectory) < 0) {
+            return;
+        }
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
+        if (!EnsureDirectoryExists(interfaceDirectory)) return;
+        HANDLE file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                  CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        DWORD written = 0;
+        WriteFile(file, kPasswordGui, static_cast<DWORD>(sizeof(kPasswordGui) - 1),
+                  &written, nullptr);
+        CloseHandle(file);
+        if (logFunction) {
+            logFunction("password.gui: created '%s' (host password overlay)", path);
+        }
+    };
+    char directory[MAX_PATH] = {};
+    if (_snprintf_s(directory, sizeof(directory), _TRUNCATE, "%s\\interface",
+                    gameDirectory) >= 0) {
+        ensureAt(directory);
+    }
+    char activeMod[128] = {};
+    GetActiveModName(activeMod, sizeof(activeMod));
+    if (activeMod[0] &&
+        _snprintf_s(directory, sizeof(directory), _TRUNCATE,
+                    "%s\\mod\\%s\\interface", gameDirectory, activeMod) >= 0) {
+        ensureAt(directory);
+    }
 }
 
 // Both logs live in <game>\z_CreatineCore\Logs, whatever folder the plugin DLL
@@ -6066,6 +6368,18 @@ bool g_lanHostPasswordReady = false;
 bool g_lanHostDialogWasVisible = false;
 bool g_lanHostPasswordFieldLoggedMissing = false;
 bool g_lanHostPasswordCheckLoggedFailure = false;
+// Host password window loaded from interface/password.gui. The mod's
+// temp_frontend.gui cannot remove this file, so the field survives any mod.
+void* g_lanPasswordWindow = nullptr;
+void* g_lanPasswordWindowEdit = nullptr;
+void* g_lanPasswordWindowView = nullptr;
+bool g_lanPasswordWindowVisible = false;
+bool g_lanHostFallbackPromptShown = false;
+// One retry after the engine has created CSettings: the early V2Mod_Init call
+// may run before the active mod name is readable. The files are patched on
+// disk for the next launch; the current launch uses the overlay/Windows prompt.
+volatile LONG g_passwordFilesPatchedAtFrontend = 0;
+volatile LONG g_lanPasswordWindowMissingLogged = 0;
 char g_lanScanInstance[48] = {};
 // Set when the last discovered session expires so the next menu refresh rebuilds
 // the engine list once and removes the stale row even if the host stopped
@@ -6091,7 +6405,8 @@ char g_joinPromptIp[64] = {};
 uint16_t g_joinPromptPort = 0;
 bool g_directProbePending = false;
 void* g_directProbeView = nullptr;
-char g_directProbeIp[64] = {};
+char g_directProbeTyped[64] = {};     // exactly what the user typed
+char g_directProbeIp[64] = {};        // resolved dotted IPv4 used for the probe/join
 DWORD g_directProbeStarted = 0;
 DWORD g_directProbeSent = 0;
 using JoinHandlerFn = void (__fastcall*)(void*);
@@ -6737,27 +7052,289 @@ void LanScanReadHostPassword(void* manager, char* out, size_t outSize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Host password window loaded from interface/password.gui.
+//
+// Victoria II loads every .gui file found under interface/ (base game and mod
+// overlay) at startup, so a new password.gui is available even when the active
+// mod replaces temp_frontend.gui. The window is created through the same GUI
+// manager the native CMultiplayerMenuView constructor uses:
+//   view+0x04 -> gui->vtable[0x34]() -> manager
+//                gui->vtable[0x3C]() -> parent
+//                manager->vtable[0x2C](name, parent) -> CFixedWindow
+// The window is an overlay at the same place the old temp_frontend.gui field
+// occupied; it is shown only while the native naming_window is visible.
+// ---------------------------------------------------------------------------
+constexpr uint32_t kMpViewGuiManagerOffset = 0x04;
+constexpr uint32_t kGuiGetManagerSlot = 0x34;   // gui -> window definition manager
+constexpr uint32_t kGuiGetParentSlot = 0x3C;    // gui -> parent window
+constexpr uint32_t kGuiCreateWindowSlot = 0x2C; // manager -> create window by name
+constexpr uint32_t kFixedWindowControlOffset = 0x18;
+constexpr uint32_t kFixedWindowShowSlot = 0x2C;
+constexpr uint32_t kFixedWindowHideSlot = 0x38;
+
+using GuiNoArgFn = void* (__thiscall*)(void* object);
+using GuiCreateWindowFn = void* (__thiscall*)(void* manager,
+                                              const LegacyEngineString* name,
+                                              void* parent);
+
+void SetGameFixedWindowVisible(void* window, bool visible) {
+    if (!window ||
+        !RehostReadableBytes(static_cast<char*>(window) + kFixedWindowControlOffset,
+                             sizeof(void*))) {
+        return;
+    }
+    void* inner = *reinterpret_cast<void**>(
+        static_cast<char*>(window) + kFixedWindowControlOffset);
+    if (!inner || !RehostReadableBytes(inner, sizeof(void*))) return;
+    void** vtable = *reinterpret_cast<void***>(inner);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return;
+    const uint32_t slot = visible ? kFixedWindowShowSlot : kFixedWindowHideSlot;
+    using ShowHideFn = void (__thiscall*)(void*);
+    const ShowHideFn change = reinterpret_cast<ShowHideFn>(
+        vtable[slot / sizeof(void*)]);
+    if (!change || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(change))) {
+        return;
+    }
+    __try {
+        change(inner);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void* CreateGameWindowByName(void* view, const char* name) {
+    if (!view || !name || !g_gameImageBase) return nullptr;
+    if (!RehostReadableBytes(static_cast<char*>(view) + kMpViewGuiManagerOffset,
+                             sizeof(void*))) {
+        return nullptr;
+    }
+    void* gui = *reinterpret_cast<void**>(
+        static_cast<char*>(view) + kMpViewGuiManagerOffset);
+    if (!gui || !RehostReadableBytes(gui, sizeof(void*))) return nullptr;
+    void** guiVtable = *reinterpret_cast<void***>(gui);
+    if (!guiVtable || !LooksLikeGamePointer(guiVtable)) return nullptr;
+    const GuiNoArgFn getManager = reinterpret_cast<GuiNoArgFn>(
+        guiVtable[kGuiGetManagerSlot / sizeof(void*)]);
+    const GuiNoArgFn getParent = reinterpret_cast<GuiNoArgFn>(
+        guiVtable[kGuiGetParentSlot / sizeof(void*)]);
+    if (!getManager || !getParent ||
+        !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getManager)) ||
+        !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getParent))) {
+        return nullptr;
+    }
+    void* manager = nullptr;
+    void* parent = nullptr;
+    __try {
+        manager = getManager(gui);
+        parent = getParent(gui);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!manager || !RehostReadableBytes(manager, sizeof(void*))) return nullptr;
+    void** managerVtable = *reinterpret_cast<void***>(manager);
+    if (!managerVtable || !LooksLikeGamePointer(managerVtable)) return nullptr;
+    const GuiCreateWindowFn create = reinterpret_cast<GuiCreateWindowFn>(
+        managerVtable[kGuiCreateWindowSlot / sizeof(void*)]);
+    if (!create || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(create))) {
+        return nullptr;
+    }
+    LegacyEngineString windowName;
+    InitLegacyEngineString(&windowName, name);
+    // Window names longer than the 15-byte short-string buffer borrow the
+    // immutable literal, exactly like FindNamedControl does.
+    const size_t length = strlen(name);
+    if (length >= 16 && length <= UINT32_MAX) {
+        memcpy(windowName.buffer, &name, sizeof(name));
+        windowName.size = static_cast<uint32_t>(length);
+        windowName.capacity = windowName.size;
+    }
+    void* window = nullptr;
+    __try {
+        window = create(manager, &windowName, parent);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        window = nullptr;
+    }
+    return window;
+}
+
+void HideLanPasswordWindow();
+
+bool EnsureLanPasswordWindow(void* manager) {
+    void* view = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
+    if (!view) return false;
+    if (g_lanPasswordWindow && g_lanPasswordWindowView == view) return true;
+    if (g_lanPasswordWindow) {
+        // The multiplayer view was rebuilt (rehost/menu reload): the old window
+        // belongs to the old view. Hide it and create a fresh one.
+        HideLanPasswordWindow();
+        g_lanPasswordWindow = nullptr;
+        g_lanPasswordWindowEdit = nullptr;
+    }
+    g_lanPasswordWindowView = view;
+    void* window = CreateGameWindowByName(view, "v2dll_password_window");
+    if (!window ||
+        !RehostReadableBytes(static_cast<char*>(window) + kFixedWindowControlOffset,
+                             sizeof(void*))) {
+        if (InterlockedIncrement(&g_lanPasswordWindowMissingLogged) == 1 && g_log) {
+            HostJoinLog("lan_host: interface/password.gui is missing or could not be "
+                        "loaded; the host password falls back to temp_frontend.gui "
+                        "(a mod that replaces it cannot be verified)");
+        }
+        return false;
+    }
+    g_lanPasswordWindow = window;
+    g_lanPasswordWindowEdit = FindNamedControl(window, 0x40, "v2dll_password");
+    if (!g_lanPasswordWindowEdit) {
+        g_lanPasswordWindowEdit = FindNamedControl(window, 0x34, "v2dll_password");
+    }
+    SetGameFixedWindowVisible(window, false);
+    g_lanPasswordWindowVisible = false;
+    if (g_log) {
+        HostJoinLog("lan_host: password window '%s' created (window=0x%08X edit=0x%08X)",
+                    "v2dll_password_window",
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                        g_lanPasswordWindowEdit)));
+    }
+    return true;
+}
+
+void HideLanPasswordWindow() {
+    if (g_lanPasswordWindow && g_lanPasswordWindowVisible) {
+        SetGameFixedWindowVisible(g_lanPasswordWindow, false);
+        g_lanPasswordWindowVisible = false;
+    }
+}
+
+// The naming_window is also used to rename the player; only the Host use has a
+// title that mentions the game. This keeps the Windows fallback from prompting
+// during a rename.
+bool TextContainsGameWord(const char* text) {
+    if (!text) return false;
+    static const char* const words[] = {
+        "game", "partida", "partie", "spiel", "partita", "jogo", "juego",
+        "игр", "游戏", "게임"};
+    for (const char* word : words) {
+        const size_t length = strlen(word);
+        if (length == 0) continue;
+        for (const char* cursor = text; *cursor; ++cursor) {
+            size_t matched = 0;
+            while (matched < length && cursor[matched] &&
+                   tolower(static_cast<unsigned char>(cursor[matched])) ==
+                       tolower(static_cast<unsigned char>(word[matched]))) {
+                ++matched;
+            }
+            if (matched == length) return true;
+        }
+    }
+    return false;
+}
+
+bool HostDialogTitleIsGame(void* window) {
+    void* title = FindNamedControl(window, 0x3C, "Title");
+    if (!title || !LooksLikeGuiControl(title)) return false;
+    char text[160] = {};
+    if (!ReadControlText(title, text, sizeof(text))) return false;
+    return TextContainsGameWord(text);
+}
+
 // Native constructor at VA 0x00763B5E stores naming_window at menu+0x36C.
 // CFixedWindow's visible CControl is embedded at +0x18 (native hide at 0x00763C26).
 bool LanNamingPasswordTick(void* manager) {
-    if (RehostScreenIndex(manager) != static_cast<int>(kMpFrontendScreen)) return false;
+    if (RehostScreenIndex(manager) != static_cast<int>(kMpFrontendScreen)) {
+        HideLanPasswordWindow();
+        return false;
+    }
     void* menu = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
-    if (!menu || !RehostReadableBytes(menu, 0x370)) return false;
+    if (!menu || !RehostReadableBytes(menu, 0x370)) {
+        HideLanPasswordWindow();
+        return false;
+    }
     void* window = *reinterpret_cast<void**>(static_cast<char*>(menu) + 0x36C);
     if (!window || !RehostReadableBytes(window, 0x68) ||
         !*reinterpret_cast<unsigned char*>(static_cast<char*>(window) + 0x18 + kControlVisibleOffset)) {
+        HideLanPasswordWindow();
+        g_lanHostDialogWasVisible = false;
+        g_lanHostFallbackPromptShown = false;
         return false;
     }
+
+    // Prefer the field inside naming_window. EnsureTempFrontendPassword
+    // inserts it into the active mod's temp_frontend.gui at startup, so this is
+    // the native Host dialog layout and does not depend on a separate overlay
+    // window rendering on top. Only if the mod has no such field does the
+    // password.gui overlay get created.
     void* box = FindNamedControl(window, 0x40, "v2dll_password");
-    if (!box || !LooksLikeGuiControl(box)) return false;
+    if (!box || !LooksLikeGuiControl(box)) {
+        box = FindNamedControl(window, 0x34, "v2dll_password");
+    }
+    const bool usingNativeField = box && LooksLikeGuiControl(box);
+    bool usingOverlay = false;
+    if (usingNativeField) {
+        HideLanPasswordWindow();
+        SetControlVisibleInternal(box, true, false);
+        void* nativeLabel = FindNamedControl(window, 0x3C, "v2dll_passlabel");
+        if (nativeLabel) SetControlVisibleInternal(nativeLabel, true, false);
+    } else {
+        box = nullptr;
+        if (EnsureLanPasswordWindow(manager)) {
+            if (!g_lanPasswordWindowVisible) {
+                SetGameFixedWindowVisible(g_lanPasswordWindow, true);
+                g_lanPasswordWindowVisible = true;
+            }
+            box = g_lanPasswordWindowEdit;
+            if (!box || !LooksLikeGuiControl(box)) {
+                box = FindNamedControl(g_lanPasswordWindow, 0x40, "v2dll_password");
+                if (!box) box = FindNamedControl(g_lanPasswordWindow, 0x34, "v2dll_password");
+                g_lanPasswordWindowEdit = box;
+            }
+            usingOverlay = box && LooksLikeGuiControl(box);
+        }
+    }
+    if (!box || !LooksLikeGuiControl(box)) {
+        HideLanPasswordWindow();
+        // Last resort: neither the merged native field nor the overlay exists.
+        // Ask with a Windows dialog so hosting still gets a password. The title
+        // check avoids firing while naming_window is used to rename the player.
+        if (!g_lanHostFallbackPromptShown) {
+            g_lanHostFallbackPromptShown = true;
+            if (HostDialogTitleIsGame(window)) {
+                char typed[sizeof(g_lanHostPassword)] = {};
+                if (LobbyPasswordUi::AskHostPassword(typed, sizeof(typed))) {
+                    strncpy_s(g_lanHostPassword, sizeof(g_lanHostPassword),
+                              typed, _TRUNCATE);
+                    g_lanHostPasswordReady = true;
+                    HostJoinLog("lan_host: room password set from the Windows fallback dialog");
+                } else {
+                    g_lanHostPassword[0] = '\0';
+                    g_lanHostPasswordReady = true;
+                    HostJoinLog("lan_host: fallback password dialog cancelled; "
+                                "room has no password");
+                }
+            }
+        }
+        if (!g_lanHostPasswordFieldLoggedMissing) {
+            g_lanHostPasswordFieldLoggedMissing = true;
+            HostJoinLog("lan_host: no v2dll_password field; the mod's "
+                        "temp_frontend.gui could not be merged and "
+                        "interface/password.gui was not loaded (a Windows prompt "
+                        "is used as a fallback)");
+        }
+        return false;
+    }
+    if (usingOverlay) {
+        // The overlay is the only password field the user should see; there is
+        // no native field in this window (otherwise usingNativeField was true).
+        void* nativeLabel = FindNamedControl(window, 0x3C, "v2dll_passlabel");
+        if (nativeLabel) SetControlVisibleInternal(nativeLabel, false, false);
+    }
     if (!g_lanHostDialogWasVisible) {
         SetControlText(box, "");
         g_lanHostPassword[0] = '\0';
         g_lanHostPasswordReady = false;
-        HostJoinLog("lan_host: naming_window password field opened");
+        HostJoinLog("lan_host: room password field opened");
     }
     g_lanHostDialogWasVisible = true;
-    SetControlVisibleInternal(box, true, false);
     char password[sizeof(g_lanHostPassword)] = {};
     if (ReadControlText(box, password, sizeof(password))) {
         strncpy_s(g_lanHostPassword, sizeof(g_lanHostPassword), password, _TRUNCATE);
@@ -6767,7 +7344,10 @@ bool LanNamingPasswordTick(void* manager) {
 }
 
 void LanHostPasswordFieldTick(void* manager) {
-    if (!g_lanScan || !manager || !g_gameImageBase) return;
+    if (!g_lanScan || !manager || !g_gameImageBase) {
+        HideLanPasswordWindow();
+        return;
+    }
     if (LanNamingPasswordTick(manager)) return;
     void* meta = RehostMetaServer(manager);
     if (!meta ||
@@ -7243,6 +7823,7 @@ void __fastcall v2dll_JoinGate(void* self, void* edx) {
 }
 
 void* DirectAddressBox(void* view);
+void InvokeDirectJoin(void* view, const char* resolved);
 
 // Gate on FUN_007A8180: the JoinGamePassword Join button. When the prompt is
 // ours, compare the typed text with the beacon hash and either hide the prompt
@@ -7300,7 +7881,7 @@ void __fastcall v2dll_JoinPasswordConfirm(void* self, void* edx) {
     const bool direct = g_joinPromptDirect;
     g_joinPromptDirect = false;
     if (view && direct && g_directJoinTrampoline) {
-        reinterpret_cast<JoinHandlerFn>(g_directJoinTrampoline)(view);
+        InvokeDirectJoin(view, g_directProbeIp);
     } else if (view && g_joinTrampoline) {
         reinterpret_cast<JoinHandlerFn>(g_joinTrampoline)(view);
     }
@@ -7323,17 +7904,91 @@ void DirectJoinError(void* view, const char* message) {
     LobbyPasswordUi::Error(wide);
 }
 
+// Accepts a dotted IPv4 or a host name and returns the dotted IPv4 the native
+// join (FUN_00767140) must receive. getaddrinfo is synchronous; the Join button
+// is the only caller, so a slow DNS answer only delays that click.
+bool ResolveDirectHost(const char* typed, char* resolved, size_t resolvedSize) {
+    if (!typed || !resolved || resolvedSize == 0) return false;
+    resolved[0] = '\0';
+    char host[128] = {};
+    if (strncpy_s(host, sizeof(host), typed, _TRUNCATE) != 0) return false;
+    char* start = host;
+    while (*start == ' ' || *start == '\t') ++start;
+    char* end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' ||
+                           end[-1] == '\r' || end[-1] == '\n')) {
+        --end;
+    }
+    *end = '\0';
+    if (!start[0]) return false;
+
+    IN_ADDR ipv4 = {};
+    if (InetPtonA(AF_INET, start, &ipv4) == 1) {
+        return strncpy_s(resolved, resolvedSize, start, _TRUNCATE) == 0;
+    }
+
+    addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* result = nullptr;
+    if (getaddrinfo(start, nullptr, &hints, &result) != 0 || !result) {
+        return false;
+    }
+    bool ok = false;
+    for (addrinfo* entry = result; entry; entry = entry->ai_next) {
+        if (entry->ai_family != AF_INET || !entry->ai_addr) continue;
+        const sockaddr_in* address =
+            reinterpret_cast<const sockaddr_in*>(entry->ai_addr);
+        char numeric[64] = {};
+        if (InetNtopA(AF_INET, const_cast<IN_ADDR*>(&address->sin_addr),
+                      numeric, sizeof(numeric))) {
+            ok = strncpy_s(resolved, resolvedSize, numeric, _TRUNCATE) == 0;
+            if (ok) break;
+        }
+    }
+    freeaddrinfo(result);
+    return ok;
+}
+
+// The native direct-join routine reads naming_window's "edit" text at entry and
+// copies it into a local legacy string. Substitute the resolved IPv4 for that
+// synchronous read, then put the typed host name back so the dialog keeps what
+// the user wrote.
+void InvokeDirectJoin(void* view, const char* resolved) {
+    if (!view || !g_directJoinTrampoline || !resolved || !resolved[0]) return;
+    void* box = DirectAddressBox(view);
+    char typed[64] = {};
+    bool substituted = false;
+    if (box && ReadControlText(box, typed, sizeof(typed))) {
+        IN_ADDR numeric = {};
+        if (InetPtonA(AF_INET, typed, &numeric) != 1) {
+            substituted = SetControlText(box, resolved);
+            if (!substituted) {
+                DirectJoinError(view, "Could not prepare the resolved address. Connection cancelled.");
+                return;
+            }
+        }
+    }
+    reinterpret_cast<JoinHandlerFn>(g_directJoinTrampoline)(view);
+    if (substituted) SetControlText(box, typed);
+}
+
 void __fastcall v2dll_DirectJoinGate(void* self, void* edx) {
     (void)edx;
     if (!g_directJoinTrampoline) return;
     ResetJoinPromptState();
     g_directProbePending = false;
     char address[64] = {};
+    char resolved[64] = {};
     void* box = DirectAddressBox(self);
-    IN_ADDR ipv4 = {};
-    if (!box || !ReadControlText(box, address, sizeof(address)) ||
-        InetPtonA(AF_INET, address, &ipv4) != 1) {
-        DirectJoinError(self, "Enter a valid IPv4 address");
+    if (!box || !ReadControlText(box, address, sizeof(address))) {
+        DirectJoinError(self, "Enter an IP address or host name");
+        return;
+    }
+    if (!ResolveDirectHost(address, resolved, sizeof(resolved))) {
+        DirectJoinError(self, address[0]
+            ? "Could not resolve host name. Check the address and your connection."
+            : "Enter an IP address or host name");
         return;
     }
     if (!g_lanScan || !LanScanEnsureSocket()) {
@@ -7341,11 +7996,14 @@ void __fastcall v2dll_DirectJoinGate(void* self, void* edx) {
         return;
     }
     LanScanEnsureInstance();
-    strncpy_s(g_directProbeIp, sizeof(g_directProbeIp), address, _TRUNCATE);
+    strncpy_s(g_directProbeTyped, sizeof(g_directProbeTyped), address, _TRUNCATE);
+    strncpy_s(g_directProbeIp, sizeof(g_directProbeIp), resolved, _TRUNCATE);
     g_directProbeView = self;
     g_directProbeStarted = GetTickCount();
     g_directProbeSent = g_directProbeStarted - 500;
     g_directProbePending = true;
+    HostJoinLog("lan_join: direct host '%s' resolved to %s; probing the room",
+                g_directProbeTyped, g_directProbeIp);
 }
 
 void DirectJoinProbeTick(bool onMenu, DWORD now) {
@@ -7361,7 +8019,7 @@ void DirectJoinProbeTick(bool onMenu, DWORD now) {
         !RehostReadableBytes(static_cast<char*>(window) + 0x67, 1) ||
         !*reinterpret_cast<unsigned char*>(static_cast<char*>(window) + 0x67) ||
         !ReadControlText(box, address, sizeof(address)) ||
-        strcmp(address, g_directProbeIp) != 0) {
+        strcmp(address, g_directProbeTyped) != 0) {
         g_directProbePending = false;
         return;
     }
@@ -7371,15 +8029,22 @@ void DirectJoinProbeTick(bool onMenu, DWORD now) {
                                       g_directProbeStarted) >= 0) {
         g_directProbePending = false;
         const uint32_t hash = g_lanScanEntries[index].passwordHash;
-        HostJoinLog("password-ui-v3: direct room protection=%s",hash?"protected":"public");
+        HostJoinLog("password-ui-v3: direct room '%s' (%s) protection=%s",
+                    g_directProbeTyped, g_directProbeIp,
+                    hash ? "protected" : "public");
         if (LobbyPasswordUi::Ask(hash, JoinPasswordHash)) {
             ResetJoinPromptState();
-            reinterpret_cast<JoinHandlerFn>(g_directJoinTrampoline)(g_directProbeView);
+            InvokeDirectJoin(g_directProbeView, g_directProbeIp);
         }
         return;
     }
     if (now - g_directProbeStarted >= 4000) {
         g_directProbePending = false;
+        HostJoinLog("lan_join: direct host '%s' (%s) did not answer the discovery "
+                    "query on UDP %u; check that the host is in the lobby with this "
+                    "DLL and that the port is reachable",
+                    g_directProbeTyped, g_directProbeIp,
+                    static_cast<unsigned>(g_lanScanPort));
         DirectJoinError(g_directProbeView, "Unable to verify room password");
         return;
     }
@@ -7427,7 +8092,6 @@ bool InstallJoinPasswordHooks(uintptr_t imageBase) {
 }
 
 void LanScanSendBeacon(const sockaddr_in* destination, void* manager) {
-    if(!g_lanHostPasswordReady)return; // Unknown is not an open room.
     char player[64] = {};
     char game[128] = {};
     char checksum[16] = {};
@@ -7438,6 +8102,19 @@ void LanScanSendBeacon(const sockaddr_in* destination, void* manager) {
     LanScanReadChecksum(checksum, sizeof(checksum));
     LanScanReadModName(mod, sizeof(mod));
     LanScanReadHostPassword(manager, password, sizeof(password));
+    if (!g_lanHostPasswordReady) {
+        // No host dialog was seen (a rehost can create the room directly), or
+        // the installation has no password field. The plugin password is empty
+        // in that case; keep advertising so the room is listed. The game's own
+        // password (if any) is still enforced by the native join flow.
+        static bool loggedUnknown = false;
+        if (g_log && !loggedUnknown) {
+            loggedUnknown = true;
+            HostJoinLog("lan_scan: host password not read yet; beacons advertise an "
+                        "open plugin room (install interface/password.gui to set one)");
+        }
+        password[0] = '\0';
+    }
     if (!player[0]) strncpy_s(player, sizeof(player), "Host", _TRUNCATE);
     if (!game[0]) strncpy_s(game, sizeof(game), "LobbySession", _TRUNCATE);
     const uint32_t passwordHash = JoinPasswordHash(password);
@@ -7843,6 +8520,12 @@ void __fastcall v2dll_FrontendUpdateHook(void* self, void* edx, int arg) {
     // Before the rehost stage machine: it may press Play in this frame, and the
     // cleanup must not run after the reloaded world has been loaded.
     CleanGameStateOnMenu("multiplayer frontend");
+    // Retry the password file setup once the engine has loaded CSettings and
+    // the active mod name is readable. The files are used by the next launch.
+    if (InterlockedExchange(&g_passwordFilesPatchedAtFrontend, 1) == 0) {
+        EnsurePasswordGuiFile(g_log);
+        EnsureTempFrontendPassword(g_log);
+    }
     RehostTickFrontend(self);
     LanScanTickFrontendGuarded(self);
     LanHostPasswordFieldTickGuarded(self);
@@ -8175,13 +8858,16 @@ bool InstallAutoRehost(uintptr_t imageBase) {
 
 // Replacement for the CLobbyHumanItem secondary-vtable slot (FUN_00693D20).
 // self is entry+0x1C; self+0x04 is the window control and self+0x0C is the
-// "not the local player" byte that gates the native button_kick Show().
+// native byte that makes the refresh hide button_kick when it is non-zero.
 void __fastcall v2dll_LobbyEntryUpdateHook(void* self) {
     if (!self) return;
     if (g_hostOnlyKick && g_gameImageBase) {
         const int sessionMode = *reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva);
         if (sessionMode != 1) {
-            *reinterpret_cast<char*>(static_cast<char*>(self) + kLobbyEntryNotLocalOffset) = 0;
+            // The native refresh hides button_kick when this byte is non-zero.
+            // The previous revision zeroed it, which skipped the Hide() call and
+            // left the kick button visible on every client.
+            *reinterpret_cast<char*>(static_cast<char*>(self) + kLobbyEntryHideKickOffset) = 1;
         }
     }
     // The native per-row button_kick stays at its vanilla position from
@@ -8211,6 +8897,41 @@ bool InstallHostOnlyKick(uintptr_t imageBase) {
         g_log("host_only_kick active at vtable slot RVA 0x%06X; host_only=%u "
               "(row kick button keeps its .gui position)",
               kLobbyEntryUpdateSlotRva, static_cast<unsigned>(g_hostOnlyKick));
+    }
+    return true;
+}
+
+// Click-time guard for the native lobby kick. The visibility hook above only
+// hides the control; a client that still reaches the handler (stale layout,
+// another UI path, or a modified client) must not disconnect anyone. The native
+// function is __stdcall and returns with RET 8.
+extern "C" __declspec(naked) void v2dll_NativeKickHostGuard() {
+    __asm {
+        mov eax, dword ptr [g_gameImageBase]
+        test eax, eax
+        jz block_kick
+        cmp dword ptr [eax + 0E589ACh], 1
+        jne block_kick
+        jmp dword ptr [g_nativeKickTrampoline]
+    block_kick:
+        ret 8
+    }
+}
+
+bool InstallNativeKickGuard(uintptr_t imageBase) {
+    static const unsigned char expected[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8};
+    if (!InstallEntryHook(imageBase, kNativeKickRva, expected, sizeof(expected),
+                          reinterpret_cast<void*>(&v2dll_NativeKickHostGuard),
+                          &g_nativeKickTrampoline)) {
+        if (g_log) {
+            g_log("host_only_kick: native kick prologue at RVA 0x%06X differs; "
+                  "click-time guard NOT installed", kNativeKickRva);
+        }
+        return false;
+    }
+    if (g_log) {
+        g_log("host_only_kick: native kick click guard active at RVA 0x%06X "
+              "(only session role 1 can kick)", kNativeKickRva);
     }
     return true;
 }
@@ -9478,6 +10199,12 @@ static bool InstallDailyHotspotHooks(
             logFunction("host_only_kick: in-game Tab kick rejected by guarded CALL check at RVA 0x%06X/0x%06X",
                         kTabPlayerListCall1Rva, kTabPlayerListCall2Rva);
         }
+        if (InstallNativeKickGuard(imageBase)) {
+            installed = true;
+            WriteSkipLogLine("--- host_only_kick click-time guard enabled; a client cannot run the native kick even if the button is reached ---\r\n");
+        } else {
+            logFunction("host_only_kick: native kick click-time guard rejected; visibility-only protection retained");
+        }
     }
     if (g_stableChecksum) {
         g_stableChecksumActive = InstallStableLobbyChecksum(imageBase);
@@ -9630,16 +10357,35 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     // save folder before anything logs or writes a path. The engine saves in
     // "mod/<moddir>/save games/" while a mod is active, so a hard-coded
     // "save games/r.v2" would point at a folder the game never reads.
+    // Set the image base before ActiveModDirectory() reads CSettings; it is the
+    // same base the rest of the installer uses.
+    g_gameImageBase = api->gameBase;
     if (api->modFolder && api->modFolder[0]) {
         _snprintf_s(g_modFolderPath, sizeof(g_modFolderPath), _TRUNCATE, "%s",
                     api->modFolder);
     }
     ResolveRehostSavePath();
+    // The game loads interface/*.gui after the submod DLLs are initialized. Make
+    // the host password available in the base game and the active mod, so a mod
+    // with its own temp_frontend.gui cannot hide it.
+    EnsurePasswordGuiFile(api->Log);
+    EnsureTempFrontendPassword(api->Log);
     const bool optimizerInitialized = InstallDailyHotspotHooks(api->gameBase, api->modFolder, api->Log);
     // Log where the Tab kick button is expected. The engine loads the mod's
     // interface/menubar.gui instead of the game one when it exists, so both are
-    // reported.
-    LogKickGuiOverlayCheck(api->modFolder);
+    // reported. api->modFolder is the submod directory, not the game mod, so
+    // resolve the real active mod for the diagnostic.
+    char kickModFolder[MAX_PATH] = {};
+    char activeModName[128] = {};
+    char gameDirectoryForLog[MAX_PATH] = {};
+    if (GetGameDirectory(gameDirectoryForLog, sizeof(gameDirectoryForLog))) {
+        GetActiveModName(activeModName, sizeof(activeModName));
+        if (activeModName[0]) {
+            _snprintf_s(kickModFolder, sizeof(kickModFolder), _TRUNCATE,
+                        "%s\\mod\\%s", gameDirectoryForLog, activeModName);
+        }
+    }
+    LogKickGuiOverlayCheck(kickModFolder[0] ? kickModFolder : api->modFolder);
 
     // The lobby save list is populated once, at startup, right after this
     // plugin returns. Seed the rehost save with the newest existing save so the
