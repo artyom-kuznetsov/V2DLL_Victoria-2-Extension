@@ -27,7 +27,7 @@ S8 — Install and docs. Provide the mod-side assets (`.gui`/`.gfx`/localisation
 
 | ID | Spec | Route | Status | Commit / evidence |
 | --- | --- | --- | --- | --- |
-| T1 | S1, S8 | inline | pending | Project skeleton, `V2Mod_Init`, logging, version marker |
+| T1 | S1, S8 | inline | skeleton done; Windows build pending | `Source/Comic_dll/Comic_dll.vcxproj`, `comic_dll.cpp`, `README.md`; loads via `V2Mod_Init`, reads/creates `Comic_dll.ini`, logs version |
 | T2 | S2 | inline | pending | Round button GUI asset + German-culture visibility + click |
 | T3 | S3 | inline | pending | Window .gui injection, open/close, empty layout |
 | T4 | S4 | inline | pending | Member discovery, candidate discovery, default leader |
@@ -51,3 +51,5 @@ L4 (agent, 2026-12-05): vanilla culture group key is `germanic`; Austria is `sou
 L5 (agent, 2026-12-05): map asset path validated outside the game. A throwaway Python render from `map/provinces.bmp` + `map/definition.csv` + `history/provinces` produced a readable 692x602 flat political map of Germany with Austria, Bohemia, and Prussia visible. Country colors were not loaded in the first preview (fallback palette), so the final asset generator must read the running mod's country colors. This makes the static base map for S6 a data-generation task, not new engine rendering; live province changes remain the T7 renderer task.
 
 L6 (agent, 2026-12-05): started the feature branch `feat/comic-german-confederation`. Implemented the pure vote core and its host tests in `Source/Comic_dll`; `make test` prints `comic_core_tests: ALL OK` (10 checks). Assumption A4: a candidate country votes for itself; the player's own vote always overrides AI. The core returns an abstention for the player until the player votes and marks the result `provisional`.
+
+L7 (agent, 2026-12-05): added the loadable DLL skeleton (`Comic_dll.vcxproj`, `comic_dll.cpp`, `V2ModAPI.h` copy), the INI config parser with host tests (`comic_config_tests: ALL OK`, 6 cases), and the install/readme. The DLL reads/creates `Comic_dll.ini` next to itself, logs version and config, and binds no UI yet. The project XML validates. Windows compilation and in-game load are not yet observed on this Linux host; the user must build the Win32 project.
