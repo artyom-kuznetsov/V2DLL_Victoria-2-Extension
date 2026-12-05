@@ -60,8 +60,13 @@ of `dll_Submods`.
 ```
 mod_files/interface/Comic_dll.gfx          # sprite definitions
 mod_files/interface/Comic_dll.gui.fragment # injected into topbar.gui
+mod_files/localisation/comic_dll.csv       # comic_* text keys
 mod_files/gfx/interface/comic_*.tga        # button, window, map, rows, emblem
 ```
+
+The static labels use localisation keys (`comic_title`, `comic_members_label`,
+and so on); the button is pure art and needs no text key. The installer copies
+the CSV to the mod's `localisation/` folder.
 
 Regenerate the art from the installed game (read-only):
 

@@ -74,7 +74,7 @@
 			name = "comic_title"
 			position = { x = 64 y = 12 }
 			font = "Arial14"
-			text = "DEUTSCHER BUND - VERFASSUNGSKONGRESS"
+			text = "comic_title"
 			maxWidth = 450
 			maxHeight = 26
 			format = left
@@ -84,7 +84,7 @@
 			name = "comic_subtitle"
 			position = { x = 64 y = 40 }
 			font = "Arial12"
-			text = "CONFEDERATION OF THE RHINE - INTERNAL AFFAIRS"
+			text = "comic_subtitle"
 			maxWidth = 450
 			maxHeight = 18
 			format = left
@@ -108,7 +108,7 @@
 			name = "comic_members_label"
 			position = { x = 20 y = 320 }
 			font = "Arial12_bold_black"
-			text = "Mitglieder"
+			text = "comic_members_label"
 			maxWidth = 130
 			maxHeight = 18
 			format = left
@@ -118,7 +118,7 @@
 			name = "comic_members_value"
 			position = { x = 150 y = 320 }
 			font = "Arial12_black"
-			text = "0"
+			text = "comic_zero"
 			maxWidth = 110
 			maxHeight = 18
 			format = left
@@ -128,7 +128,7 @@
 			name = "comic_votes_label"
 			position = { x = 20 y = 342 }
 			font = "Arial12_bold_black"
-			text = "Bundestag-Stimmen"
+			text = "comic_votes_label"
 			maxWidth = 150
 			maxHeight = 18
 			format = left
@@ -138,7 +138,7 @@
 			name = "comic_votes_value"
 			position = { x = 170 y = 342 }
 			font = "Arial12_black"
-			text = "0"
+			text = "comic_zero"
 			maxWidth = 90
 			maxHeight = 18
 			format = left
@@ -148,7 +148,7 @@
 			name = "comic_leader_label"
 			position = { x = 20 y = 364 }
 			font = "Arial12_bold_black"
-			text = "Oberhaupt"
+			text = "comic_leader_label"
 			maxWidth = 130
 			maxHeight = 18
 			format = left
@@ -158,7 +158,7 @@
 			name = "comic_leader_value"
 			position = { x = 150 y = 364 }
 			font = "Arial12_black"
-			text = "Osterreich"
+			text = "comic_leader_default"
 			maxWidth = 110
 			maxHeight = 18
 			format = left
@@ -180,7 +180,7 @@
 			name = "comic_list_header"
 			position = { x = 286 y = 84 }
 			font = "Arial12_bold_black"
-			text = "Staaten des Bundes"
+			text = "comic_list_header"
 			maxWidth = 250
 			maxHeight = 18
 			format = left
@@ -242,7 +242,7 @@
 			name = "comic_page"
 			position = { x = 354 y = 356 }
 			font = "Arial12_black"
-			text = "1 / 1"
+			text = "comic_page"
 			maxWidth = 100
 			maxHeight = 18
 			format = left
@@ -253,7 +253,7 @@
 			name = "comic_vote_hint"
 			position = { x = 286 y = 382 }
 			font = "Arial12_bold_black"
-			text = "Votar lider:"
+			text = "comic_vote_hint"
 			maxWidth = 250
 			maxHeight = 18
 			format = left

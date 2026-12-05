@@ -144,6 +144,8 @@ def main():
     actions.append((MOD_FILES / "interface" / "Comic_dll.gfx", target / "interface" / "Comic_dll.gfx"))
     for art in sorted((MOD_FILES / "gfx" / "interface").glob("*.tga")):
         actions.append((art, target / "gfx" / "interface" / art.name))
+    for csv_file in sorted((MOD_FILES / "localisation").glob("*.csv")):
+        actions.append((csv_file, target / "localisation" / csv_file.name))
     if args.dll:
         dll = Path(args.dll)
         if not dll.exists():
