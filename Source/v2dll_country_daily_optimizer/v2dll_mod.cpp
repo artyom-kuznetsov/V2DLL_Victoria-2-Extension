@@ -2562,6 +2562,11 @@ static bool ResolveLogDirectory(char* out, size_t outSize, LogFn logFunction) {
 }
 
 static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
+    // The CreatineCore loader passes the submod directory
+    // (z_CreatineCore\dll_Submods) as api->modFolder, not the active game mod.
+    // Resolve the real active mod (CSettings, then -mod= on the command line) so
+    // the mod's own v2dll_country_daily_optimizer.ini is read.
+    (void)modFolder;
     char modIniPath[MAX_PATH] = {};
     char localIniPath[MAX_PATH] = {};
     char iniPath[MAX_PATH] = {};
@@ -2569,10 +2574,21 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
     char logPath[MAX_PATH] = {};
     char hostJoinPath[MAX_PATH] = {};
 
-    const bool hasModFolder = modFolder && modFolder[0];
+    char gameDirectory[MAX_PATH] = {};
+    char activeMod[128] = {};
+    char activeModFolder[MAX_PATH] = {};
+    if (GetGameDirectory(gameDirectory, sizeof(gameDirectory))) {
+        GetActiveModName(activeMod, sizeof(activeMod));
+        if (activeMod[0]) {
+            _snprintf_s(activeModFolder, sizeof(activeModFolder), _TRUNCATE,
+                        "%s\\mod\\%s", gameDirectory, activeMod);
+        }
+    }
+    const bool hasModFolder = activeModFolder[0] != '\0';
     if (hasModFolder &&
         _snprintf_s(modIniPath, sizeof(modIniPath), _TRUNCATE,
-                    "%s\\v2dll_country_daily_optimizer.ini", modFolder) < 0) {
+                    "%s\\v2dll_country_daily_optimizer.ini",
+                    activeModFolder) < 0) {
         if (logFunction) logFunction("Country optimizer options unavailable: mod folder path is too long");
         return false;
     }
@@ -2581,13 +2597,6 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
                                                 : INVALID_FILE_ATTRIBUTES;
     const bool hasModIni = hasModFolder && modIniAttributes != INVALID_FILE_ATTRIBUTES &&
                            (modIniAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
-    // The INI shipped by the active mod always wins. local_config only decides
-    // where the fallback INI is created when the mod has none:
-    //   1 (default) -> next to the plugin DLL (local configuration)
-    //   0           -> inside the mod folder (old behavior)
-    g_localConfig = hasModIni
-        ? GetPrivateProfileIntA("CountryDailyOptimizer", "local_config", 1, modIniPath) == 1
-        : true;
 
     char pluginDirectory[MAX_PATH] = {};
     if (!GetPluginDirectory(pluginDirectory, sizeof(pluginDirectory))) {
@@ -2599,6 +2608,16 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
         if (logFunction) logFunction("Country optimizer options unavailable: local config path is too long");
         return false;
     }
+
+    // The INI shipped by the active mod always wins. local_config only decides
+    // where the fallback INI is used/created when the mod has none:
+    //   1 (default) -> next to the plugin DLL (local configuration)
+    //   0           -> inside the active mod folder
+    // Read it from the mod INI when it exists, otherwise from the local INI, so
+    // local_config=0 actually makes the plugin create/use the mod's own INI.
+    g_localConfig = hasModIni
+        ? GetPrivateProfileIntA("CountryDailyOptimizer", "local_config", 1, modIniPath) == 1
+        : GetPrivateProfileIntA("CountryDailyOptimizer", "local_config", 1, localIniPath) == 1;
 
     const char* selectedIni = nullptr;
     if (hasModIni) {
@@ -2667,7 +2686,8 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
             if (logFunction) logFunction("hostjoin log: %s", hostJoinPath);
         }
     }
-    ApplyGreatNationsCountOverride(modFolder, g_greatNationsCountOverride, logFunction);
+    ApplyGreatNationsCountOverride(hasModFolder ? activeModFolder : nullptr,
+                                   g_greatNationsCountOverride, logFunction);
     if (logFunction) {
         logFunction("Country optimizer options: skip_empty_country_daily_update=%u skip_empty_country_prepass=%u cleanup_armies_of_landless_countries=%u render_thread_core=%lu ai_thread_core=%lu prefetch_country_relations=%u optimize_ai_target_lookup=%u great_nations_count_override=%lu keep_puppets_when_great_powers=%u block_puppets_from_great_powers=%u prefetch_pop_reset_chain=%u prefetch_pop_culture=%u prefetch_pop_religion=%u event_scan_interval_days=%lu disable_map_3d_scene_render=%u cancel_wars_with_missing_countries=%u date_trigger=%u fire_on_time=%u guard_missing_modifiers=%u host_only_kick=%u stable_checksum=%u auto_rehost=%u clean_state_on_menu=%u rehost_flush_frames=%lu host_lobby_wait_ms=%lu client_join_delay_ms=%lu auto_rehost_timeout_ms=%lu; config=%s log=%s",
                     static_cast<unsigned>(g_skipEmptyDailyUpdate),
@@ -10360,9 +10380,18 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     // Set the image base before ActiveModDirectory() reads CSettings; it is the
     // same base the rest of the installer uses.
     g_gameImageBase = api->gameBase;
-    if (api->modFolder && api->modFolder[0]) {
-        _snprintf_s(g_modFolderPath, sizeof(g_modFolderPath), _TRUNCATE, "%s",
-                    api->modFolder);
+    // api->modFolder is the CreatineCore submod directory, not the game mod.
+    // Keep the real active mod path for the rehost save fallback.
+    g_modFolderPath[0] = '\0';
+    {
+        char activeMod[128] = {};
+        char gameDirectory[MAX_PATH] = {};
+        GetActiveModName(activeMod, sizeof(activeMod));
+        if (activeMod[0] &&
+            GetGameDirectory(gameDirectory, sizeof(gameDirectory))) {
+            _snprintf_s(g_modFolderPath, sizeof(g_modFolderPath), _TRUNCATE,
+                        "%s\\mod\\%s", gameDirectory, activeMod);
+        }
     }
     ResolveRehostSavePath();
     // The game loads interface/*.gui after the submod DLLs are initialized. Make

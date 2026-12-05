@@ -451,11 +451,17 @@ plus the `sync_realign:` / `sync_dump:` host-comparison dumps, so the host and
 each client can be compared directly. The same lines are also sent to the
 shared plugin log; set `hostjoin_log=0` to stop writing the dedicated file.
 
-The plugin reads the active mod's own
-`v2dll_country_daily_optimizer.ini` first. If the mod does not ship one, it
-creates and uses a local INI next to the plugin DLL (`local_config=1`, the
-default). With `local_config=0` the fallback INI is created inside the mod
-folder instead. Both logs always go to `z_CreatineCore\Logs`.
+The plugin resolves the active game mod from the engine's `CSettings` and, if
+that is not readable yet, from `-mod=` on the command line, then reads
+`<game>\mod\<mod>\v2dll_country_daily_optimizer.ini`. The CreatineCore
+loader's `api->modFolder` points at `z_CreatineCore\dll_Submods`, not at the
+game mod, so the old lookup missed the mod INI. If the mod does not ship one:
+`local_config=1` (default) uses/creates the local INI next to the plugin DLL;
+`local_config=0` uses/creates the INI inside the active mod folder. The key is
+read from the local INI when the mod has none, or from the mod INI when it
+exists. The selected INI's folder also holds `v2dll_direct.ini`, and
+`great_nations_count_override` writes the active mod's `common/defines.lua`.
+Both logs always go to `z_CreatineCore\Logs`.
 
 Set `great_nations_count_override` to `1` through `32` to replace the active
 mod's `common/defines.lua` value for `GREAT_NATIONS_COUNT`. `0` disables the

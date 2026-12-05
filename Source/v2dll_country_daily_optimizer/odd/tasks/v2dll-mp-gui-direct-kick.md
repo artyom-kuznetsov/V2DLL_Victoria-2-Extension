@@ -46,6 +46,13 @@ L1 (user, verbatim):
   room and direct hosts were never listed. (b) The direct gate required
   `InetPtonA`. (c) `FUN_00693D20` hides `button_kick` when `entry+0x28 != 0`;
   the old hook zeroed it on clients, which kept the button visible.
+- L6: `local_config`/mod INI detection fixed. `LoadTextOptions` now resolves
+  the active mod from `CSettings`/`-mod=` and reads
+  `<game>\mod\<mod>\v2dll_country_daily_optimizer.ini`; `api->modFolder` is the
+  submod directory. When the mod has no INI, `local_config` is read from the
+  local INI, so `local_config=0` creates/uses the mod INI instead of always
+  using the local one. `great_nations_count_override` and the rehost save
+  fallback also use the active mod path.
 - L4: The report from a mod with its own `temp_frontend.gui` showed no field:
   the overlay file was not loaded. `V2Mod_Init` now writes the embedded
   `password.gui` into `<game>\interface` and `<game>\<mod>\interface` when it is
