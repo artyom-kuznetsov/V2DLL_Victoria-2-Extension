@@ -16,6 +16,29 @@ Output: `Comic_dll.dll`. The project uses the same `V2ModAPI` contract and
 `V2ModAPI.h` is a copy of `Source/V2/V2/V2ModAPI.h`; keep it identical when
 CreatineCore's API changes.
 
+## Hotkey and diagnostics
+
+- **Ctrl+Alt+G** opens or closes the congress window while in game. It is a
+  fallback for a missing or hidden round button; the window still has to
+  exist, which means the fragment must be installed in the *active*
+  `topbar.gui`.
+- The round button lives in its own `comic_tab` window at `(8,101)`, below
+  the flag/date area. A window can be hidden by the DLL even though a bare
+  button cannot.
+- With `0.2.0` the CreatineCore log should contain lines such as:
+
+```
+Comic_dll: version 0.2.0 loaded
+Comic_dll: UI: installing UI hooks
+Comic_dll: UI: topbar-call: hook installed
+Comic_dll: UI: topbar=... window=... tab=... open=... congress=... close=...
+Comic_dll: UI: frame pump active; hotkey Ctrl+Alt+G
+```
+
+If `congress=00000000`, the fragment is not in the topbar that the running
+mod loads. Re-run the installer against the correct mod after closing the
+game.
+
 ## Install
 
 Copy `Comic_dll.dll` to:

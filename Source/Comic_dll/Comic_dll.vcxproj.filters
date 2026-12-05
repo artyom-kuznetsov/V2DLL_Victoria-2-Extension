@@ -20,6 +20,9 @@
     <ClCompile Include="comic_core.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="comic_ui.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="V2ModAPI.h">
@@ -29,6 +32,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="comic_core.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="comic_ui.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

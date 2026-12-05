@@ -1,0 +1,588 @@
+// comic_ui.cpp - native topbar/window glue for Comic_dll.
+//
+// The mod-side .gui fragment inserts a small `comic_tab` window with the
+// round `comic_open` button and the `comic_congress` window. This file:
+//   - hooks the native topbar build (chaining any previous hook) and keeps
+//     the topbar window pointer;
+//   - finds the tab, the button, the congress window and its close button;
+//   - subscribes click handlers using the proven CButtonObserverGlue shape;
+//   - hooks the in-game frame pump and opens/closes the congress with
+//     Ctrl+Alt+G.
+//
+// All engine addresses are RVAs from the CreatineCore target (3.x). Every
+// vtable dispatch is guarded by the expected function RVA before the call.
+#include <windows.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "V2ModAPI.h"
+#include "comic_ui.h"
+
+namespace {
+
+const V2ModAPI* g_api = nullptr;
+
+constexpr uint32_t RVA_TOPBAR_BUILD = 0x3129A0;
+constexpr uint32_t RVA_TOPBAR_BUILD_CALL = 0x30D090;
+constexpr uint32_t RVA_TOPBAR_BUILD_VSLOT = 0xA113D0;
+constexpr uint32_t RVA_FRAME_PUMP = 0x5DF2B0;
+constexpr uint32_t RVA_FRAME_PUMP_CALL = 0x285727;
+
+constexpr uint32_t RVA_FIND_WINDOW = 0x5E4A20; // window vtable slot 0x6C
+constexpr uint32_t RVA_FIND_BUTTON = 0x5E4C80; // window vtable slot 0x34
+constexpr uint32_t RVA_FIND_TEXT = 0x5E4D00;   // window vtable slot 0x3C
+constexpr uint32_t RVA_SHOW = 0x5E4450;        // window vtable slot 8
+constexpr uint32_t RVA_HIDE = 0x5E4030;        // window vtable slot 9
+constexpr uint32_t RVA_SET_POSITION = 0x5E3BA0; // window vtable slot 6
+constexpr uint32_t RVA_PROMOTE = 0x5E2FC0;     // window vtable slot 11
+
+constexpr uint32_t RVA_GLUE_VTABLE = 0xA0E48C;
+constexpr uint32_t RVA_STRING_ASSIGN = 0x9350;
+constexpr uint32_t RVA_STRING_ASSIGN_POS = 0x8ED0;
+constexpr uint32_t RVA_TEXT_SET = 0x65ECC0;
+constexpr uint32_t RVA_GAME_OPERATOR_DELETE = 0x6AE91B;
+
+constexpr int OFF_TOPBAR_WINDOW = 0x20;
+constexpr int OFF_TOPBAR_GLUE = 0x218;
+constexpr int OFF_WINDOW_VISIBLE = 0x67;
+constexpr int OFF_TEXTBOX_STRING = 0xDC;
+constexpr int OFF_TEXTBOX_INNER = 0xA0;
+constexpr int OFF_OBSERVABLE = 0x54;
+constexpr int VT_ADD_OBSERVER = 0x04;
+constexpr int GLUE_SIZE = 44;
+constexpr int OFF_GLUE_HANDLER = 0x08;
+
+const unsigned char kGlueClickStub[13] = {
+    0x8B, 0x41, 0x08, 0x85, 0xC0, 0x74, 0x05,
+    0x8B, 0x49, 0x04, 0xFF, 0xE0, 0xC3,
+};
+
+// Engine std::string layout (short-string optimised), 24 bytes.
+struct EngineString {
+    union {
+        char buffer[16];
+        char* pointer;
+    } value;
+    uint32_t size;
+    uint32_t capacity;
+};
+
+struct Glue {
+    unsigned char bytes[GLUE_SIZE];
+};
+
+void* g_topbar = nullptr;
+void* g_topbarWindow = nullptr;
+void* g_openButton = nullptr;
+void* g_congressWindow = nullptr;
+void* g_closeButton = nullptr;
+bool g_openBound = false;
+bool g_closeBound = false;
+bool g_hotkeyDown = false;
+bool g_frameLogged = false;
+bool g_congressOpen = false;
+Glue g_openGlue = {};
+Glue g_closeGlue = {};
+
+typedef int(__fastcall* tTopbarBuild)(void* self, void* edx);
+typedef void(__cdecl* tFramePump)(void);
+
+tTopbarBuild g_prevTopbarCall = nullptr;
+tTopbarBuild g_prevTopbarSlot = nullptr;
+tFramePump g_prevFramePump = nullptr;
+
+unsigned char* Base() {
+    return g_api ? reinterpret_cast<unsigned char*>(static_cast<uintptr_t>(g_api->gameBase))
+                 : nullptr;
+}
+
+void UILog(const char* format, ...) {
+    if (!g_api || !g_api->Log)
+        return;
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    _vsnprintf_s(text, sizeof(text), _TRUNCATE, format, args);
+    va_end(args);
+    g_api->Log("Comic_dll: UI: %s", text);
+}
+
+bool IsExecutable(const void* address) {
+    if (!address)
+        return false;
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info))
+        return false;
+    if (info.State != MEM_COMMIT)
+        return false;
+    const DWORD protect = info.Protect & 0xFF;
+    return protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
+           protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+}
+
+void InitEngineString(EngineString* string, const char* text) {
+    memset(string, 0, sizeof(*string));
+    string->capacity = 15;
+    if (!text)
+        return;
+    typedef void* (__thiscall* tStdAssign)(void*, const char*, unsigned);
+    reinterpret_cast<tStdAssign>(Base() + RVA_STRING_ASSIGN)(
+        string, text, static_cast<unsigned>(strlen(text)));
+}
+
+void FreeEngineString(EngineString* string) {
+    if (string->capacity >= 16 && string->value.pointer)
+        reinterpret_cast<void(__cdecl*)(void*)>(Base() + RVA_GAME_OPERATOR_DELETE)(
+            string->value.pointer);
+}
+
+void* FindControl(void* host, int byteSlot, uint32_t expectedRva, const char* name) {
+    if (!host || !name || !g_api)
+        return nullptr;
+    void** vtable = nullptr;
+    __try {
+        vtable = *reinterpret_cast<void***>(host);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!vtable)
+        return nullptr;
+    const uintptr_t getter = reinterpret_cast<uintptr_t>(vtable[byteSlot / 4]);
+    if (getter != reinterpret_cast<uintptr_t>(Base() + expectedRva)) {
+        static int mismatches = 0;
+        if (mismatches++ < 8)
+            UILog("control '%s': getter %08X != expected %08X", name,
+                  static_cast<unsigned>(getter),
+                  static_cast<unsigned>(reinterpret_cast<uintptr_t>(Base() + expectedRva)));
+        return nullptr;
+    }
+    EngineString string;
+    InitEngineString(&string, name);
+    typedef void* (__fastcall* tGetControl)(void*, void*, const EngineString*);
+    void* result = nullptr;
+    __try {
+        result = reinterpret_cast<tGetControl>(getter)(host, nullptr, &string);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        result = nullptr;
+    }
+    FreeEngineString(&string);
+    return result;
+}
+
+bool WindowVisible(void* window) {
+    if (!window)
+        return false;
+    __try {
+        return *reinterpret_cast<unsigned char*>(static_cast<char*>(window) +
+                                                   OFF_WINDOW_VISIBLE) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ShowWindowNative(void* window, bool show) {
+    if (!window)
+        return false;
+    void** vtable = nullptr;
+    __try {
+        vtable = *reinterpret_cast<void***>(window);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!vtable)
+        return false;
+    const int slot = show ? 8 : 9;
+    const uintptr_t expected = reinterpret_cast<uintptr_t>(Base() + (show ? RVA_SHOW : RVA_HIDE));
+    if (reinterpret_cast<uintptr_t>(vtable[slot]) != expected) {
+        UILog("window %s: slot %d is %08X, expected %08X", show ? "show" : "hide", slot,
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(vtable[slot])),
+              static_cast<unsigned>(expected));
+        return false;
+    }
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, void*)>(vtable[slot])(window, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SetWindowPosition(void* window, int x, int y) {
+    if (!window)
+        return false;
+    void** vtable = nullptr;
+    __try {
+        vtable = *reinterpret_cast<void***>(window);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!vtable)
+        return false;
+    const uintptr_t expected = reinterpret_cast<uintptr_t>(Base() + RVA_SET_POSITION);
+    if (reinterpret_cast<uintptr_t>(vtable[6]) != expected)
+        return false;
+    const uint32_t packed = static_cast<uint16_t>(x) |
+                            (static_cast<uint32_t>(static_cast<uint16_t>(y)) << 16);
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, void*, uint32_t)>(vtable[6])(
+            window, nullptr, packed);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool PromoteWindow(void* window) {
+    if (!window)
+        return false;
+    void** vtable = nullptr;
+    __try {
+        vtable = *reinterpret_cast<void***>(window);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!vtable || reinterpret_cast<uintptr_t>(vtable[11]) !=
+                       reinterpret_cast<uintptr_t>(Base() + RVA_PROMOTE))
+        return false;
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, void*)>(vtable[11])(window, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SetTextNative(void* box, EngineString* string) {
+    void* inner = *reinterpret_cast<void**>(static_cast<char*>(box) + OFF_TEXTBOX_INNER);
+    if (!inner)
+        return;
+    void* function = Base() + RVA_TEXT_SET;
+    const void* argument = string;
+    __asm {
+        push esi
+        push 0
+        push argument
+        mov esi, inner
+        call function
+        pop esi
+    }
+}
+
+bool SetText(void* window, const char* name, const char* text) {
+    void* box = FindControl(window, 0x3C, RVA_FIND_TEXT, name);
+    if (!box)
+        return false;
+    EngineString string;
+    InitEngineString(&string, text);
+    __try {
+        typedef void(__fastcall* tAssignPos)(void*, void*, const void*, unsigned, unsigned);
+        reinterpret_cast<tAssignPos>(Base() + RVA_STRING_ASSIGN_POS)(
+            static_cast<char*>(box) + OFF_TEXTBOX_STRING, nullptr, &string, 0, 0xFFFFFFFFu);
+        SetTextNative(box, &string);
+        FreeEngineString(&string);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool Subscribe(void* button, Glue* glue, void* handler, const char* name) {
+    if (!button || !glue || !handler)
+        return false;
+    void* observable = static_cast<char*>(button) + OFF_OBSERVABLE;
+    void** observableVtable = nullptr;
+    __try {
+        observableVtable = *reinterpret_cast<void***>(observable);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!observableVtable || !IsExecutable(observableVtable[VT_ADD_OBSERVER / 4]))
+        return false;
+
+    void** glueVtable = nullptr;
+    void* glueOwner = g_topbar;
+    if (g_topbar) {
+        unsigned char* source = static_cast<unsigned char*>(g_topbar) + OFF_TOPBAR_GLUE;
+        __try {
+            void** candidate = *reinterpret_cast<void***>(source);
+            if (candidate && IsExecutable(candidate[2]) &&
+                memcmp(candidate[2], kGlueClickStub, sizeof(kGlueClickStub)) == 0) {
+                glueVtable = candidate;
+                glueOwner = *reinterpret_cast<void**>(source + 4);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            glueVtable = nullptr;
+        }
+    }
+    if (!glueVtable) {
+        glueVtable = reinterpret_cast<void**>(Base() + RVA_GLUE_VTABLE);
+        glueOwner = g_topbar;
+    }
+
+    memset(glue->bytes, 0, sizeof(glue->bytes));
+    *reinterpret_cast<void**>(glue->bytes + 0x00) = glueVtable;
+    *reinterpret_cast<void**>(glue->bytes + 0x04) = glueOwner;
+    *reinterpret_cast<void**>(glue->bytes + OFF_GLUE_HANDLER) = handler;
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, void*, void*)>(
+            observableVtable[VT_ADD_OBSERVER / 4])(observable, nullptr, glue->bytes);
+        UILog("%s: observer bound", name);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        UILog("%s: observer registration faulted", name);
+        return false;
+    }
+}
+
+void OnOpenClicked();
+void OnCloseClicked();
+
+__declspec(naked) void OpenThunk() {
+    __asm {
+        pushad
+        call OnOpenClicked
+        popad
+        ret
+    }
+}
+
+__declspec(naked) void CloseThunk() {
+    __asm {
+        pushad
+        call OnCloseClicked
+        popad
+        ret
+    }
+}
+
+void OpenCongress() {
+    if (!g_congressWindow && g_topbarWindow)
+        g_congressWindow = FindControl(g_topbarWindow, 0x6C, RVA_FIND_WINDOW, "comic_congress");
+    if (!g_congressWindow) {
+        UILog("cannot open: comic_congress not found");
+        return;
+    }
+    const int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+    const int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+    int x = (screenWidth - 560) / 2;
+    int y = (screenHeight - 520) / 2;
+    if (x < 0)
+        x = 0;
+    if (y < 60)
+        y = 60;
+    if (g_congressOpen && WindowVisible(g_congressWindow))
+        return;
+    PromoteWindow(g_congressWindow);
+    SetWindowPosition(g_congressWindow, x, y);
+    SetText(g_congressWindow, "comic_status", "Hotkey: Ctrl+Alt+G");
+    if (ShowWindowNative(g_congressWindow, true)) {
+        g_congressOpen = true;
+        UILog("congress opened at %d,%d", x, y);
+    } else {
+        UILog("congress show failed");
+    }
+}
+
+void CloseCongress() {
+    if (g_congressWindow && ShowWindowNative(g_congressWindow, false)) {
+        g_congressOpen = false;
+        UILog("congress closed");
+    }
+}
+
+void OnOpenClicked() {
+    OpenCongress();
+}
+
+void OnCloseClicked() {
+    CloseCongress();
+}
+
+void ToggleCongress() {
+    if (g_congressOpen && g_congressWindow && WindowVisible(g_congressWindow))
+        CloseCongress();
+    else
+        OpenCongress();
+}
+
+void SetupTopbar(void* topbar) {
+    if (!topbar)
+        return;
+    g_topbar = topbar;
+    g_topbarWindow = nullptr;
+    g_openButton = nullptr;
+    g_congressWindow = nullptr;
+    g_closeButton = nullptr;
+    g_openBound = false;
+    g_closeBound = false;
+    g_congressOpen = false;
+
+    void* window = nullptr;
+    __try {
+        window = *reinterpret_cast<void**>(static_cast<char*>(topbar) + OFF_TOPBAR_WINDOW);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        window = nullptr;
+    }
+    g_topbarWindow = window;
+    if (!window) {
+        UILog("topbar has no window");
+        return;
+    }
+
+    void* tab = FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_tab");
+    if (tab) {
+        const bool shown = ShowWindowNative(tab, true);
+        UILog("comic_tab show=%d", shown ? 1 : 0);
+    }
+    void* openHost = tab ? tab : window; // old layout: direct child of topbar
+    g_openButton = FindControl(openHost, 0x34, RVA_FIND_BUTTON, "comic_open");
+    g_congressWindow = FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_congress");
+    if (g_congressWindow)
+        g_closeButton = FindControl(g_congressWindow, 0x34, RVA_FIND_BUTTON, "comic_close");
+
+    UILog("topbar=%08X window=%08X tab=%08X open=%08X congress=%08X close=%08X",
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbar)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(tab)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_openButton)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_congressWindow)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_closeButton)));
+
+    if (!g_congressWindow)
+        UILog("comic_congress missing: is Comic_dll.gui.fragment injected in the active topbar.gui?");
+    if (g_openButton)
+        g_openBound = Subscribe(g_openButton, &g_openGlue, reinterpret_cast<void*>(&OpenThunk),
+                                "comic_open");
+    if (g_closeButton)
+        g_closeBound = Subscribe(g_closeButton, &g_closeGlue,
+                                 reinterpret_cast<void*>(&CloseThunk), "comic_close");
+}
+
+void OnComicFrame() {
+    if (!g_frameLogged) {
+        g_frameLogged = true;
+        UILog("frame pump active; hotkey Ctrl+Alt+G");
+    }
+    const bool control = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    const bool key = (GetAsyncKeyState('G') & 0x8000) != 0;
+    const bool down = control && alt && key;
+    if (down && !g_hotkeyDown) {
+        UILog("hotkey Ctrl+Alt+G");
+        ToggleCongress();
+    }
+    g_hotkeyDown = down;
+}
+
+__declspec(naked) void ComicFrameThunk() {
+    __asm {
+        pushad
+        call OnComicFrame
+        popad
+        call dword ptr [g_prevFramePump]
+        ret
+    }
+}
+
+int __fastcall TopbarCallHook(void* self, void* edx) {
+    int result = g_prevTopbarCall ? g_prevTopbarCall(self, edx) : 0;
+    __try {
+        SetupTopbar(self);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        UILog("topbar setup faulted");
+    }
+    return result;
+}
+
+int __fastcall TopbarSlotHook(void* self, void* edx) {
+    int result = g_prevTopbarSlot ? g_prevTopbarSlot(self, edx) : 0;
+    __try {
+        SetupTopbar(self);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        UILog("topbar slot setup faulted");
+    }
+    return result;
+}
+
+bool PatchCall(uint32_t rva, void* replacement, void** previous, const char* tag) {
+    unsigned char* site = Base() + rva;
+    if (!site || site[0] != 0xE8) {
+        UILog("%s: call at %06X not found", tag, rva);
+        return false;
+    }
+    int32_t relative = 0;
+    memcpy(&relative, site + 1, sizeof(relative));
+    void* target = site + 5 + relative;
+    if (!IsExecutable(target)) {
+        UILog("%s: call target %08X is not executable", tag,
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(target)));
+        return false;
+    }
+    const intptr_t delta = reinterpret_cast<unsigned char*>(replacement) - (site + 5);
+    if (delta < -2147483647 - 1 || delta > 2147483647) {
+        UILog("%s: hook is out of call range", tag);
+        return false;
+    }
+    if (previous)
+        *previous = target;
+    const int32_t newRelative = static_cast<int32_t>(delta);
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(site + 1, sizeof(newRelative), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        UILog("%s: VirtualProtect failed", tag);
+        return false;
+    }
+    memcpy(site + 1, &newRelative, sizeof(newRelative));
+    VirtualProtect(site + 1, sizeof(newRelative), oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    UILog("%s: hook installed at %06X", tag, rva);
+    return true;
+}
+
+bool PatchVtableSlot(uint32_t rvaSlot, void* replacement, void** previous, const char* tag) {
+    void** slot = reinterpret_cast<void**>(Base() + rvaSlot);
+    if (!slot || !IsExecutable(*slot)) {
+        UILog("%s: slot %06X does not hold executable code", tag, rvaSlot);
+        return false;
+    }
+    if (previous)
+        *previous = *slot;
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+        UILog("%s: VirtualProtect failed", tag);
+        return false;
+    }
+    *slot = replacement;
+    VirtualProtect(slot, sizeof(void*), oldProtect, &oldProtect);
+    UILog("%s: vtable slot %06X hooked", tag, rvaSlot);
+    return true;
+}
+
+} // namespace
+
+bool ComicUiInstall(const V2ModAPI* api) {
+    if (!api)
+        return false;
+    g_api = api;
+    UILog("installing UI hooks (base %08X)", api->gameBase);
+
+    void* previousCall = nullptr;
+    void* previousSlot = nullptr;
+    void* previousFrame = nullptr;
+    const bool callHook = PatchCall(RVA_TOPBAR_BUILD_CALL,
+                                    reinterpret_cast<void*>(&TopbarCallHook),
+                                    &previousCall, "topbar-call");
+    const bool slotHook = PatchVtableSlot(RVA_TOPBAR_BUILD_VSLOT,
+                                          reinterpret_cast<void*>(&TopbarSlotHook),
+                                          &previousSlot, "topbar-slot");
+    const bool frameHook = PatchCall(RVA_FRAME_PUMP_CALL,
+                                     reinterpret_cast<void*>(&ComicFrameThunk),
+                                     &previousFrame, "frame-pump");
+    g_prevTopbarCall = reinterpret_cast<tTopbarBuild>(previousCall);
+    g_prevTopbarSlot = reinterpret_cast<tTopbarBuild>(previousSlot);
+    g_prevFramePump = reinterpret_cast<tFramePump>(previousFrame);
+    UILog("hooks: topbar-call=%d topbar-slot=%d frame=%d", callHook ? 1 : 0,
+          slotHook ? 1 : 0, frameHook ? 1 : 0);
+    return callHook || slotHook || frameHook;
+}

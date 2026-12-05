@@ -6,10 +6,30 @@
 # inert. The DLL hides the button for non-German countries.
 
 	guiButtonType = {
-		name = "comic_open"
+		name = "comic_marker"
 		quadTextureSprite = "GFX_comic_button_round"
+		position = { x = 30000 y = 30000 }
+	}
+
+	# The button lives in its own small window: a button cannot be hidden by
+	# the DLL's verified window methods, but its host window can. Position is
+	# below the flag/date area of the topbar.
+	windowType = {
+		name = "comic_tab"
+		backGround = ""
 		position = { x = 8 y = 101 }
-		clicksound = click
+		size = { x = 48 y = 48 }
+		moveable = 0
+		dontRender = ""
+		fullScreen = no
+		orientation = "UPPER_LEFT"
+
+		guiButtonType = {
+			name = "comic_open"
+			quadTextureSprite = "GFX_comic_button_round"
+			position = { x = 0 y = 0 }
+			clicksound = click
+		}
 	}
 
 	windowType = {

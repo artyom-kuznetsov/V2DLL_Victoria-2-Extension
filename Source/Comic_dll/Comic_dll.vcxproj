@@ -14,11 +14,13 @@
     <ClInclude Include="V2ModAPI.h" />
     <ClInclude Include="comic_config.h" />
     <ClInclude Include="comic_core.h" />
+    <ClInclude Include="comic_ui.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="comic_dll.cpp" />
     <ClCompile Include="comic_config.cpp" />
     <ClCompile Include="comic_core.cpp" />
+    <ClCompile Include="comic_ui.cpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>18.0</VCProjectVersion>
