@@ -94,6 +94,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--game", default="/home/maxioten/Downloads/Victoria 2 3.05")
     parser.add_argument("--mod", default=None, help="mod folder name, e.g. 'The Siege of La Rochelle'")
+    parser.add_argument("--target", default=None,
+                        help="absolute folder to patch: <target>/topbar.gui or <target>/interface/topbar.gui")
     parser.add_argument("--dll", default=None, help="optional built Comic_dll.dll to install")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -102,14 +104,27 @@ def main():
     if not game.is_dir():
         raise SystemExit(f"game folder not found: {game}")
 
-    if args.mod:
+    if args.target:
+        target = Path(args.target)
+        if not target.is_dir():
+            raise SystemExit(f"target folder not found: {target}")
+        root_topbar = target / "topbar.gui"
+        interface_topbar = target / "interface" / "topbar.gui"
+        topbar = root_topbar if root_topbar.exists() else interface_topbar
+        if not topbar.exists():
+            raise SystemExit(f"topbar.gui not found under {target}")
+        mirror = root_topbar if topbar == root_topbar else None
+    elif args.mod:
         target = game / "mod" / args.mod
         if not target.is_dir():
             raise SystemExit(f"mod folder not found: {target}")
+        topbar = target / "interface" / "topbar.gui"
+        mirror = None
     else:
         target = game
+        topbar = game / "interface" / "topbar.gui"
+        mirror = None
 
-    topbar = target / "interface" / "topbar.gui"
     if not topbar.exists():
         # A mod without its own topbar inherits the base one: patch the base.
         base_topbar = game / "interface" / "topbar.gui"
@@ -117,6 +132,7 @@ def main():
             print(f"note: {target} has no interface/topbar.gui; using the base topbar")
             target = game
             topbar = base_topbar
+            mirror = None
         else:
             raise SystemExit(f"topbar.gui not found under {target}")
 
@@ -149,6 +165,14 @@ def main():
         shutil.copy2(topbar, backup)
         print(f"backup: {backup}")
     write(topbar, updated)
+    if mirror:
+        mirror_path = target / "interface" / "topbar.gui"
+        mirror_backup = mirror_path.with_suffix(mirror_path.suffix + ".comic_backup")
+        if mirror_path.exists() and not mirror_backup.exists():
+            shutil.copy2(mirror_path, mirror_backup)
+            print(f"backup: {mirror_backup}")
+        write(mirror_path, updated)
+        print(f"mirror: {mirror_path}")
     for source, destination in actions:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)

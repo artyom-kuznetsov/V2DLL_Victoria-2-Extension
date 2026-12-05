@@ -76,15 +76,18 @@ struct Glue {
 void* g_topbar = nullptr;
 void* g_topbarWindow = nullptr;
 void* g_openButton = nullptr;
+void* g_directButton = nullptr;
 void* g_congressWindow = nullptr;
 void* g_closeButton = nullptr;
 bool g_openBound = false;
 bool g_closeBound = false;
+bool g_directBound = false;
 bool g_hotkeyDown = false;
 bool g_frameLogged = false;
 bool g_congressOpen = false;
 Glue g_openGlue = {};
 Glue g_closeGlue = {};
+Glue g_directGlue = {};
 
 typedef int(__fastcall* tTopbarBuild)(void* self, void* edx);
 typedef void(__cdecl* tFramePump)(void);
@@ -415,8 +418,10 @@ void SetupTopbar(void* topbar) {
     g_openButton = nullptr;
     g_congressWindow = nullptr;
     g_closeButton = nullptr;
+    g_directButton = nullptr;
     g_openBound = false;
     g_closeBound = false;
+    g_directBound = false;
     g_congressOpen = false;
 
     void* window = nullptr;
@@ -438,15 +443,17 @@ void SetupTopbar(void* topbar) {
     }
     void* openHost = tab ? tab : window; // old layout: direct child of topbar
     g_openButton = FindControl(openHost, 0x34, RVA_FIND_BUTTON, "comic_open");
+    g_directButton = FindControl(window, 0x34, RVA_FIND_BUTTON, "comic_open_direct");
     g_congressWindow = FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_congress");
     if (g_congressWindow)
         g_closeButton = FindControl(g_congressWindow, 0x34, RVA_FIND_BUTTON, "comic_close");
 
-    UILog("topbar=%08X window=%08X tab=%08X open=%08X congress=%08X close=%08X",
+    UILog("topbar=%08X window=%08X tab=%08X open=%08X direct=%08X congress=%08X close=%08X",
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbar)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(tab)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_openButton)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_directButton)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_congressWindow)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_closeButton)));
 
@@ -455,6 +462,9 @@ void SetupTopbar(void* topbar) {
     if (g_openButton)
         g_openBound = Subscribe(g_openButton, &g_openGlue, reinterpret_cast<void*>(&OpenThunk),
                                 "comic_open");
+    if (g_directButton)
+        g_directBound = Subscribe(g_directButton, &g_directGlue,
+                                  reinterpret_cast<void*>(&OpenThunk), "comic_open_direct");
     if (g_closeButton)
         g_closeBound = Subscribe(g_closeButton, &g_closeGlue,
                                  reinterpret_cast<void*>(&CloseThunk), "comic_close");
