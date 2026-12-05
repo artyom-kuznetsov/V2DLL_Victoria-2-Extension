@@ -15,7 +15,7 @@ struct Config {
     std::vector<std::string> germanCultures = {"north_german", "south_german"};
     std::string defaultLeaderTag = "AUS";
     int buttonX = 8;
-    int buttonY = 101;
+    int buttonY = 140;
 };
 
 // Parse INI-style text. Unknown keys, malformed lines and invalid values are

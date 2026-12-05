@@ -17,7 +17,7 @@
 	windowType = {
 		name = "comic_tab"
 		backGround = ""
-		position = { x = 8 y = 101 }
+		position = { x = 8 y = 140 }
 		size = { x = 48 y = 48 }
 		moveable = 0
 		dontRender = ""
@@ -38,7 +38,7 @@
 	guiButtonType = {
 		name = "comic_open_direct"
 		quadTextureSprite = "GFX_comic_button_round"
-		position = { x = 8 y = 101 }
+		position = { x = 8 y = 140 }
 		clicksound = click
 	}
 

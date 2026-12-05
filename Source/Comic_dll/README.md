@@ -22,9 +22,17 @@ CreatineCore's API changes.
   fallback for a missing or hidden round button; the window still has to
   exist, which means the fragment must be installed in the *active*
   `topbar.gui`.
-- The round button lives in its own `comic_tab` window at `(8,101)`, below
-  the flag/date area. A window can be hidden by the DLL even though a bare
-  button cannot.
+- The round button lives in its own `comic_tab` window at `(8,140)`, below
+  the flag/date/country-info area. A window can be hidden by the DLL even
+  though a bare button cannot. A direct `comic_open_direct` control at the
+  same position is a rendering fallback.
+- **Culture visibility:** the DLL reads the player's primary culture
+  (`CCountry+0xE64`) and compares it with the configured cultures resolved
+  through the engine culture map. With the default `north_german south_german`,
+  the button hides for France, the UK, etc. and stays for Austria, Prussia and
+  the German states. The check runs every frame; switching country or loading
+  a save updates it. Until the DLL is built and loaded, the `.gui` alone shows
+  the button for every country.
 - With `0.2.0` the CreatineCore log should contain lines such as:
 
 ```

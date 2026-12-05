@@ -43,6 +43,10 @@ constexpr uint32_t RVA_STRING_ASSIGN = 0x9350;
 constexpr uint32_t RVA_STRING_ASSIGN_POS = 0x8ED0;
 constexpr uint32_t RVA_TEXT_SET = 0x65ECC0;
 constexpr uint32_t RVA_GAME_OPERATOR_DELETE = 0x6AE91B;
+constexpr uint32_t RVA_CULTURE_MAP = 0xE587E8;
+constexpr uint32_t RVA_NAME_MAP_LOOKUP = 0xA2F70;
+constexpr uint32_t RVA_WORLD_PTR = 0xE588E8;
+constexpr uint32_t RVA_COUNTRIES_VECTOR = 0xE587E4;
 
 constexpr int OFF_TOPBAR_WINDOW = 0x20;
 constexpr int OFF_TOPBAR_GLUE = 0x218;
@@ -50,9 +54,12 @@ constexpr int OFF_WINDOW_VISIBLE = 0x67;
 constexpr int OFF_TEXTBOX_STRING = 0xDC;
 constexpr int OFF_TEXTBOX_INNER = 0xA0;
 constexpr int OFF_OBSERVABLE = 0x54;
+constexpr int OFF_WORLD_PLAYER_INDEX = 0xB60;
+constexpr int OFF_COUNTRY_PRIMARY_CULTURE = 0xE64;
 constexpr int VT_ADD_OBSERVER = 0x04;
 constexpr int GLUE_SIZE = 44;
 constexpr int OFF_GLUE_HANDLER = 0x08;
+constexpr int MAX_GERMAN_CULTURES = 32;
 
 const unsigned char kGlueClickStub[13] = {
     0x8B, 0x41, 0x08, 0x85, 0xC0, 0x74, 0x05,
@@ -75,6 +82,7 @@ struct Glue {
 
 void* g_topbar = nullptr;
 void* g_topbarWindow = nullptr;
+void* g_tab = nullptr;
 void* g_openButton = nullptr;
 void* g_directButton = nullptr;
 void* g_congressWindow = nullptr;
@@ -85,6 +93,13 @@ bool g_directBound = false;
 bool g_hotkeyDown = false;
 bool g_frameLogged = false;
 bool g_congressOpen = false;
+bool g_visibilityKnown = false;
+bool g_lastGerman = true;
+void* g_germanCultures[MAX_GERMAN_CULTURES] = {};
+int g_germanCultureCount = 0;
+char g_germanCultureNames[MAX_GERMAN_CULTURES][32] = {};
+int g_germanCultureNameCount = 0;
+int g_cultureAttempts = 0;
 Glue g_openGlue = {};
 Glue g_closeGlue = {};
 Glue g_directGlue = {};
@@ -139,6 +154,100 @@ void FreeEngineString(EngineString* string) {
     if (string->capacity >= 16 && string->value.pointer)
         reinterpret_cast<void(__cdecl*)(void*)>(Base() + RVA_GAME_OPERATOR_DELETE)(
             string->value.pointer);
+}
+
+void* LookupCulture(const char* name) {
+    if (!name || !name[0])
+        return nullptr;
+    void* map = nullptr;
+    __try {
+        map = *reinterpret_cast<void**>(Base() + RVA_CULTURE_MAP);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!map)
+        return nullptr;
+    EngineString string;
+    InitEngineString(&string, name);
+    void* result = nullptr;
+    void* function = Base() + RVA_NAME_MAP_LOOKUP;
+    EngineString* argument = &string;
+    __asm {
+        push argument
+        mov eax, map
+        call function
+        mov result, eax
+    }
+    FreeEngineString(&string);
+    return result;
+}
+
+void* PlayerCountry() {
+    __try {
+        void* world = *reinterpret_cast<void**>(Base() + RVA_WORLD_PTR);
+        void* manager = *reinterpret_cast<void**>(Base() + RVA_COUNTRIES_VECTOR);
+        if (!world || !manager)
+            return nullptr;
+        const int index = *reinterpret_cast<int*>(
+            static_cast<char*>(world) + OFF_WORLD_PLAYER_INDEX);
+        if (index < 0)
+            return nullptr;
+        void** begin = *reinterpret_cast<void***>(static_cast<char*>(manager) + 4);
+        void** end = *reinterpret_cast<void***>(static_cast<char*>(manager) + 8);
+        if (!begin || !end || index >= (end - begin))
+            return nullptr;
+        return begin[index];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool IsPlayerGerman() {
+    if (g_germanCultureNameCount == 0)
+        return true; // visibility disabled: no culture configured
+    if (g_germanCultureCount == 0)
+        return true; // the culture table is not ready yet: keep the button
+    void* country = PlayerCountry();
+    if (!country)
+        return false;
+    void* culture = nullptr;
+    __try {
+        culture = *reinterpret_cast<void**>(
+            static_cast<char*>(country) + OFF_COUNTRY_PRIMARY_CULTURE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    for (int i = 0; i < g_germanCultureCount; ++i)
+        if (g_germanCultures[i] == culture)
+            return true;
+    return false;
+}
+
+void ResolveCultures() {
+    if (g_germanCultureNameCount == 0 ||
+        g_germanCultureCount >= g_germanCultureNameCount)
+        return;
+    ++g_cultureAttempts;
+    const int before = g_germanCultureCount;
+    for (int i = 0; i < g_germanCultureNameCount; ++i) {
+        void* culture = LookupCulture(g_germanCultureNames[i]);
+        if (!culture)
+            continue;
+        bool seen = false;
+        for (int j = 0; j < g_germanCultureCount; ++j) {
+            if (g_germanCultures[j] == culture) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen && g_germanCultureCount < MAX_GERMAN_CULTURES)
+            g_germanCultures[g_germanCultureCount++] = culture;
+    }
+    if (g_germanCultureCount > before)
+        UILog("German cultures resolved: %d/%d", g_germanCultureCount,
+              g_germanCultureNameCount);
+    if (g_cultureAttempts == 300 && g_germanCultureCount < g_germanCultureNameCount)
+        UILog("some German cultures never resolved; check comic_german_cultures");
 }
 
 void* FindControl(void* host, int byteSlot, uint32_t expectedRva, const char* name) {
@@ -206,6 +315,29 @@ bool ShowWindowNative(void* window, bool show) {
     }
     __try {
         reinterpret_cast<void(__fastcall*)(void*, void*)>(vtable[slot])(window, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ShowControl(void* control, bool show) {
+    if (!control)
+        return false;
+    void** vtable = nullptr;
+    __try {
+        vtable = *reinterpret_cast<void***>(control);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!vtable)
+        return false;
+    const int byteSlot = show ? 0x34 : 0x38;
+    const uintptr_t function = reinterpret_cast<uintptr_t>(vtable[byteSlot / 4]);
+    if (!IsExecutable(reinterpret_cast<void*>(function)))
+        return false;
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, void*)>(function)(control, nullptr);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -410,6 +542,21 @@ void ToggleCongress() {
         OpenCongress();
 }
 
+void ApplyVisibility() {
+    const bool german = IsPlayerGerman();
+    if (g_visibilityKnown && german == g_lastGerman)
+        return;
+    g_visibilityKnown = true;
+    g_lastGerman = german;
+    if (g_tab)
+        ShowWindowNative(g_tab, german);
+    if (g_directButton)
+        ShowControl(g_directButton, german);
+    if (!german)
+        CloseCongress();
+    UILog("button visible=%d", german ? 1 : 0);
+}
+
 void SetupTopbar(void* topbar) {
     if (!topbar)
         return;
@@ -419,10 +566,12 @@ void SetupTopbar(void* topbar) {
     g_congressWindow = nullptr;
     g_closeButton = nullptr;
     g_directButton = nullptr;
+    g_tab = nullptr;
     g_openBound = false;
     g_closeBound = false;
     g_directBound = false;
     g_congressOpen = false;
+    g_visibilityKnown = false;
 
     void* window = nullptr;
     __try {
@@ -437,6 +586,7 @@ void SetupTopbar(void* topbar) {
     }
 
     void* tab = FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_tab");
+    g_tab = tab;
     if (tab) {
         const bool shown = ShowWindowNative(tab, true);
         UILog("comic_tab show=%d", shown ? 1 : 0);
@@ -468,6 +618,7 @@ void SetupTopbar(void* topbar) {
     if (g_closeButton)
         g_closeBound = Subscribe(g_closeButton, &g_closeGlue,
                                  reinterpret_cast<void*>(&CloseThunk), "comic_close");
+    ApplyVisibility();
 }
 
 void OnComicFrame() {
@@ -475,13 +626,19 @@ void OnComicFrame() {
         g_frameLogged = true;
         UILog("frame pump active; hotkey Ctrl+Alt+G");
     }
+    ResolveCultures();
+    ApplyVisibility();
     const bool control = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
     const bool key = (GetAsyncKeyState('G') & 0x8000) != 0;
     const bool down = control && alt && key;
     if (down && !g_hotkeyDown) {
-        UILog("hotkey Ctrl+Alt+G");
-        ToggleCongress();
+        if (g_lastGerman) {
+            UILog("hotkey Ctrl+Alt+G");
+            ToggleCongress();
+        } else {
+            UILog("hotkey ignored: not a German country");
+        }
     }
     g_hotkeyDown = down;
 }
@@ -571,11 +728,27 @@ bool PatchVtableSlot(uint32_t rvaSlot, void* replacement, void** previous, const
 
 } // namespace
 
-bool ComicUiInstall(const V2ModAPI* api) {
+bool ComicUiInstall(const V2ModAPI* api, const std::vector<std::string>& germanCultures) {
     if (!api)
         return false;
     g_api = api;
     UILog("installing UI hooks (base %08X)", api->gameBase);
+
+    g_germanCultureNameCount = 0;
+    g_germanCultureCount = 0;
+    g_cultureAttempts = 0;
+    for (const auto& name : germanCultures) {
+        if (g_germanCultureNameCount >= MAX_GERMAN_CULTURES)
+            break;
+        strncpy_s(g_germanCultureNames[g_germanCultureNameCount], 32, name.c_str(),
+                  _TRUNCATE);
+        ++g_germanCultureNameCount;
+    }
+    ResolveCultures();
+    UILog("configured German cultures: %d, resolved: %d", g_germanCultureNameCount,
+          g_germanCultureCount);
+    if (g_germanCultureNameCount > 0 && g_germanCultureCount == 0)
+        UILog("culture table not ready yet; the frame loop will retry");
 
     void* previousCall = nullptr;
     void* previousSlot = nullptr;

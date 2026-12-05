@@ -28,7 +28,7 @@ void TestDefaults() {
     CHECK(config.germanCultures[1] == "south_german");
     CHECK(config.defaultLeaderTag == "AUS");
     CHECK(config.buttonX == 8);
-    CHECK(config.buttonY == 101);
+    CHECK(config.buttonY == 140);
 }
 
 void TestOverrides() {
@@ -66,7 +66,7 @@ void TestInvalidValuesKeepDefaults() {
     CHECK(config.germanCultures.size() == 2);
     CHECK(config.defaultLeaderTag == "AUS");
     CHECK(config.buttonX == 8);
-    CHECK(config.buttonY == 101);
+    CHECK(config.buttonY == 140);
 }
 
 void TestUnknownKeyAndMalformedLineWarn() {
