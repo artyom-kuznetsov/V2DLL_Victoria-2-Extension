@@ -28,13 +28,13 @@ S8 — Install and docs. Provide the mod-side assets (`.gui`/`.gfx`/localisation
 | ID | Spec | Route | Status | Commit / evidence |
 | --- | --- | --- | --- | --- |
 | T1 | S1, S8 | inline | skeleton done; Windows build pending | `Source/Comic_dll/Comic_dll.vcxproj`, `comic_dll.cpp`, `README.md`; loads via `V2Mod_Init`, reads/creates `Comic_dll.ini`, logs version |
-| T2 | S2 | inline | pending | Round button GUI asset + German-culture visibility + click |
-| T3 | S3 | inline | pending | Window .gui injection, open/close, empty layout |
+| T2 | S2 | inline | GUI asset + installer done; DLL visibility/click pending | `mod_files/interface/Comic_dll.gui.fragment` (`comic_open` at 8,101), `comic_button_round.tga`, `tools/install.py` |
+| T3 | S3 | inline | window layout + art done; DLL binding pending | `comic_congress` window in the fragment, `comic_window.tga`, close button, off-screen position |
 | T4 | S4 | inline | pending | Member discovery, candidate discovery, default leader |
 | T5 | S5 | inline | core done, host tests pass; engine/UI integration pending | `Source/Comic_dll/comic_core.{h,cpp}`; 10 host checks pass via `make test` (sphere, relations, tie/default, self-vote, player override, provisional, no candidates, one vote each) |
-| T6 | S5, S3 | inline | pending | Vote UI rows, tally, leader display |
-| T7 | S6 | inline | pending | Map panel with Austria + Bohemia and membership overlays |
-| T8 | S8 | inline | pending | Installer/docs and in-game acceptance checklist |
+| T6 | S5, S3 | inline | vote controls in the fragment; DLL binding pending | 12 member rows, pager, 4 candidate buttons, leader/member/status text boxes |
+| T7 | S6 | inline | static map done (Austria + Bohemia); live map pending | `comic_map_germany.tga` generated from `provinces.bmp` + `definition.csv` + 1836 history; 250x230, sea/land/borders |
+| T8 | S8 | inline | installer + docs done; Windows DLL copy pending | `tools/install.py` (idempotent injection, backup), `tools/gen_assets.py`, README |
 
 ## Log
 
@@ -53,3 +53,5 @@ L5 (agent, 2026-12-05): map asset path validated outside the game. A throwaway P
 L6 (agent, 2026-12-05): started the feature branch `feat/comic-german-confederation`. Implemented the pure vote core and its host tests in `Source/Comic_dll`; `make test` prints `comic_core_tests: ALL OK` (10 checks). Assumption A4: a candidate country votes for itself; the player's own vote always overrides AI. The core returns an abstention for the player until the player votes and marks the result `provisional`.
 
 L7 (agent, 2026-12-05): added the loadable DLL skeleton (`Comic_dll.vcxproj`, `comic_dll.cpp`, `V2ModAPI.h` copy), the INI config parser with host tests (`comic_config_tests: ALL OK`, 6 cases), and the install/readme. The DLL reads/creates `Comic_dll.ini` next to itself, logs version and config, and binds no UI yet. The project XML validates. Windows compilation and in-game load are not yet observed on this Linux host; the user must build the Win32 project.
+
+L8 (agent, 2026-12-05): created the mod-side interface files. `tools/gen_assets.py` generated `comic_button_round.tga` (3 frames), `comic_window.tga` (560x520), `comic_map_germany.tga` (250x230, Austria and Bohemia included), `comic_row.tga` (3 frames), and `comic_emblem.tga` from the installed game data. `Comic_dll.gfx` defines the sprites. `Comic_dll.gui.fragment` injects a direct `comic_open` button at (8,101) and a `comic_congress` child window (560x520, off-screen) with title, map, totals, 12 member rows, pager, 4 candidate buttons, and vote status. `tools/install.py` copies the assets and injects the fragment into the named `topbar` window; it backs up `topbar.gui`, is idempotent (12,081-byte addition once), and passed a dry run against `mod/The Siege of La Rochelle`. The fragment brace balance is 0 and the injected block stays inside the topbar window. Nothing was installed into the game and the window was not tested in game. The DLL does not bind the button/window yet; until it does, the button is visible for every country and inert.

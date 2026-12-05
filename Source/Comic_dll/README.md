@@ -30,6 +30,46 @@ creates `Comic_dll.ini` next to the DLL; edit it and restart the game.
 To disable the submod, rename the DLL (`Comic_dll.dll.off`) or move it out
 of `dll_Submods`.
 
+## Interface assets
+
+`mod_files/` holds the mod-side files:
+
+```
+mod_files/interface/Comic_dll.gfx          # sprite definitions
+mod_files/interface/Comic_dll.gui.fragment # injected into topbar.gui
+mod_files/gfx/interface/comic_*.tga        # button, window, map, rows, emblem
+```
+
+Regenerate the art from the installed game (read-only):
+
+```
+python3 tools/gen_assets.py --game "/path/to/Victoria 2"
+```
+
+Install the assets into a mod (the game must be closed):
+
+```
+python3 tools/install.py --mod "The Siege of La Rochelle" --dry-run
+python3 tools/install.py --mod "The Siege of La Rochelle"
+```
+
+The installer:
+
+- copies `Comic_dll.gfx` and the `.tga` files into the mod;
+- inserts the fragment at the end of the `topbar` window in
+  `interface/topbar.gui`;
+- backs up the original as `topbar.gui.comic_backup`;
+- replaces its own previous block on later runs (idempotent).
+
+The fragment is not a standalone window. The engine only creates windows
+that a native window builds, so the button and the congress window are
+children of `topbar`. Without the DLL, the window stays off-screen and the
+button is inert.
+
+The current map asset is a static 1836 political map generated from
+`map/provinces.bmp`, `map/definition.csv`, and `history/provinces`. It
+includes Austria and Bohemia. Live province recolouring is a later task.
+
 ## Configuration
 
 ```ini
