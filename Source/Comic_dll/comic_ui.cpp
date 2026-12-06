@@ -568,8 +568,16 @@ void ToggleCongress() {
 
 void ApplyVisibility() {
     const bool german = IsPlayerGerman();
-    if (g_visibilityKnown && german == g_lastGerman)
+    const bool changed = !g_visibilityKnown || german != g_lastGerman;
+    static DWORD lastApply = 0;
+    const DWORD now = GetTickCount();
+    // The topbar re-shows its whole subtree when the game enters a country,
+    // which re-shows the tab after the topbar build. Re-apply the state
+    // periodically even when the culture did not change, so a re-show cannot
+    // leave the button visible for a non-German country.
+    if (!changed && now - lastApply < 250)
         return;
+    lastApply = now;
     g_visibilityKnown = true;
     g_lastGerman = german;
     if (g_tab)
@@ -578,7 +586,8 @@ void ApplyVisibility() {
         ShowControl(g_directButton, german);
     if (!german)
         CloseCongress();
-    UILog("button visible=%d", german ? 1 : 0);
+    if (changed)
+        UILog("button visible=%d", german ? 1 : 0);
 }
 
 void SetupTopbar(void* topbar) {
