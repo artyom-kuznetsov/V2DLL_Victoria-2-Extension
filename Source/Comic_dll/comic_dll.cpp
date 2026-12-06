@@ -15,6 +15,7 @@
 
 #include "V2ModAPI.h"
 #include "comic_config.h"
+#include "comic_log.h"
 #include "comic_ui.h"
 
 #define COMIC_DLL_VERSION "0.2.0"
@@ -40,14 +41,16 @@ static const char kDefaultIni[] =
     "button_y = 140\r\n";
 
 static void ComicLog(const char* format, ...) {
-    if (!g_config.log || !g_api || !g_api->Log)
-        return;
     char text[1024];
     va_list args;
     va_start(args, format);
     _vsnprintf_s(text, sizeof(text), _TRUNCATE, format, args);
     va_end(args);
-    g_api->Log("Comic_dll: %s", text);
+    // The separate comic_log.txt is always written; the CreatineCore log is
+    // optional and can be disabled by ENABLE_LOG.
+    ComicWriteLog("Comic_dll: %s", text);
+    if (g_config.log && g_api && g_api->Log)
+        g_api->Log("Comic_dll: %s", text);
 }
 
 static bool ReadWholeFile(const std::string& path, std::string* out) {
@@ -92,10 +95,11 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     if (!api || api->size < sizeof(V2ModAPI) || api->apiVersion != V2MOD_API_VERSION)
         return 0;
     g_api = api;
-    if (api->Log)
-        api->Log("Comic_dll: version %s loaded (game base %08X)", COMIC_DLL_VERSION, api->gameBase);
-
     ResolveOwnDir();
+    ComicLogOpen(g_ownDir.empty() ? nullptr : g_ownDir.c_str());
+    ComicLog("version %s loaded (game base %08X, dir=%s)", COMIC_DLL_VERSION,
+             api->gameBase, g_ownDir.c_str());
+
     if (g_ownDir.empty()) {
         ComicLog("cannot resolve the DLL folder; using built-in configuration");
     } else {
@@ -129,6 +133,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = module;
         DisableThreadLibraryCalls(module);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        ComicLogClose();
     }
     return TRUE;
 }

@@ -20,6 +20,9 @@
     <ClCompile Include="comic_core.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="comic_log.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="comic_ui.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -32,6 +35,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="comic_core.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="comic_log.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="comic_ui.h">

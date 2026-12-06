@@ -20,6 +20,7 @@
 #include <xmmintrin.h>
 
 #include "V2ModAPI.h"
+#include "comic_log.h"
 #include "comic_ui.h"
 
 namespace {
@@ -122,14 +123,14 @@ unsigned char* Base() {
 }
 
 void UILog(const char* format, ...) {
-    if (!g_api || !g_api->Log)
-        return;
     char text[512];
     va_list args;
     va_start(args, format);
     _vsnprintf_s(text, sizeof(text), _TRUNCATE, format, args);
     va_end(args);
-    g_api->Log("Comic_dll: UI: %s", text);
+    ComicWriteLog("UI: %s", text);
+    if (g_api && g_api->Log)
+        g_api->Log("Comic_dll: UI: %s", text);
 }
 
 bool IsExecutable(const void* address) {
