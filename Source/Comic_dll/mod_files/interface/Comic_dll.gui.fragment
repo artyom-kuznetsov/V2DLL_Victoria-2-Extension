@@ -32,20 +32,10 @@
 		}
 	}
 
-	# Fallback for layouts that render a direct topbar control but clip the
-	# nested comic_tab window (or the reverse). Both use the same art and
-	# position; the DLL binds whichever it finds.
-	guiButtonType = {
-		name = "comic_open_direct"
-		quadTextureSprite = "GFX_comic_button_round"
-		position = { x = 8 y = 140 }
-		clicksound = click
-	}
-
 	windowType = {
 		name = "comic_congress"
 		backGround = ""
-		position = { x = 30000 y = 30000 }
+		position = { x = 340 y = 100 }
 		size = { x = 560 y = 520 }
 		moveable = 0
 		dontRender = ""

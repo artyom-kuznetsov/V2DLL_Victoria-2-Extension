@@ -365,8 +365,12 @@ bool SetWindowPosition(void* window, int x, int y) {
     if (!vtable)
         return false;
     const uintptr_t expected = reinterpret_cast<uintptr_t>(Base() + RVA_SET_POSITION);
-    if (reinterpret_cast<uintptr_t>(vtable[6]) != expected)
+    if (reinterpret_cast<uintptr_t>(vtable[6]) != expected) {
+        UILog("position: slot 6 is %08X, expected %08X",
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(vtable[6])),
+              static_cast<unsigned>(expected));
         return false;
+    }
     const uint32_t packed = static_cast<uint16_t>(x) |
                             (static_cast<uint32_t>(static_cast<uint16_t>(y)) << 16);
     __try {
@@ -388,8 +392,12 @@ bool PromoteWindow(void* window) {
         return false;
     }
     if (!vtable || reinterpret_cast<uintptr_t>(vtable[11]) !=
-                       reinterpret_cast<uintptr_t>(Base() + RVA_PROMOTE))
+                       reinterpret_cast<uintptr_t>(Base() + RVA_PROMOTE)) {
+        UILog("promote: slot 11 is %08X, expected %08X",
+              static_cast<unsigned>(vtable ? reinterpret_cast<uintptr_t>(vtable[11]) : 0),
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(Base() + RVA_PROMOTE)));
         return false;
+    }
     __try {
         reinterpret_cast<void(__fastcall*)(void*, void*)>(vtable[11])(window, nullptr);
         return true;
@@ -518,10 +526,15 @@ void OpenCongress() {
         y = 60;
     if (g_congressOpen && WindowVisible(g_congressWindow))
         return;
-    PromoteWindow(g_congressWindow);
-    SetWindowPosition(g_congressWindow, x, y);
-    SetText(g_congressWindow, "comic_status", "Hotkey: Ctrl+Alt+G");
-    if (ShowWindowNative(g_congressWindow, true)) {
+    UILog("open congress: window=%08X at %d,%d",
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_congressWindow)), x, y);
+    const bool promoted = PromoteWindow(g_congressWindow);
+    const bool positioned = SetWindowPosition(g_congressWindow, x, y);
+    const bool text = SetText(g_congressWindow, "comic_status", "Hotkey: Ctrl+Alt+G");
+    const bool shown = ShowWindowNative(g_congressWindow, true);
+    UILog("open: promote=%d position=%d text=%d show=%d",
+          promoted ? 1 : 0, positioned ? 1 : 0, text ? 1 : 0, shown ? 1 : 0);
+    if (shown) {
         g_congressOpen = true;
         UILog("congress opened at %d,%d", x, y);
     } else {
@@ -537,10 +550,12 @@ void CloseCongress() {
 }
 
 void OnOpenClicked() {
+    UILog("open click received");
     OpenCongress();
 }
 
 void OnCloseClicked() {
+    UILog("close click received");
     CloseCongress();
 }
 
@@ -618,6 +633,11 @@ void SetupTopbar(void* topbar) {
 
     if (!g_congressWindow)
         UILog("comic_congress missing: is Comic_dll.gui.fragment injected in the active topbar.gui?");
+    if (g_congressWindow) {
+        const bool hidden = ShowWindowNative(g_congressWindow, false);
+        g_congressOpen = false;
+        UILog("congress initial hide=%d", hidden ? 1 : 0);
+    }
     if (g_openButton)
         g_openBound = Subscribe(g_openButton, &g_openGlue, reinterpret_cast<void*>(&OpenThunk),
                                 "comic_open");
