@@ -118,7 +118,8 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
              g_config.log ? 1 : 0, g_config.defaultLeaderTag.c_str(),
              g_config.buttonX, g_config.buttonY,
              static_cast<unsigned>(g_config.germanCultures.size()));
-    const bool ui = ComicUiInstall(g_api, g_config.germanCultures);
+    const bool ui = ComicUiInstall(g_api, g_config.germanCultures, g_config.buttonX,
+                                   g_config.buttonY);
     ComicLog("UI hooks: %s", ui ? "installed" : "failed");
     ComicLog("skeleton loaded; congress window is bound when the topbar is built");
     return 1;

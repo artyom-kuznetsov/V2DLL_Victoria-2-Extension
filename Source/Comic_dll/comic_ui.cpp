@@ -93,6 +93,9 @@ bool g_openBound = false;
 bool g_closeBound = false;
 bool g_directBound = false;
 bool g_hotkeyDown = false;
+bool g_mouseDown = false;
+int g_buttonX = 8;
+int g_buttonY = 140;
 bool g_frameLogged = false;
 bool g_congressOpen = false;
 bool g_visibilityKnown = false;
@@ -683,6 +686,32 @@ void OnComicFrame() {
             }
         }
         g_hotkeyDown = down;
+
+        // Mouse fallback: the engine's observer for a button outside the
+        // topbar's declared 100 px sometimes never dispatches. Poll the
+        // visual rect of the round button while it is visible, so the click
+        // still opens the window even if the native button dispatch does not.
+        const bool mouse = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (mouse && !g_mouseDown && g_lastGerman && g_tab) {
+            POINT point = {};
+            if (GetCursorPos(&point)) {
+                HWND window = GetForegroundWindow();
+                DWORD process = 0;
+                if (window)
+                    GetWindowThreadProcessId(window, &process);
+                if (window && process == GetCurrentProcessId() &&
+                    ScreenToClient(window, &point)) {
+                    UILog("left click at %ld,%ld (button %d,%d)", point.x, point.y,
+                          g_buttonX, g_buttonY);
+                    if (point.x >= g_buttonX && point.x < g_buttonX + 48 &&
+                        point.y >= g_buttonY && point.y < g_buttonY + 48) {
+                        UILog("button click by poll at %ld,%ld", point.x, point.y);
+                        OpenCongress();
+                    }
+                }
+            }
+        }
+        g_mouseDown = mouse;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static bool faultLogged = false;
         if (!faultLogged) {
@@ -778,11 +807,14 @@ bool PatchVtableSlot(uint32_t rvaSlot, void* replacement, void** previous, const
 
 } // namespace
 
-bool ComicUiInstall(const V2ModAPI* api, const std::vector<std::string>& germanCultures) {
+bool ComicUiInstall(const V2ModAPI* api, const std::vector<std::string>& germanCultures,
+                    int buttonX, int buttonY) {
     if (!api)
         return false;
     g_api = api;
-    UILog("installing UI hooks (base %08X)", api->gameBase);
+    g_buttonX = buttonX;
+    g_buttonY = buttonY;
+    UILog("installing UI hooks (base %08X, button %d,%d)", api->gameBase, buttonX, buttonY);
 
     g_germanCultureNameCount = 0;
     g_germanCultureCount = 0;
