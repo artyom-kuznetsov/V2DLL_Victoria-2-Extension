@@ -211,7 +211,9 @@ def make_map(game, width=250, height=230):
     render = render.resize(new_size, Image.NEAREST)
     canvas = Image.new("RGBA", (width, height), PARCHMENT + (255,))
     canvas.alpha_composite(render, ((width - new_size[0]) // 2, (height - new_size[1]) // 2))
-    return canvas
+    # provinces.bmp is stored with the opposite vertical orientation to the
+    # in-game presentation; without this flip the map panel is upside down.
+    return canvas.transpose(Image.FLIP_TOP_BOTTOM)
 
 
 def frame(draw, box, fill, outline=None, width=1):

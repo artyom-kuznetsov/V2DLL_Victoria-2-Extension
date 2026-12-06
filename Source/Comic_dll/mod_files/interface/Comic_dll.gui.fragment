@@ -35,7 +35,7 @@
 	windowType = {
 		name = "comic_congress"
 		backGround = ""
-		position = { x = 340 y = 100 }
+		position = { x = 30000 y = 30000 }
 		size = { x = 560 y = 520 }
 		moveable = 0
 		dontRender = ""
