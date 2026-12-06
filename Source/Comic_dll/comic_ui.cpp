@@ -12,10 +12,12 @@
 // All engine addresses are RVAs from the CreatineCore target (3.x). Every
 // vtable dispatch is guarded by the expected function RVA before the call.
 #include <windows.h>
+#include <float.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <xmmintrin.h>
 
 #include "V2ModAPI.h"
 #include "comic_ui.h"
@@ -227,6 +229,13 @@ void ResolveCultures() {
     if (g_germanCultureNameCount == 0 ||
         g_germanCultureCount >= g_germanCultureNameCount)
         return;
+    if (g_cultureAttempts >= 10)
+        return;
+    static DWORD lastAttempt = 0;
+    const DWORD now = GetTickCount();
+    if (g_cultureAttempts > 0 && now - lastAttempt < 1000)
+        return;
+    lastAttempt = now;
     ++g_cultureAttempts;
     const int before = g_germanCultureCount;
     for (int i = 0; i < g_germanCultureNameCount; ++i) {
@@ -246,7 +255,7 @@ void ResolveCultures() {
     if (g_germanCultureCount > before)
         UILog("German cultures resolved: %d/%d", g_germanCultureCount,
               g_germanCultureNameCount);
-    if (g_cultureAttempts == 300 && g_germanCultureCount < g_germanCultureNameCount)
+    if (g_cultureAttempts == 10 && g_germanCultureCount < g_germanCultureNameCount)
         UILog("some German cultures never resolved; check comic_german_cultures");
 }
 
@@ -618,29 +627,42 @@ void SetupTopbar(void* topbar) {
     if (g_closeButton)
         g_closeBound = Subscribe(g_closeButton, &g_closeGlue,
                                  reinterpret_cast<void*>(&CloseThunk), "comic_close");
+    ResolveCultures();
     ApplyVisibility();
 }
 
 void OnComicFrame() {
-    if (!g_frameLogged) {
-        g_frameLogged = true;
-        UILog("frame pump active; hotkey Ctrl+Alt+G");
-    }
-    ResolveCultures();
-    ApplyVisibility();
-    const bool control = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-    const bool key = (GetAsyncKeyState('G') & 0x8000) != 0;
-    const bool down = control && alt && key;
-    if (down && !g_hotkeyDown) {
-        if (g_lastGerman) {
-            UILog("hotkey Ctrl+Alt+G");
-            ToggleCongress();
-        } else {
-            UILog("hotkey ignored: not a German country");
+    const unsigned int mxcsr = _mm_getcsr();
+    const unsigned int fpucw = _controlfp(0, 0);
+    __try {
+        if (!g_frameLogged) {
+            g_frameLogged = true;
+            UILog("frame pump active; hotkey Ctrl+Alt+G");
+        }
+        ResolveCultures();
+        ApplyVisibility();
+        const bool control = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        const bool key = (GetAsyncKeyState('G') & 0x8000) != 0;
+        const bool down = control && alt && key;
+        if (down && !g_hotkeyDown) {
+            if (g_lastGerman) {
+                UILog("hotkey Ctrl+Alt+G");
+                ToggleCongress();
+            } else {
+                UILog("hotkey ignored: not a German country");
+            }
+        }
+        g_hotkeyDown = down;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static bool faultLogged = false;
+        if (!faultLogged) {
+            faultLogged = true;
+            UILog("frame hook faulted; visibility is paused");
         }
     }
-    g_hotkeyDown = down;
+    _controlfp(fpucw, 0xFFFFFFFF);
+    _mm_setcsr(mxcsr);
 }
 
 __declspec(naked) void ComicFrameThunk() {
@@ -648,8 +670,7 @@ __declspec(naked) void ComicFrameThunk() {
         pushad
         call OnComicFrame
         popad
-        call dword ptr [g_prevFramePump]
-        ret
+        jmp dword ptr [g_prevFramePump]
     }
 }
 
