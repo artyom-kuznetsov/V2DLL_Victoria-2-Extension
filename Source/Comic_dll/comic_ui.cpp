@@ -593,6 +593,7 @@ bool Subscribe(void* button, Glue* glue, void* handler, const char* name) {
 
 void OnOpenClicked();
 void OnCloseClicked();
+bool WindowScreenOrigin(void* window, int* outX, int* outY);
 
 __declspec(naked) void OpenThunk() {
     __asm {
@@ -770,8 +771,51 @@ void SetupTopbar(void* topbar) {
     // No native observers for these controls: their observer is shared with
     // other topbar buttons, so any interface click invoked Close. The mouse
     // poll below is scoped to the tab and the close X only.
+    int originX = 0, originY = 0;
+    const bool originOk = WindowScreenOrigin(g_topbarWindow, &originX, &originY);
+    UILog("topbar screen origin %d,%d (chain %s); round button at %d,%d",
+          originX, originY, originOk ? "ok" : "unavailable", g_buttonX, g_buttonY);
     ResolveCultures();
     ApplyVisibility();
+}
+
+// Screen origin of a root-level window (the topbar). Uses the TGCX root path:
+// inner at +0x494, renderer at +0x90, and the owner chain summed up to the
+// scene (renderer+0x6B9E0). The round button is positioned relative to the
+// topbar in topbar.gui, so its screen rect is this origin plus button_x/y.
+bool WindowScreenOrigin(void* window, int* outX, int* outY) {
+    if (!window || !outX || !outY)
+        return false;
+    uintptr_t renderer = 0;
+    uintptr_t inner = 0;
+    __try {
+        renderer = *reinterpret_cast<uintptr_t*>(static_cast<char*>(window) + 0x90);
+        inner = *reinterpret_cast<uintptr_t*>(static_cast<char*>(window) + 0x494);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!renderer || !inner)
+        return false;
+    const uintptr_t scene = renderer + 0x6B9E0;
+    float sx = 0.0f, sy = 0.0f;
+    for (int level = 0; level < 8; ++level) {
+        __try {
+            sx += *reinterpret_cast<float*>(inner + 0x84);
+            sy -= *reinterpret_cast<float*>(inner + 0x88);
+            const uintptr_t owner = *reinterpret_cast<uintptr_t*>(inner + 0xE4);
+            if (owner == scene) {
+                *outX = static_cast<int>(sx);
+                *outY = static_cast<int>(sy);
+                return true;
+            }
+            if (!owner)
+                return false;
+            inner = owner;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+    return false;
 }
 
 bool ControlScreen(void* control, bool windowRoot, int* outX, int* outY) {
@@ -855,10 +899,20 @@ void OnComicFrame() {
                     GetWindowThreadProcessId(window, &process);
                 if (window && process == GetCurrentProcessId() &&
                     ScreenToClient(window, &point)) {
-                    int tabX = g_buttonX, tabY = g_buttonY;
-                    const bool haveTab = g_tab && ControlScreen(g_tab, true, &tabX, &tabY);
-                    UILog("left click at %ld,%ld (tab %d,%d)", point.x, point.y, tabX, tabY);
-                    if (g_lastGerman && g_tab && haveTab &&
+                    // Topbar origin + the .gui position of the round button.
+                    // When the chain is unavailable, the topbar is assumed to
+                    // sit at the screen origin, as in the stock layout.
+                    int originX = 0, originY = 0;
+                    if (!WindowScreenOrigin(g_topbarWindow, &originX, &originY)) {
+                        originX = 0;
+                        originY = 0;
+                    }
+                    const int tabX = originX + g_buttonX;
+                    const int tabY = originY + g_buttonY;
+                    const bool haveTab = g_tab != nullptr;
+                    UILog("left click at %ld,%ld (round button %d,%d origin %d,%d)",
+                          point.x, point.y, tabX, tabY, originX, originY);
+                    if (g_lastGerman && haveTab &&
                         point.x >= tabX && point.x < tabX + 48 &&
                         point.y >= tabY && point.y < tabY + 48) {
                         UILog("round button click");

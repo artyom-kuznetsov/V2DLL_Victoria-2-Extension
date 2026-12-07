@@ -182,5 +182,8 @@ any click used to invoke Close. The DLL no longer subscribes the native
 observers; it polls only the visual round-button rect (the `comic_tab` window)
 and the close-X rect. Other interface buttons do nothing. The tab rect uses
 the window inner at `+0x494`; the close control uses the entity at `+0x94`.
-For topbar-hosted windows the screen rect walks from the topbar renderer
-(`topbar window+0x90`); standalone fallbacks use their own renderer.
+The round-button rect is the topbar's screen origin (owner-chain sum from the
+topbar window, TGCX root path: inner `+0x494`, renderer `+0x90`, scene
+`renderer+0x6B9E0`) plus the `button_x`/`button_y` from the config, 48x48.
+If the chain is unavailable the origin is taken as (0,0). The log prints the
+origin once at setup and the computed rect on every click.
