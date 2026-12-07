@@ -146,13 +146,13 @@ comic_config_tests: ALL OK
 
 `comic_map_ids.bin` (250x230 little-endian uint16 province IDs) is generated
 by `tools/gen_assets.py` and copied next to `Comic_dll.dll`. `comic_map.cpp`
-loads it, reads the live province owner (`CProvince+0x12C`), the owner tag and
-its primary culture, and paints an A8R8G8B8 texture over the `comic_map` icon
+loads it, reads the live province controller (`CProvince+0x134`, owner fallback),
+the controller tag and its primary culture, and paints an A8R8G8B8 texture over the `comic_map` icon
 inside the native ordered GUI pass. The texture is rebuilt at most every
 500 ms while the congress is open:
 
-- German owner -> that country's tag colour;
-- non-German owner -> neutral land (the province stops looking German);
+- German controller -> that country's tag colour;
+- non-German controller -> neutral land (the province stops looking German);
 - province border -> dark line;
 - sea/padding -> transparent, the static parchment/sea shows through.
 

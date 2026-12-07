@@ -136,7 +136,12 @@ bool ReadProvinceOwner(int id, int* ownerIndex) {
                sizeof(province));
         if (!province)
             return false;
-        memcpy(ownerIndex, province + 0x12C, sizeof(*ownerIndex));
+        int owner = -1, controller = -1;
+        memcpy(&owner, province + 0x12C, sizeof(owner));
+        memcpy(&controller, province + 0x134, sizeof(controller));
+        // The panel follows control: an occupied province shows the occupier;
+        // if the controller slot is invalid, fall back to the owner.
+        *ownerIndex = controller >= 0 ? controller : owner;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
