@@ -37,7 +37,7 @@
 		backGround = ""
 		position = { x = 340 y = 100 }
 		size = { x = 560 y = 520 }
-		moveable = 0
+		moveable = 1
 		dontRender = ""
 		fullScreen = no
 		orientation = "UPPER_LEFT"

@@ -361,24 +361,21 @@ bool ShowControl(void* control, bool show) {
 
 typedef void* (__fastcall* tGuiOne)(void*, void*, const void*);
 
-void* CreateComicWindow(const char* name) {
-    if (!g_topbarWindow || !name)
+void* CreateWindowFromRoot(void* root, const char* name, unsigned* selectedRoot) {
+    if (!root)
         return nullptr;
     void* context = nullptr;
     void* renderer = nullptr;
     __try {
-        context = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x4C);
-        renderer = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x90);
+        context = *reinterpret_cast<void**>(static_cast<char*>(root) + 0x4C);
+        renderer = *reinterpret_cast<void**>(static_cast<char*>(root) + 0x90);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
-    if (!context || !renderer) {
-        UILog("create '%s': no GUI context/renderer on the topbar window", name);
+    if (!context || !renderer)
         return nullptr;
-    }
     if (*reinterpret_cast<void**>(context) != Base() + 0xA08A44 ||
         *reinterpret_cast<void**>(static_cast<char*>(context) + 0x30) != renderer) {
-        UILog("create '%s': GUI context identity mismatch", name);
         return nullptr;
     }
     void* registry = static_cast<char*>(context) + 0x34;
@@ -388,17 +385,14 @@ void* CreateComicWindow(const char* name) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
-    if (!registryVtable || !IsExecutable(registryVtable[1])) {
-        UILog("create '%s': registry slot 1 is not code", name);
+    if (!registryVtable || !IsExecutable(registryVtable[1]))
         return nullptr;
-    }
     EngineString string;
     InitEngineString(&string, name);
     __try {
         reinterpret_cast<tGuiOne>(registryVtable[1])(registry, nullptr, &string);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         FreeEngineString(&string);
-        UILog("create '%s': registry lookup faulted", name);
         return nullptr;
     }
     void** table = nullptr;
@@ -409,7 +403,6 @@ void* CreateComicWindow(const char* name) {
         return nullptr;
     }
     if (!table || table[11] != Base() + 0x5A38F0) {
-        UILog("create '%s': factory slot 11 is not the CEU3Gui factory", name);
         FreeEngineString(&string);
         return nullptr;
     }
@@ -421,18 +414,44 @@ void* CreateComicWindow(const char* name) {
         window = nullptr;
     }
     FreeEngineString(&string);
-    if (window && *reinterpret_cast<void**>(window) != Base() + 0xA3C0D8) {
-        UILog("create '%s': unexpected window class %08X",
-              name, static_cast<unsigned>(reinterpret_cast<uintptr_t>(
-                        *reinterpret_cast<void**>(window))));
+    if (!window || *reinterpret_cast<void**>(window) != Base() + 0xA3C0D8) {
+        UILog("create '%s': root %08X context %08X window %08X rejected", name,
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(root)),
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(context)),
+              static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)));
         return nullptr;
     }
-    if (window)
-        ShowWindowNative(window, false);
-    UILog("create '%s': context=%08X window=%08X", name,
+    ShowWindowNative(window, false);
+    if (selectedRoot)
+        *selectedRoot = 0; // caller logs the root pointer separately
+    UILog("create '%s': root=%08X context=%08X window=%08X", name,
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(root)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(context)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)));
     return window;
+}
+
+void* CreateComicWindow(const char* name) {
+    if (!name)
+        return nullptr;
+    void* roots[4] = {g_topbarWindow, g_topbar, nullptr, nullptr};
+    __try {
+        void* world = *reinterpret_cast<void**>(Base() + 0xE588E8);
+        if (world) {
+            roots[2] = *reinterpret_cast<void**>(static_cast<char*>(world) + 0xB24);
+            roots[3] = world;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        roots[2] = nullptr;
+        roots[3] = nullptr;
+    }
+    for (int i = 0; i < 4; ++i) {
+        void* window = CreateWindowFromRoot(roots[i], name, nullptr);
+        if (window)
+            return window;
+    }
+    UILog("create '%s': no CEU3Gui context in the topbar/idler/app candidates", name);
+    return nullptr;
 }
 
 bool SetWindowPosition(void* window, int x, int y) {
@@ -650,6 +669,8 @@ void ApplyVisibility() {
         ShowWindowNative(g_tab, german);
     if (!german)
         CloseCongress();
+    else if (g_congressWindow && !g_congressOpen)
+        ShowWindowNative(g_congressWindow, false);
     if (changed)
         UILog("button visible=%d", german ? 1 : 0);
 }
@@ -682,10 +703,18 @@ void SetupTopbar(void* topbar) {
         return;
     }
 
-    // The interface is a standalone .gui created by name; it no longer lives
-    // inside topbar.gui. The manager/parent come from the topbar's CGui.
-    g_tab = CreateComicWindow("comic_tab");
-    g_congressWindow = CreateComicWindow("comic_congress");
+    // Prefer the topbar fallback block when the installer injected it: it is
+    // the proven host and keeps the button visible even if the standalone
+    // CEU3Gui factory context cannot be resolved. If absent, create the
+    // standalone windows from interface/Comic_dll.gui.
+    void* topbarTab = FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_tab");
+    void* topbarCongress = topbarTab
+        ? FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_congress") : nullptr;
+    g_tab = topbarTab ? topbarTab : CreateComicWindow("comic_tab");
+    g_congressWindow = topbarCongress ? topbarCongress : CreateComicWindow("comic_congress");
+    UILog("interface host: topbar tab=%08X congress=%08X",
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbarTab)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbarCongress)));
     if (g_tab)
         g_openButton = FindControl(g_tab, 0x34, RVA_FIND_BUTTON, "comic_open");
     if (g_congressWindow)

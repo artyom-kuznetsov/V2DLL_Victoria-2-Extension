@@ -34,6 +34,56 @@ def strip_block(text):
     return pattern.sub("", text)
 
 
+def find_matching_brace(text, opening):
+    depth = 0
+    in_string = False
+    in_comment = False
+    index = opening
+    while index < len(text):
+        char = text[index]
+        if in_comment:
+            if char == "\n":
+                in_comment = False
+        elif in_string:
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+        elif char == "#":
+            in_comment = True
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return -1
+
+
+def topbar_window(text):
+    for match in re.finditer(r"windowType\s*=\s*\{", text):
+        opening = text.find("{", match.start())
+        closing = find_matching_brace(text, opening)
+        if closing < 0:
+            continue
+        if re.search(r'name\s*=\s*"topbar"', text[opening:closing + 1]):
+            return opening, closing
+    return None, None
+
+
+def inject_block(text, fragment):
+    text = strip_block(text)
+    opening, closing = topbar_window(text)
+    if opening is None:
+        return text
+    block = f"\n\t{BEGIN}\n{fragment.rstrip()}\n\t{END}\n"
+    return text[:closing] + block + text[closing:]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--game", default="/home/maxioten/Downloads/Victoria 2 3.05")
@@ -79,13 +129,12 @@ def main():
             raise SystemExit(f"DLL not found: {dll}")
         actions.append((dll, game / "z_CreatineCore" / "dll_Submods" / "Comic_dll.dll"))
 
-    # Remove the old topbar injection from every topbar that could still carry
-    # it: the target mod (root and interface) and the base game.
-    topbars = [
-        target / "topbar.gui",
-        target / "interface" / "topbar.gui",
-        game / "interface" / "topbar.gui",
-    ]
+    fragment = read(MOD_FILES / "interface" / "Comic_dll.gui.fragment")
+    target_topbars = [target / "topbar.gui", target / "interface" / "topbar.gui"]
+    present_topbars = [p for p in target_topbars if p.exists()]
+    # Prefer the target mod's topbar. Only patch the base topbar when the mod
+    # does not override it.
+    topbars = present_topbars if present_topbars else [game / "interface" / "topbar.gui"]
     seen = set()
     topbar_updates = []
     for path in topbars:
@@ -93,9 +142,9 @@ def main():
             continue
         seen.add(path)
         text = read(path)
-        if BEGIN not in text:
-            continue
-        topbar_updates.append((path, strip_block(text)))
+        updated = inject_block(text, fragment)
+        if updated != text:
+            topbar_updates.append((path, updated))
 
     print(f"game:   {game}")
     print(f"target: {target}")

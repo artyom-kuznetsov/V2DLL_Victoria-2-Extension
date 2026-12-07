@@ -161,5 +161,9 @@ follows the window when the user drags it. The ordered-entity hook is at
 `0x599F22` (resume `0x599F29`) and the static TGA remains the background.
 
 The standalone windows are created from `interface/Comic_dll.gui` through the
-CEU3Gui factory (`context+0x34` registry, vtable slot 11 = `0x5A38F0`); the
-DLL no longer injects anything into `topbar.gui`.
+CEU3Gui factory (`context+0x34` registry, vtable slot 11 = `0x5A38F0`). The
+factory context is tried on the topbar window, the topbar object, the active
+idler (`world+0xB24`) and the app object. If none yields the `0xA08A44`
+context, `install.py` also injects a topbar fallback block and the DLL prefers
+it, so the button is always visible; the standalone `.gui` stays for the
+factory path. The installer prints both paths.
