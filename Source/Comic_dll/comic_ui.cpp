@@ -357,6 +357,107 @@ bool ShowControl(void* control, bool show) {
     }
 }
 
+bool SetFixedWindowVisible(void* window, bool show) {
+    if (!window)
+        return false;
+    void* inner = nullptr;
+    __try {
+        inner = *reinterpret_cast<void**>(static_cast<char*>(window) + 0x18);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!inner)
+        return false;
+    void** vtable = nullptr;
+    __try {
+        vtable = *reinterpret_cast<void***>(inner);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!vtable)
+        return false;
+    const int byteSlot = show ? 0x2C : 0x38;
+    const uintptr_t function = reinterpret_cast<uintptr_t>(vtable[byteSlot / 4]);
+    if (!IsExecutable(reinterpret_cast<void*>(function))) {
+        UILog("fixed window %s: slot %02X is not code", show ? "show" : "hide", byteSlot);
+        return false;
+    }
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*, void*)>(function)(inner, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+typedef void* (__thiscall* tGuiNoArg)(void*);
+typedef void* (__thiscall* tGuiCreateWindow)(void*, const EngineString*, void*);
+
+void* CreateComicWindow(const char* name) {
+    if (!g_topbarWindow || !name)
+        return nullptr;
+    void* gui = nullptr;
+    __try {
+        gui = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x18);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!gui)
+        return nullptr;
+    void** guiVtable = nullptr;
+    __try {
+        guiVtable = *reinterpret_cast<void***>(gui);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!guiVtable)
+        return nullptr;
+    const uintptr_t getManager = reinterpret_cast<uintptr_t>(guiVtable[0x34 / 4]);
+    const uintptr_t getParent = reinterpret_cast<uintptr_t>(guiVtable[0x3C / 4]);
+    if (!IsExecutable(reinterpret_cast<void*>(getManager)) ||
+        !IsExecutable(reinterpret_cast<void*>(getParent))) {
+        UILog("create '%s': gui manager slots are not code", name);
+        return nullptr;
+    }
+    void* manager = nullptr;
+    void* parent = nullptr;
+    __try {
+        manager = reinterpret_cast<tGuiNoArg>(getManager)(gui);
+        parent = reinterpret_cast<tGuiNoArg>(getParent)(gui);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!manager)
+        return nullptr;
+    void** managerVtable = nullptr;
+    __try {
+        managerVtable = *reinterpret_cast<void***>(manager);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    if (!managerVtable)
+        return nullptr;
+    const uintptr_t create = reinterpret_cast<uintptr_t>(managerVtable[0x2C / 4]);
+    if (!IsExecutable(reinterpret_cast<void*>(create))) {
+        UILog("create '%s': manager create slot is not code", name);
+        return nullptr;
+    }
+    EngineString string;
+    InitEngineString(&string, name);
+    void* window = nullptr;
+    __try {
+        window = reinterpret_cast<tGuiCreateWindow>(create)(manager, &string, parent);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        window = nullptr;
+    }
+    FreeEngineString(&string);
+    UILog("create '%s': manager=%08X parent=%08X window=%08X", name,
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(manager)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(parent)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)));
+    return window;
+}
+
 bool SetWindowPosition(void* window, int x, int y) {
     if (!window)
         return false;
@@ -514,40 +615,27 @@ __declspec(naked) void CloseThunk() {
 }
 
 void OpenCongress() {
-    if (!g_congressWindow && g_topbarWindow)
-        g_congressWindow = FindControl(g_topbarWindow, 0x6C, RVA_FIND_WINDOW, "comic_congress");
+    if (!g_congressWindow)
+        g_congressWindow = CreateComicWindow("comic_congress");
     if (!g_congressWindow) {
-        UILog("cannot open: comic_congress not found");
+        UILog("cannot open: comic_congress was not created");
         return;
     }
-    const int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    const int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-    int x = (screenWidth - 560) / 2;
-    int y = (screenHeight - 520) / 2;
-    if (x < 0)
-        x = 0;
-    if (y < 60)
-        y = 60;
-    if (g_congressOpen && WindowVisible(g_congressWindow))
+    if (g_congressOpen)
         return;
-    UILog("open congress: window=%08X at %d,%d",
-          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_congressWindow)), x, y);
-    const bool promoted = PromoteWindow(g_congressWindow);
-    const bool positioned = SetWindowPosition(g_congressWindow, x, y);
     const bool text = SetText(g_congressWindow, "comic_status", "Hotkey: Ctrl+Alt+G");
-    const bool shown = ShowWindowNative(g_congressWindow, true);
-    UILog("open: promote=%d position=%d text=%d show=%d",
-          promoted ? 1 : 0, positioned ? 1 : 0, text ? 1 : 0, shown ? 1 : 0);
+    const bool shown = SetFixedWindowVisible(g_congressWindow, true);
+    UILog("open: text=%d show=%d", text ? 1 : 0, shown ? 1 : 0);
     if (shown) {
         g_congressOpen = true;
-        UILog("congress opened at %d,%d", x, y);
+        UILog("congress opened");
     } else {
         UILog("congress show failed");
     }
 }
 
 void CloseCongress() {
-    if (g_congressWindow && ShowWindowNative(g_congressWindow, false)) {
+    if (g_congressWindow && SetFixedWindowVisible(g_congressWindow, false)) {
         g_congressOpen = false;
         UILog("congress closed");
     }
@@ -564,7 +652,7 @@ void OnCloseClicked() {
 }
 
 void ToggleCongress() {
-    if (g_congressOpen && g_congressWindow && WindowVisible(g_congressWindow))
+    if (g_congressOpen)
         CloseCongress();
     else
         OpenCongress();
@@ -575,19 +663,14 @@ void ApplyVisibility() {
     const bool changed = !g_visibilityKnown || german != g_lastGerman;
     static DWORD lastApply = 0;
     const DWORD now = GetTickCount();
-    // The topbar re-shows its whole subtree when the game enters a country,
-    // which re-shows the tab after the topbar build. Re-apply the state
-    // periodically even when the culture did not change, so a re-show cannot
-    // leave the button visible for a non-German country.
+    // Re-apply periodically: the native UI can re-show a window subtree.
     if (!changed && now - lastApply < 250)
         return;
     lastApply = now;
     g_visibilityKnown = true;
     g_lastGerman = german;
     if (g_tab)
-        ShowWindowNative(g_tab, german);
-    if (g_directButton)
-        ShowControl(g_directButton, german);
+        SetFixedWindowVisible(g_tab, german);
     if (!german)
         CloseCongress();
     if (changed)
@@ -599,11 +682,11 @@ void SetupTopbar(void* topbar) {
         return;
     g_topbar = topbar;
     g_topbarWindow = nullptr;
+    g_tab = nullptr;
     g_openButton = nullptr;
+    g_directButton = nullptr;
     g_congressWindow = nullptr;
     g_closeButton = nullptr;
-    g_directButton = nullptr;
-    g_tab = nullptr;
     g_openBound = false;
     g_closeBound = false;
     g_directBound = false;
@@ -622,41 +705,36 @@ void SetupTopbar(void* topbar) {
         return;
     }
 
-    void* tab = FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_tab");
-    g_tab = tab;
-    if (tab) {
-        const bool shown = ShowWindowNative(tab, true);
-        UILog("comic_tab show=%d", shown ? 1 : 0);
-    }
-    void* openHost = tab ? tab : window; // old layout: direct child of topbar
-    g_openButton = FindControl(openHost, 0x34, RVA_FIND_BUTTON, "comic_open");
-    g_directButton = FindControl(window, 0x34, RVA_FIND_BUTTON, "comic_open_direct");
-    g_congressWindow = FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_congress");
+    // The interface is a standalone .gui created by name; it no longer lives
+    // inside topbar.gui. The manager/parent come from the topbar's CGui.
+    g_tab = CreateComicWindow("comic_tab");
+    g_congressWindow = CreateComicWindow("comic_congress");
+    if (g_tab)
+        g_openButton = FindControl(g_tab, 0x34, RVA_FIND_BUTTON, "comic_open");
     if (g_congressWindow)
         g_closeButton = FindControl(g_congressWindow, 0x34, RVA_FIND_BUTTON, "comic_close");
 
-    UILog("topbar=%08X window=%08X tab=%08X open=%08X direct=%08X congress=%08X close=%08X",
+    UILog("topbar=%08X window=%08X tab=%08X open=%08X congress=%08X close=%08X",
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbar)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)),
-          static_cast<unsigned>(reinterpret_cast<uintptr_t>(tab)),
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_tab)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_openButton)),
-          static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_directButton)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_congressWindow)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_closeButton)));
 
     if (!g_congressWindow)
-        UILog("comic_congress missing: is Comic_dll.gui.fragment injected in the active topbar.gui?");
+        UILog("comic_congress not created: is interface/Comic_dll.gui installed and loaded?");
+    if (g_tab) {
+        const bool hidden = SetFixedWindowVisible(g_tab, false);
+        UILog("comic_tab initial hide=%d", hidden ? 1 : 0);
+    }
     if (g_congressWindow) {
-        const bool hidden = ShowWindowNative(g_congressWindow, false);
-        g_congressOpen = false;
+        const bool hidden = SetFixedWindowVisible(g_congressWindow, false);
         UILog("congress initial hide=%d", hidden ? 1 : 0);
     }
     if (g_openButton)
         g_openBound = Subscribe(g_openButton, &g_openGlue, reinterpret_cast<void*>(&OpenThunk),
                                 "comic_open");
-    if (g_directButton)
-        g_directBound = Subscribe(g_directButton, &g_directGlue,
-                                  reinterpret_cast<void*>(&OpenThunk), "comic_open_direct");
     if (g_closeButton)
         g_closeBound = Subscribe(g_closeButton, &g_closeGlue,
                                  reinterpret_cast<void*>(&CloseThunk), "comic_close");
