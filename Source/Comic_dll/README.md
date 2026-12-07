@@ -156,8 +156,10 @@ inside the native ordered GUI pass. The texture is rebuilt at most every
 - province border -> dark line;
 - sea/padding -> transparent, the static parchment/sea shows through.
 
-The overlay is drawn after the map icon, using the icon's owner chain, so it
-follows the window when the user drags it. The ordered-entity hook is at
+The overlay is drawn after the map icon. The ordered-entity callback receives
+the icon's entity at `CIcon+0x94`, not the CIcon control itself; compare that
+entity and use it as the owner-chain start. This makes the overlay follow a
+dragged window. The ordered-entity hook is at
 `0x599F22` (resume `0x599F29`) and the static TGA remains the background.
 
 The standalone windows are created from `interface/Comic_dll.gui` through the
@@ -167,3 +169,12 @@ idler (`world+0xB24`) and the app object. If none yields the `0xA08A44`
 context, `install.py` also injects a topbar fallback block and the DLL prefers
 it, so the button is always visible; the standalone `.gui` stays for the
 factory path. The installer prints both paths.
+
+
+## Button interaction
+
+The topbar/native button observer is shared with other interface controls, so
+any click used to invoke Close. The DLL no longer subscribes the native
+observers; it polls only the visual round-button rect (the `comic_tab` window)
+and the close-X rect. Other interface buttons do nothing. The tab rect uses
+the window inner at `+0x494`; the close control uses the entity at `+0x94`.

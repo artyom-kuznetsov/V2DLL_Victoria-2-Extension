@@ -742,14 +742,48 @@ void SetupTopbar(void* topbar) {
         const bool hidden = ShowWindowNative(g_congressWindow, false);
         UILog("congress initial hide=%d", hidden ? 1 : 0);
     }
-    if (g_openButton)
-        g_openBound = Subscribe(g_openButton, &g_openGlue, reinterpret_cast<void*>(&OpenThunk),
-                                "comic_open");
-    if (g_closeButton)
-        g_closeBound = Subscribe(g_closeButton, &g_closeGlue,
-                                 reinterpret_cast<void*>(&CloseThunk), "comic_close");
+    // No native observers for these controls: their observer is shared with
+    // other topbar buttons, so any interface click invoked Close. The mouse
+    // poll below is scoped to the tab and the close X only.
     ResolveCultures();
     ApplyVisibility();
+}
+
+bool ControlScreen(void* control, bool windowRoot, int* outX, int* outY) {
+    if (!control || !g_topbarWindow || !outX || !outY)
+        return false;
+    void* renderer = nullptr;
+    uintptr_t inner = 0;
+    __try {
+        renderer = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x90);
+        inner = windowRoot
+            ? *reinterpret_cast<uintptr_t*>(static_cast<char*>(control) + 0x494)
+            : *reinterpret_cast<uintptr_t*>(static_cast<char*>(control) + 0x94);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!renderer || !inner)
+        return false;
+    const uintptr_t scene = reinterpret_cast<uintptr_t>(renderer) + 0x6B9E0;
+    float sx = 0.0f, sy = 0.0f;
+    for (int level = 0; level < 8; ++level) {
+        __try {
+            sx += *reinterpret_cast<float*>(inner + 0x84);
+            sy -= *reinterpret_cast<float*>(inner + 0x88);
+            const uintptr_t owner = *reinterpret_cast<uintptr_t*>(inner + 0xE4);
+            if (owner == scene) {
+                *outX = static_cast<int>(sx);
+                *outY = static_cast<int>(sy);
+                return true;
+            }
+            if (!owner)
+                return false;
+            inner = owner;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+    return false;
 }
 
 void OnComicFrame() {
@@ -776,12 +810,11 @@ void OnComicFrame() {
         }
         g_hotkeyDown = down;
 
-        // Mouse fallback: the engine's observer for a button outside the
-        // topbar's declared 100 px sometimes never dispatches. Poll the
-        // visual rect of the round button while it is visible, so the click
-        // still opens the window even if the native button dispatch does not.
+        // Mouse poll scoped to the round button and the close X only. The
+        // native button observer is shared with other topbar controls and
+        // used to close the window from any interface click.
         const bool mouse = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        if (mouse && !g_mouseDown && g_lastGerman && g_tab) {
+        if (mouse && !g_mouseDown) {
             POINT point = {};
             if (GetCursorPos(&point)) {
                 HWND window = GetForegroundWindow();
@@ -790,12 +823,22 @@ void OnComicFrame() {
                     GetWindowThreadProcessId(window, &process);
                 if (window && process == GetCurrentProcessId() &&
                     ScreenToClient(window, &point)) {
-                    UILog("left click at %ld,%ld (button %d,%d)", point.x, point.y,
-                          g_buttonX, g_buttonY);
-                    if (point.x >= g_buttonX && point.x < g_buttonX + 48 &&
-                        point.y >= g_buttonY && point.y < g_buttonY + 48) {
-                        UILog("button click by poll at %ld,%ld", point.x, point.y);
-                        OpenCongress();
+                    int tabX = g_buttonX, tabY = g_buttonY;
+                    const bool haveTab = g_tab && ControlScreen(g_tab, true, &tabX, &tabY);
+                    UILog("left click at %ld,%ld (tab %d,%d)", point.x, point.y, tabX, tabY);
+                    if (g_lastGerman && g_tab && haveTab &&
+                        point.x >= tabX && point.x < tabX + 48 &&
+                        point.y >= tabY && point.y < tabY + 48) {
+                        UILog("round button click");
+                        ToggleCongress();
+                    } else if (g_congressOpen && g_closeButton) {
+                        int closeX = 0, closeY = 0;
+                        if (ControlScreen(g_closeButton, false, &closeX, &closeY) &&
+                            point.x >= closeX && point.x < closeX + 24 &&
+                            point.y >= closeY && point.y < closeY + 24) {
+                            UILog("close X click");
+                            CloseCongress();
+                        }
                     }
                 }
             }

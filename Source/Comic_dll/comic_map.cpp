@@ -30,6 +30,7 @@ uint16_t g_ids[MAP_PIXELS] = {};
 uint32_t g_pixels[MAP_PIXELS] = {};
 bool g_idsLoaded = false;
 void* g_mapIcon = nullptr;
+void* g_mapEntity = nullptr;
 
 IDirect3DTexture9* g_texture = nullptr;
 IDirect3DDevice9* g_textureDevice = nullptr;
@@ -336,25 +337,49 @@ HRESULT DrawMap(IDirect3DDevice9* device, float x, float y, float width, float h
 }
 
 void __cdecl ComicMapAfterEntity(uintptr_t renderer, uintptr_t entity) {
-    if (!g_mapIcon || entity != reinterpret_cast<uintptr_t>(g_mapIcon))
+    if (!g_mapEntity || entity != reinterpret_cast<uintptr_t>(g_mapEntity))
         return;
     __try {
         if (!renderer)
             return;
+        static bool identityLogged = false, deviceLogged = false;
         const uintptr_t rendererVtable = *reinterpret_cast<uintptr_t*>(renderer);
         if (rendererVtable != reinterpret_cast<uintptr_t>(Base() + 0xA38324) &&
-            rendererVtable != reinterpret_cast<uintptr_t>(Base() + 0xA19B8C))
+            rendererVtable != reinterpret_cast<uintptr_t>(Base() + 0xA19B8C)) {
+            if (!identityLogged) {
+                identityLogged = true;
+                MapLog("entity matched but renderer identity is %08X",
+                       static_cast<unsigned>(rendererVtable));
+            }
             return;
-        if (!*reinterpret_cast<unsigned char*>(renderer + 0x6BCA0))
+        }
+        if (!*reinterpret_cast<unsigned char*>(renderer + 0x6BCA0)) {
+            if (!identityLogged) {
+                identityLogged = true;
+                MapLog("entity matched but GUI is not ready");
+            }
             return;
+        }
         IDirect3DDevice9* device =
             *reinterpret_cast<IDirect3DDevice9**>(renderer + 0x64);
-        if (!device)
+        if (!device) {
+            if (!deviceLogged) {
+                deviceLogged = true;
+                MapLog("entity matched but no D3D device");
+            }
             return;
+        }
         float x = 0.0f, y = 0.0f;
-        const uintptr_t inner = reinterpret_cast<uintptr_t>(g_mapIcon) + 0x18;
-        if (!RootScreen(inner, renderer + 0x6B9E0, &x, &y))
+        const uintptr_t inner = reinterpret_cast<uintptr_t>(g_mapEntity);
+        if (!RootScreen(inner, renderer + 0x6B9E0, &x, &y)) {
+            static bool rootLogged = false;
+            if (!rootLogged) {
+                rootLogged = true;
+                MapLog("entity matched but root-screen chain failed (entity=%08X)",
+                       static_cast<unsigned>(inner));
+            }
             return;
+        }
         const uint32_t now = GetTickCount();
         if (!g_texture || g_textureDevice != device || now - g_lastUpdate >= 500) {
             if (!EnsureTexture(device))
@@ -475,7 +500,17 @@ bool ComicMapInstall(const V2ModAPI* api, const char* ownDir) {
 
 void ComicMapSetIcon(void* icon) {
     g_mapIcon = icon;
+    g_mapEntity = nullptr;
+    if (icon) {
+        __try {
+            g_mapEntity = *reinterpret_cast<void**>(static_cast<char*>(icon) + 0x94);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_mapEntity = nullptr;
+        }
+    }
     g_lastUpdate = 0;
     g_drawCount = 0;
-    MapLog("map icon=%08X", static_cast<unsigned>(reinterpret_cast<uintptr_t>(icon)));
+    MapLog("map icon=%08X entity=%08X",
+           static_cast<unsigned>(reinterpret_cast<uintptr_t>(icon)),
+           static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_mapEntity)));
 }
