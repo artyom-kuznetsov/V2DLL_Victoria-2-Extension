@@ -116,6 +116,9 @@ uint32_t ColorForTag(uint32_t tag) {
 
 const uint32_t NEUTRAL = Rgb(232, 224, 202);
 const uint32_t BORDER = Rgb(68, 46, 34);
+const uint32_t SEA_COLOR = Rgb(206, 221, 232);
+const uint32_t PARCHMENT_COLOR = Rgb(238, 228, 204);
+int g_contentX = 0, g_contentY = 0, g_contentW = MAP_W, g_contentH = MAP_H;
 
 bool ReadProvinceOwner(int id, int* ownerIndex) {
     if (!g_api || id <= 0)
@@ -181,7 +184,9 @@ void BuildPixels() {
             const int index = y * MAP_W + x;
             const uint16_t id = g_ids[index];
             if (!id) {
-                g_pixels[index] = 0; // transparent: the static sea/parchment shows
+                const bool inside = x >= g_contentX && x < g_contentX + g_contentW &&
+                                    y >= g_contentY && y < g_contentY + g_contentH;
+                g_pixels[index] = inside ? SEA_COLOR : PARCHMENT_COLOR;
                 continue;
             }
             bool border = false;
@@ -474,16 +479,39 @@ bool LoadIds(const char* ownDir) {
         MapLog("comic_map_ids.bin not found at %s", path);
         return false;
     }
+    unsigned char header[16] = {};
     DWORD read = 0;
     const DWORD expected = MAP_PIXELS * sizeof(uint16_t);
-    const bool ok = ReadFile(file, g_ids, expected, &read, nullptr) && read == expected;
+    bool ok = ReadFile(file, header, sizeof(header), &read, nullptr) &&
+              read == sizeof(header) && memcmp(header, "CMID", 4) == 0;
+    uint16_t width = 0, height = 0, cx = 0, cy = 0, cw = 0, ch = 0;
+    if (ok) {
+        memcpy(&width, header + 4, sizeof(width));
+        memcpy(&height, header + 6, sizeof(height));
+        memcpy(&cx, header + 8, sizeof(cx));
+        memcpy(&cy, header + 10, sizeof(cy));
+        memcpy(&cw, header + 12, sizeof(cw));
+        memcpy(&ch, header + 14, sizeof(ch));
+        ok = width == MAP_W && height == MAP_H && cw > 0 && ch > 0 &&
+             static_cast<int>(cx) + cw <= MAP_W && static_cast<int>(cy) + ch <= MAP_H;
+    }
+    if (ok) {
+        ok = ReadFile(file, g_ids, expected, &read, nullptr) && read == expected;
+        if (!ok)
+            MapLog("comic_map_ids.bin has the wrong pixel payload");
+    }
     CloseHandle(file);
     if (!ok) {
-        MapLog("comic_map_ids.bin has the wrong size (expected %lu)", expected);
+        MapLog("comic_map_ids.bin invalid or missing header at %s", path);
         return false;
     }
+    g_contentX = cx;
+    g_contentY = cy;
+    g_contentW = cw;
+    g_contentH = ch;
     g_idsLoaded = true;
-    MapLog("province ids loaded from %s", path);
+    MapLog("province ids loaded from %s (content %d,%d %dx%d)", path, g_contentX,
+           g_contentY, g_contentW, g_contentH);
     return true;
 }
 

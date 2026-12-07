@@ -120,6 +120,8 @@ def main():
                         "comic_map_ids.bin"))
         actions.append((map_ids, target / "comic_map_ids.bin"))
     for art in sorted((MOD_FILES / "gfx" / "interface").glob("*.tga")):
+        if art.name == "comic_map_germany.tga":
+            continue
         actions.append((art, target / "gfx" / "interface" / art.name))
     for csv_file in sorted((MOD_FILES / "localisation").glob("*.csv")):
         actions.append((csv_file, target / "localisation" / csv_file.name))
@@ -129,27 +131,21 @@ def main():
             raise SystemExit(f"DLL not found: {dll}")
         actions.append((dll, game / "z_CreatineCore" / "dll_Submods" / "Comic_dll.dll"))
 
-    fragment = read(MOD_FILES / "interface" / "Comic_dll.gui.fragment")
-    target_topbars = [target / "topbar.gui", target / "interface" / "topbar.gui"]
-    present_topbars = [p for p in target_topbars if p.exists()]
-    # Prefer the target mod's topbar. Only patch the base topbar when the mod
-    # does not override it.
-    topbars = present_topbars if present_topbars else [game / "interface" / "topbar.gui"]
-    seen = set()
-    topbar_updates = []
-    for path in topbars:
-        if not path.exists() or path in seen:
-            continue
-        seen.add(path)
-        text = read(path)
-        updated = inject_block(text, fragment)
-        if updated != text:
-            topbar_updates.append((path, updated))
+    # The interface is standalone. Delete the mod's own topbar.gui copies so
+    # the game falls back to the base topbar and the DLL creates the windows.
+    remove_paths = [
+        target / "topbar.gui",
+        target / "topbar.gui.comic_backup",
+        target / "interface" / "topbar.gui",
+        target / "interface" / "topbar.gui.comic_backup",
+        target / "gfx" / "interface" / "comic_map_germany.tga",
+    ]
+    remove_paths = [p for p in remove_paths if p.exists()]
 
     print(f"game:   {game}")
     print(f"target: {target}")
-    for path, text in topbar_updates:
-        print(f"strip:  {path} ({len(read(path))} -> {len(text)} bytes)")
+    for path in remove_paths:
+        print(f"delete: {path}")
     for source, destination in actions:
         print(f"copy:   {source} -> {destination}")
 
@@ -157,12 +153,12 @@ def main():
         print("dry run: nothing written")
         return 0
 
-    for path, text in topbar_updates:
-        backup = path.with_suffix(path.suffix + ".comic_backup")
-        if not backup.exists():
-            shutil.copy2(path, backup)
-            print(f"backup: {backup}")
-        write(path, text)
+    for path in remove_paths:
+        try:
+            path.unlink()
+            print(f"deleted: {path}")
+        except OSError as error:
+            print(f"delete failed: {path}: {error}")
     for source, destination in actions:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)

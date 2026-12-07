@@ -13,9 +13,10 @@ spriteTypes = {
 		texturefile = "gfx\\interface\\comic_window.tga"
 	}
 
+	# Transparent 250x230 icon: the live map texture is drawn over it.
 	spriteType = {
-		name = "GFX_comic_map_germany"
-		texturefile = "gfx\\interface\\comic_map_germany.tga"
+		name = "GFX_comic_map_placeholder"
+		texturefile = "gfx\\interface\\comic_map_placeholder.tga"
 	}
 
 	spriteType = {

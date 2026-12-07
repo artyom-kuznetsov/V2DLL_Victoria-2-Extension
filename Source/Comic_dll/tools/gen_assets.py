@@ -213,13 +213,17 @@ def make_map(game, width=250, height=230):
     new_size = (max(1, int(crop_width * scale)), max(1, int(crop_height * scale)))
     render = render.resize(new_size, Image.NEAREST)
     render_ids = render_ids.resize(new_size, Image.NEAREST)
+    offset = ((width - new_size[0]) // 2, (height - new_size[1]) // 2)
     canvas = Image.new("RGBA", (width, height), PARCHMENT + (255,))
-    canvas.alpha_composite(render, ((width - new_size[0]) // 2, (height - new_size[1]) // 2))
+    canvas.alpha_composite(render, offset)
     ids = Image.new("I;16", (width, height), 0)
-    ids.paste(render_ids, ((width - new_size[0]) // 2, (height - new_size[1]) // 2))
+    ids.paste(render_ids, offset)
     # provinces.bmp is stored with the opposite vertical orientation to the
     # in-game presentation; without this flip the map panel is upside down.
-    return canvas.transpose(Image.FLIP_TOP_BOTTOM), ids.transpose(Image.FLIP_TOP_BOTTOM)
+    flip_y = height - (offset[1] + new_size[1])
+    return (canvas.transpose(Image.FLIP_TOP_BOTTOM),
+            ids.transpose(Image.FLIP_TOP_BOTTOM),
+            (offset[0], flip_y, new_size[0], new_size[1]))
 
 
 def frame(draw, box, fill, outline=None, width=1):
@@ -313,16 +317,20 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     PREVIEW.mkdir(parents=True, exist_ok=True)
 
-    mapping, ids = make_map(game)
+    mapping, ids, content = make_map(game)
     mapping.save(OUT / "comic_map_germany.tga")
     mapping.save(PREVIEW / "comic_map_germany_preview.png")
+    placeholder = Image.new("RGBA", (250, 230), (0, 0, 0, 0))
+    placeholder.save(OUT / "comic_map_placeholder.tga")
     data = bytearray(250 * 230 * 2)
     for y in range(230):
         for x in range(250):
             struct.pack_into("<H", data, (y * 250 + x) * 2, ids.getpixel((x, y)))
     data_dir = ROOT / "mod_files" / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    (data_dir / "comic_map_ids.bin").write_bytes(data)
+    header = b"CMID" + struct.pack("<HHHHHH", 250, 230, content[0], content[1],
+                                   content[2], content[3])
+    (data_dir / "comic_map_ids.bin").write_bytes(header + data)
 
     window = make_window()
     window.save(OUT / "comic_window.tga")

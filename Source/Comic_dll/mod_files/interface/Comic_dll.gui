@@ -77,7 +77,7 @@ guiTypes = {
 		# Left column: map and totals.
 		iconType = {
 			name = "comic_map"
-			spriteType = "GFX_comic_map_germany"
+			spriteType = "GFX_comic_map_placeholder"
 			position = { x = 20 y = 82 }
 		}
 		instantTextBoxType = {
