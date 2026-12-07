@@ -6,6 +6,7 @@ Source/Comic_dll/mod_files/gfx/interface/ and Source/Comic_dll/build/.
 """
 import argparse
 import csv
+import struct
 import os
 import random
 import re
@@ -174,10 +175,12 @@ def make_map(game, width=250, height=230):
     crop_height = max_y - min_y + 1
     render = Image.new("RGBA", (crop_width, crop_height), SEA + (255,))
     out = render.load()
+    render_ids = Image.new("I;16", (crop_width, crop_height), 0)
     for y in range(crop_height):
         for x in range(crop_width):
             source = pixels[min_x + x, min_y + y]
             province = colors.get(source)
+            render_ids.putpixel((x, y), province if province is not None else 0)
             if province is None:
                 out[x, y] = SEA + (255,)
                 continue
@@ -209,11 +212,14 @@ def make_map(game, width=250, height=230):
     scale = min(width / crop_width, height / crop_height)
     new_size = (max(1, int(crop_width * scale)), max(1, int(crop_height * scale)))
     render = render.resize(new_size, Image.NEAREST)
+    render_ids = render_ids.resize(new_size, Image.NEAREST)
     canvas = Image.new("RGBA", (width, height), PARCHMENT + (255,))
     canvas.alpha_composite(render, ((width - new_size[0]) // 2, (height - new_size[1]) // 2))
+    ids = Image.new("I;16", (width, height), 0)
+    ids.paste(render_ids, ((width - new_size[0]) // 2, (height - new_size[1]) // 2))
     # provinces.bmp is stored with the opposite vertical orientation to the
     # in-game presentation; without this flip the map panel is upside down.
-    return canvas.transpose(Image.FLIP_TOP_BOTTOM)
+    return canvas.transpose(Image.FLIP_TOP_BOTTOM), ids.transpose(Image.FLIP_TOP_BOTTOM)
 
 
 def frame(draw, box, fill, outline=None, width=1):
@@ -307,9 +313,16 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     PREVIEW.mkdir(parents=True, exist_ok=True)
 
-    mapping = make_map(game)
+    mapping, ids = make_map(game)
     mapping.save(OUT / "comic_map_germany.tga")
     mapping.save(PREVIEW / "comic_map_germany_preview.png")
+    data = bytearray(250 * 230 * 2)
+    for y in range(230):
+        for x in range(250):
+            struct.pack_into("<H", data, (y * 250 + x) * 2, ids.getpixel((x, y)))
+    data_dir = ROOT / "mod_files" / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "comic_map_ids.bin").write_bytes(data)
 
     window = make_window()
     window.save(OUT / "comic_window.tga")

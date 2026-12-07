@@ -64,6 +64,11 @@ def main():
                     target / "interface" / "Comic_dll.gui"))
     actions.append((MOD_FILES / "interface" / "Comic_dll.gfx",
                     target / "interface" / "Comic_dll.gfx"))
+    map_ids = MOD_FILES / "data" / "comic_map_ids.bin"
+    if map_ids.exists():
+        actions.append((map_ids, game / "z_CreatineCore" / "dll_Submods" /
+                        "comic_map_ids.bin"))
+        actions.append((map_ids, target / "comic_map_ids.bin"))
     for art in sorted((MOD_FILES / "gfx" / "interface").glob("*.tga")):
         actions.append((art, target / "gfx" / "interface" / art.name))
     for csv_file in sorted((MOD_FILES / "localisation").glob("*.csv")):

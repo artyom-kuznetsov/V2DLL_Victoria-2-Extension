@@ -140,3 +140,26 @@ comic_config_tests: ALL OK
 ## Feature document
 
 `odd/tasks/comic-german-confederation.md` holds the specs, tasks, and log.
+
+
+## Live map
+
+`comic_map_ids.bin` (250x230 little-endian uint16 province IDs) is generated
+by `tools/gen_assets.py` and copied next to `Comic_dll.dll`. `comic_map.cpp`
+loads it, reads the live province owner (`CProvince+0x12C`), the owner tag and
+its primary culture, and paints an A8R8G8B8 texture over the `comic_map` icon
+inside the native ordered GUI pass. The texture is rebuilt at most every
+500 ms while the congress is open:
+
+- German owner -> that country's tag colour;
+- non-German owner -> neutral land (the province stops looking German);
+- province border -> dark line;
+- sea/padding -> transparent, the static parchment/sea shows through.
+
+The overlay is drawn after the map icon, using the icon's owner chain, so it
+follows the window when the user drags it. The ordered-entity hook is at
+`0x599F22` (resume `0x599F29`) and the static TGA remains the background.
+
+The standalone windows are created from `interface/Comic_dll.gui` through the
+CEU3Gui factory (`context+0x34` registry, vtable slot 11 = `0x5A38F0`); the
+DLL no longer injects anything into `topbar.gui`.

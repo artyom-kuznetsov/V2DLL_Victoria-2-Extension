@@ -15,6 +15,7 @@
     <ClInclude Include="comic_config.h" />
     <ClInclude Include="comic_core.h" />
     <ClInclude Include="comic_log.h" />
+    <ClInclude Include="comic_map.h" />
     <ClInclude Include="comic_ui.h" />
   </ItemGroup>
   <ItemGroup>
@@ -22,6 +23,7 @@
     <ClCompile Include="comic_config.cpp" />
     <ClCompile Include="comic_core.cpp" />
     <ClCompile Include="comic_log.cpp" />
+    <ClCompile Include="comic_map.cpp" />
     <ClCompile Include="comic_ui.cpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">

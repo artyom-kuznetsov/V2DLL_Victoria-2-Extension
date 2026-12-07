@@ -21,6 +21,7 @@
 
 #include "V2ModAPI.h"
 #include "comic_log.h"
+#include "comic_map.h"
 #include "comic_ui.h"
 
 namespace {
@@ -36,6 +37,7 @@ constexpr uint32_t RVA_FRAME_PUMP_CALL = 0x285727;
 constexpr uint32_t RVA_FIND_WINDOW = 0x5E4A20; // window vtable slot 0x6C
 constexpr uint32_t RVA_FIND_BUTTON = 0x5E4C80; // window vtable slot 0x34
 constexpr uint32_t RVA_FIND_TEXT = 0x5E4D00;   // window vtable slot 0x3C
+constexpr uint32_t RVA_FIND_ICON = 0x5E4D40;   // window vtable slot 0x44
 constexpr uint32_t RVA_SHOW = 0x5E4450;        // window vtable slot 8
 constexpr uint32_t RVA_HIDE = 0x5E4030;        // window vtable slot 9
 constexpr uint32_t RVA_SET_POSITION = 0x5E3BA0; // window vtable slot 6
@@ -357,103 +359,78 @@ bool ShowControl(void* control, bool show) {
     }
 }
 
-bool SetFixedWindowVisible(void* window, bool show) {
-    if (!window)
-        return false;
-    void* inner = nullptr;
-    __try {
-        inner = *reinterpret_cast<void**>(static_cast<char*>(window) + 0x18);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    if (!inner)
-        return false;
-    void** vtable = nullptr;
-    __try {
-        vtable = *reinterpret_cast<void***>(inner);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    if (!vtable)
-        return false;
-    const int byteSlot = show ? 0x2C : 0x38;
-    const uintptr_t function = reinterpret_cast<uintptr_t>(vtable[byteSlot / 4]);
-    if (!IsExecutable(reinterpret_cast<void*>(function))) {
-        UILog("fixed window %s: slot %02X is not code", show ? "show" : "hide", byteSlot);
-        return false;
-    }
-    __try {
-        reinterpret_cast<void(__fastcall*)(void*, void*)>(function)(inner, nullptr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-typedef void* (__thiscall* tGuiNoArg)(void*);
-typedef void* (__thiscall* tGuiCreateWindow)(void*, const EngineString*, void*);
+typedef void* (__fastcall* tGuiOne)(void*, void*, const void*);
 
 void* CreateComicWindow(const char* name) {
     if (!g_topbarWindow || !name)
         return nullptr;
-    void* gui = nullptr;
+    void* context = nullptr;
+    void* renderer = nullptr;
     __try {
-        gui = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x18);
+        context = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x4C);
+        renderer = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x90);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
-    if (!gui)
+    if (!context || !renderer) {
+        UILog("create '%s': no GUI context/renderer on the topbar window", name);
         return nullptr;
-    void** guiVtable = nullptr;
+    }
+    if (*reinterpret_cast<void**>(context) != Base() + 0xA08A44 ||
+        *reinterpret_cast<void**>(static_cast<char*>(context) + 0x30) != renderer) {
+        UILog("create '%s': GUI context identity mismatch", name);
+        return nullptr;
+    }
+    void* registry = static_cast<char*>(context) + 0x34;
+    void** registryVtable = nullptr;
     __try {
-        guiVtable = *reinterpret_cast<void***>(gui);
+        registryVtable = *reinterpret_cast<void***>(registry);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
-    if (!guiVtable)
-        return nullptr;
-    const uintptr_t getManager = reinterpret_cast<uintptr_t>(guiVtable[0x34 / 4]);
-    const uintptr_t getParent = reinterpret_cast<uintptr_t>(guiVtable[0x3C / 4]);
-    if (!IsExecutable(reinterpret_cast<void*>(getManager)) ||
-        !IsExecutable(reinterpret_cast<void*>(getParent))) {
-        UILog("create '%s': gui manager slots are not code", name);
-        return nullptr;
-    }
-    void* manager = nullptr;
-    void* parent = nullptr;
-    __try {
-        manager = reinterpret_cast<tGuiNoArg>(getManager)(gui);
-        parent = reinterpret_cast<tGuiNoArg>(getParent)(gui);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-    if (!manager)
-        return nullptr;
-    void** managerVtable = nullptr;
-    __try {
-        managerVtable = *reinterpret_cast<void***>(manager);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-    if (!managerVtable)
-        return nullptr;
-    const uintptr_t create = reinterpret_cast<uintptr_t>(managerVtable[0x2C / 4]);
-    if (!IsExecutable(reinterpret_cast<void*>(create))) {
-        UILog("create '%s': manager create slot is not code", name);
+    if (!registryVtable || !IsExecutable(registryVtable[1])) {
+        UILog("create '%s': registry slot 1 is not code", name);
         return nullptr;
     }
     EngineString string;
     InitEngineString(&string, name);
+    __try {
+        reinterpret_cast<tGuiOne>(registryVtable[1])(registry, nullptr, &string);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        FreeEngineString(&string);
+        UILog("create '%s': registry lookup faulted", name);
+        return nullptr;
+    }
+    void** table = nullptr;
+    __try {
+        table = *reinterpret_cast<void***>(context);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        FreeEngineString(&string);
+        return nullptr;
+    }
+    if (!table || table[11] != Base() + 0x5A38F0) {
+        UILog("create '%s': factory slot 11 is not the CEU3Gui factory", name);
+        FreeEngineString(&string);
+        return nullptr;
+    }
+    typedef void* (__fastcall* tMake)(void*, void*, const void*, uintptr_t);
     void* window = nullptr;
     __try {
-        window = reinterpret_cast<tGuiCreateWindow>(create)(manager, &string, parent);
+        window = reinterpret_cast<tMake>(table[11])(context, nullptr, &string, 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         window = nullptr;
     }
     FreeEngineString(&string);
-    UILog("create '%s': manager=%08X parent=%08X window=%08X", name,
-          static_cast<unsigned>(reinterpret_cast<uintptr_t>(manager)),
-          static_cast<unsigned>(reinterpret_cast<uintptr_t>(parent)),
+    if (window && *reinterpret_cast<void**>(window) != Base() + 0xA3C0D8) {
+        UILog("create '%s': unexpected window class %08X",
+              name, static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                        *reinterpret_cast<void**>(window))));
+        return nullptr;
+    }
+    if (window)
+        ShowWindowNative(window, false);
+    UILog("create '%s': context=%08X window=%08X", name,
+          static_cast<unsigned>(reinterpret_cast<uintptr_t>(context)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)));
     return window;
 }
@@ -624,7 +601,7 @@ void OpenCongress() {
     if (g_congressOpen)
         return;
     const bool text = SetText(g_congressWindow, "comic_status", "Hotkey: Ctrl+Alt+G");
-    const bool shown = SetFixedWindowVisible(g_congressWindow, true);
+    const bool shown = ShowWindowNative(g_congressWindow, true);
     UILog("open: text=%d show=%d", text ? 1 : 0, shown ? 1 : 0);
     if (shown) {
         g_congressOpen = true;
@@ -635,7 +612,7 @@ void OpenCongress() {
 }
 
 void CloseCongress() {
-    if (g_congressWindow && SetFixedWindowVisible(g_congressWindow, false)) {
+    if (g_congressWindow && ShowWindowNative(g_congressWindow, false)) {
         g_congressOpen = false;
         UILog("congress closed");
     }
@@ -670,7 +647,7 @@ void ApplyVisibility() {
     g_visibilityKnown = true;
     g_lastGerman = german;
     if (g_tab)
-        SetFixedWindowVisible(g_tab, german);
+        ShowWindowNative(g_tab, german);
     if (!german)
         CloseCongress();
     if (changed)
@@ -713,6 +690,10 @@ void SetupTopbar(void* topbar) {
         g_openButton = FindControl(g_tab, 0x34, RVA_FIND_BUTTON, "comic_open");
     if (g_congressWindow)
         g_closeButton = FindControl(g_congressWindow, 0x34, RVA_FIND_BUTTON, "comic_close");
+    if (g_congressWindow) {
+        void* mapIcon = FindControl(g_congressWindow, 0x44, RVA_FIND_ICON, "comic_map");
+        ComicMapSetIcon(mapIcon);
+    }
 
     UILog("topbar=%08X window=%08X tab=%08X open=%08X congress=%08X close=%08X",
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbar)),
@@ -725,11 +706,11 @@ void SetupTopbar(void* topbar) {
     if (!g_congressWindow)
         UILog("comic_congress not created: is interface/Comic_dll.gui installed and loaded?");
     if (g_tab) {
-        const bool hidden = SetFixedWindowVisible(g_tab, false);
+        const bool hidden = ShowWindowNative(g_tab, false);
         UILog("comic_tab initial hide=%d", hidden ? 1 : 0);
     }
     if (g_congressWindow) {
-        const bool hidden = SetFixedWindowVisible(g_congressWindow, false);
+        const bool hidden = ShowWindowNative(g_congressWindow, false);
         UILog("congress initial hide=%d", hidden ? 1 : 0);
     }
     if (g_openButton)
@@ -885,6 +866,24 @@ bool PatchVtableSlot(uint32_t rvaSlot, void* replacement, void** previous, const
 }
 
 } // namespace
+
+bool ComicIsGermanCountry(void* country) {
+    if (!country)
+        return false;
+    if (g_germanCultureCount == 0)
+        return true; // unresolved/disabled: keep the map coloured
+    void* culture = nullptr;
+    __try {
+        culture = *reinterpret_cast<void**>(
+            static_cast<char*>(country) + OFF_COUNTRY_PRIMARY_CULTURE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    for (int i = 0; i < g_germanCultureCount; ++i)
+        if (g_germanCultures[i] == culture)
+            return true;
+    return false;
+}
 
 bool ComicUiInstall(const V2ModAPI* api, const std::vector<std::string>& germanCultures,
                     int buttonX, int buttonY) {

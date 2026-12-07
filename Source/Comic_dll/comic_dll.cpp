@@ -16,6 +16,7 @@
 #include "V2ModAPI.h"
 #include "comic_config.h"
 #include "comic_log.h"
+#include "comic_map.h"
 #include "comic_ui.h"
 
 #define COMIC_DLL_VERSION "0.2.0"
@@ -125,6 +126,8 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     const bool ui = ComicUiInstall(g_api, g_config.germanCultures, g_config.buttonX,
                                    g_config.buttonY);
     ComicLog("UI hooks: %s", ui ? "installed" : "failed");
+    const bool map = !g_ownDir.empty() && ComicMapInstall(g_api, g_ownDir.c_str());
+    ComicLog("live map: %s", map ? "installed" : "disabled");
     ComicLog("skeleton loaded; congress window is bound when the topbar is built");
     return 1;
 }
