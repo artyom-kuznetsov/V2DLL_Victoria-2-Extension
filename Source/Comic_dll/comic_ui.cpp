@@ -92,6 +92,8 @@ void* g_openButton = nullptr;
 void* g_directButton = nullptr;
 void* g_congressWindow = nullptr;
 void* g_closeButton = nullptr;
+bool g_tabHosted = false;
+bool g_congressHosted = false;
 bool g_openBound = false;
 bool g_closeBound = false;
 bool g_directBound = false;
@@ -620,7 +622,7 @@ void OpenCongress() {
     if (g_congressOpen)
         return;
     const bool text = SetText(g_congressWindow, "comic_status", "Hotkey: Ctrl+Alt+G");
-    const bool promoted = PromoteWindow(g_congressWindow);
+    const bool promoted = g_congressHosted ? true : PromoteWindow(g_congressWindow);
     const bool shown = ShowWindowNative(g_congressWindow, true);
     UILog("open: promote=%d show=%d", promoted ? 1 : 0, shown ? 1 : 0);
     UILog("open: text=%d show=%d", text ? 1 : 0, shown ? 1 : 0);
@@ -669,7 +671,7 @@ void ApplyVisibility() {
     g_lastGerman = german;
     if (g_tab) {
         if (german) {
-            if (!WindowVisible(g_tab))
+            if (!g_tabHosted && !WindowVisible(g_tab))
                 PromoteWindow(g_tab);
             ShowWindowNative(g_tab, true);
         } else {
@@ -692,9 +694,11 @@ void SetupTopbar(void* topbar) {
     g_topbar = topbar;
     g_topbarWindow = nullptr;
     g_tab = nullptr;
+    g_tabHosted = false;
     g_openButton = nullptr;
     g_directButton = nullptr;
     g_congressWindow = nullptr;
+    g_congressHosted = false;
     g_closeButton = nullptr;
     g_openBound = false;
     g_closeBound = false;
@@ -723,6 +727,8 @@ void SetupTopbar(void* topbar) {
         ? FindControl(window, 0x6C, RVA_FIND_WINDOW, "comic_congress") : nullptr;
     g_tab = topbarTab ? topbarTab : CreateComicWindow("comic_tab");
     g_congressWindow = topbarCongress ? topbarCongress : CreateComicWindow("comic_congress");
+    g_tabHosted = topbarTab != nullptr;
+    g_congressHosted = topbarCongress != nullptr;
     UILog("interface host: topbar tab=%08X congress=%08X",
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbarTab)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbarCongress)));
@@ -773,10 +779,14 @@ bool ControlScreen(void* control, bool windowRoot, int* outX, int* outY) {
         return false;
     void* renderer = nullptr;
     uintptr_t inner = 0;
-    void* rootWindow = windowRoot ? control : g_congressWindow;
+    // Windows injected into topbar.gui are children of the topbar window and
+    // share its renderer; standalone roots carry their own at +0x90.
+    void* rendererRoot = windowRoot
+        ? (g_tabHosted ? g_topbarWindow : g_tab)
+        : (g_congressHosted ? g_topbarWindow : g_congressWindow);
     __try {
-        renderer = rootWindow
-            ? *reinterpret_cast<void**>(static_cast<char*>(rootWindow) + 0x90)
+        renderer = rendererRoot
+            ? *reinterpret_cast<void**>(static_cast<char*>(rendererRoot) + 0x90)
             : nullptr;
         inner = windowRoot
             ? *reinterpret_cast<uintptr_t*>(static_cast<char*>(control) + 0x494)

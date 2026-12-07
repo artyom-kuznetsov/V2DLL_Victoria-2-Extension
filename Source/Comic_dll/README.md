@@ -2,10 +2,11 @@
 
 Standalone CreatineCore submod DLL for the German Confederation congress.
 
-Status: **loadable skeleton**. It validates the `V2ModAPI`, reads
-`Comic_dll.ini` next to the DLL, and logs its configuration. The round
-button and the congress window are not bound yet. The vote logic and the
-configuration parser are implemented and covered by host tests.
+Status: **working UI prototype**. It validates the `V2ModAPI`, reads
+`Comic_dll.ini` next to the DLL, hosts the round button and the congress
+window inside `topbar.gui`, shows a live political map, and keeps its own
+`comic_log.txt`. The vote logic and the configuration parser are implemented
+and covered by host tests.
 
 ## Build
 
@@ -91,10 +92,11 @@ python3 tools/install.py --mod "The Siege of La Rochelle"
 
 The installer:
 
-- copies `Comic_dll.gfx` and the `.tga` files into the mod;
+- copies `Comic_dll.gfx`, the `.tga` files and `comic_map_ids.bin` into the mod;
+- copies the base `interface/topbar.gui` into the mod when the mod has none;
 - inserts the fragment at the end of the `topbar` window in
   `interface/topbar.gui`;
-- backs up the original as `topbar.gui.comic_backup`;
+- backs up an existing topbar as `topbar.gui.comic_backup`;
 - replaces its own previous block on later runs (idempotent).
 
 The fragment is not a standalone window. The engine only creates windows
@@ -102,9 +104,8 @@ that a native window builds, so the button and the congress window are
 children of `topbar`. Without the DLL, the window stays off-screen and the
 button is inert.
 
-The current map asset is a static 1836 political map generated from
-`map/provinces.bmp`, `map/definition.csv`, and `history/provinces`. It
-includes Austria and Bohemia. Live province recolouring is a later task.
+`comic_map_ids.bin` is generated from `map/provinces.bmp`. The congress icon
+is transparent; the DLL paints the whole panel from the live province data.
 
 ## Configuration
 
@@ -158,21 +159,20 @@ inside the native ordered GUI pass. The texture is rebuilt at most every
 - German controller -> that country's tag colour;
 - non-German controller -> neutral land (the province stops looking German);
 - province border -> dark line;
-- sea/padding -> transparent, the static parchment/sea shows through.
+- sea -> pale blue; padding outside the map content -> parchment.
 
 The overlay is drawn after the map icon. The ordered-entity callback receives
 the icon's entity at `CIcon+0x94`, not the CIcon control itself; compare that
 entity and use it as the owner-chain start. This makes the overlay follow a
-dragged window. The ordered-entity hook is at
-`0x599F22` (resume `0x599F29`) and the static TGA remains the background.
+dragged window. The ordered-entity hook is at `0x599F22` (resume `0x599F29`).
 
-The standalone windows are created from `interface/Comic_dll.gui` through the
-CEU3Gui factory (`context+0x34` registry, vtable slot 11 = `0x5A38F0`). The
-factory context is tried on the topbar window, the topbar object, the active
-idler (`world+0xB24`) and the app object. If none yields the `0xA08A44`
-context, `install.py` also injects a topbar fallback block and the DLL prefers
-it, so the button is always visible; the standalone `.gui` stays for the
-factory path. The installer prints both paths.
+The button and the congress are **topbar-hosted**: `install.py` injects the
+fragment into `interface/topbar.gui`, so the game creates `comic_tab` and
+`comic_congress` as part of the topbar and the DLL finds them by name. This is
+the primary path and the one that keeps the button visible. `Comic_dll.gui`
+stays installed only as a fallback: if the topbar block is missing, the DLL
+tries the CEU3Gui factory (`context+0x34` registry, vtable slot 11 =
+`0x5A38F0`) and positions the standalone roots itself.
 
 
 ## Button interaction
@@ -182,3 +182,5 @@ any click used to invoke Close. The DLL no longer subscribes the native
 observers; it polls only the visual round-button rect (the `comic_tab` window)
 and the close-X rect. Other interface buttons do nothing. The tab rect uses
 the window inner at `+0x494`; the close control uses the entity at `+0x94`.
+For topbar-hosted windows the screen rect walks from the topbar renderer
+(`topbar window+0x90`); standalone fallbacks use their own renderer.

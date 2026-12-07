@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Install Comic_dll's standalone GUI and assets.
+"""Install Comic_dll's GUI, assets and topbar block.
 
-The interface no longer lives inside topbar.gui: `Comic_dll.gui` is a
-standalone file that the DLL creates by window name. Any previous
-COMIC_DLL block is removed from the existing topbar files, with a backup.
+The button and the congress are injected into the mod's `interface/topbar.gui`
+as `comic_tab`/`comic_congress` windows, so the game creates them as part of
+the topbar. `Comic_dll.gui` stays installed as a standalone fallback for the
+DLL. Any previous COMIC_DLL block is replaced, with a backup of the topbar.
 """
 import argparse
 import re
@@ -131,21 +132,28 @@ def main():
             raise SystemExit(f"DLL not found: {dll}")
         actions.append((dll, game / "z_CreatineCore" / "dll_Submods" / "Comic_dll.dll"))
 
-    # The interface is standalone. Delete the mod's own topbar.gui copies so
-    # the game falls back to the base topbar and the DLL creates the windows.
-    remove_paths = [
-        target / "topbar.gui",
-        target / "topbar.gui.comic_backup",
-        target / "interface" / "topbar.gui",
-        target / "interface" / "topbar.gui.comic_backup",
-        target / "gfx" / "interface" / "comic_map_germany.tga",
-    ]
-    remove_paths = [p for p in remove_paths if p.exists()]
+    fragment = read(MOD_FILES / "interface" / "Comic_dll.gui.fragment")
+    host = target / "interface" / "topbar.gui"
+    if host.exists():
+        topbar_source = host
+        create_host = False
+    else:
+        topbar_source = game / "interface" / "topbar.gui"
+        create_host = True
+        if not topbar_source.exists():
+            raise SystemExit(f"topbar.gui not found in {game / 'interface'}")
+
+    topbar_text = inject_block(read(topbar_source), fragment)
+    stale_map = target / "gfx" / "interface" / "comic_map_germany.tga"
 
     print(f"game:   {game}")
     print(f"target: {target}")
-    for path in remove_paths:
-        print(f"delete: {path}")
+    if create_host:
+        print(f"topbar: {host} (created from {topbar_source})")
+    else:
+        print(f"topbar: {host} (injected COMIC_DLL block)")
+    if stale_map.exists():
+        print(f"delete: {stale_map} (static map is unused)")
     for source, destination in actions:
         print(f"copy:   {source} -> {destination}")
 
@@ -153,16 +161,27 @@ def main():
         print("dry run: nothing written")
         return 0
 
-    for path in remove_paths:
+    if host.exists() and read(host) == topbar_text:
+        print(f"topbar: {host} already up to date")
+    else:
+        host.parent.mkdir(parents=True, exist_ok=True)
+        if host.exists():
+            backup = host.with_suffix(host.suffix + ".comic_backup")
+            if not backup.exists():
+                shutil.copy2(host, backup)
+                print(f"backup: {backup}")
+        write(host, topbar_text)
+        print(f"written: {host}")
+    if stale_map.exists():
         try:
-            path.unlink()
-            print(f"deleted: {path}")
+            stale_map.unlink()
+            print(f"deleted: {stale_map}")
         except OSError as error:
-            print(f"delete failed: {path}: {error}")
+            print(f"delete failed: {stale_map}: {error}")
     for source, destination in actions:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
-    print("installed. The standalone Comic_dll.gui is ready; restart the game.")
+    print("installed. The topbar hosts the button; restart the game.")
     return 0
 
 
