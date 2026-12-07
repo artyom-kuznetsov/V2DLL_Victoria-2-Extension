@@ -28,13 +28,8 @@ guiTypes = {
 		fullScreen = no
 		orientation = "UPPER_LEFT"
 
-		# Background: a button to swallow clicks over the map, with the same
-		# art as an icon above it so the button hover does not tint the window.
-		guiButtonType = {
-			name = "comic_bg"
-			quadTextureSprite = "GFX_comic_window"
-			position = { x = 0 y = 0 }
-		}
+		# Background: an icon only. A button here would swallow every click on
+		# the window, so the congress could not be dragged.
 		iconType = {
 			name = "comic_bg_icon"
 			spriteType = "GFX_comic_window"

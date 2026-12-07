@@ -98,7 +98,6 @@ bool g_openBound = false;
 bool g_closeBound = false;
 bool g_directBound = false;
 bool g_hotkeyDown = false;
-bool g_mouseDown = false;
 int g_buttonX = 8;
 int g_buttonY = 140;
 bool g_frameLogged = false;
@@ -593,22 +592,29 @@ bool Subscribe(void* button, Glue* glue, void* handler, const char* name) {
 
 void OnOpenClicked();
 void OnCloseClicked();
-bool WindowScreenOrigin(void* window, int* outX, int* outY);
 
 __declspec(naked) void OpenThunk() {
     __asm {
+        push ebp
+        mov ebp, esp
         pushad
         call OnOpenClicked
         popad
+        mov esp, ebp
+        pop ebp
         ret
     }
 }
 
 __declspec(naked) void CloseThunk() {
     __asm {
+        push ebp
+        mov ebp, esp
         pushad
         call OnCloseClicked
         popad
+        mov esp, ebp
+        pop ebp
         ret
     }
 }
@@ -768,98 +774,18 @@ void SetupTopbar(void* topbar) {
         const bool hidden = ShowWindowNative(g_congressWindow, false);
         UILog("congress initial hide=%d", hidden ? 1 : 0);
     }
-    // No native observers for these controls: their observer is shared with
-    // other topbar buttons, so any interface click invoked Close. The mouse
-    // poll below is scoped to the tab and the close X only.
-    int originX = 0, originY = 0;
-    const bool originOk = WindowScreenOrigin(g_topbarWindow, &originX, &originY);
-    UILog("topbar screen origin %d,%d (chain %s); round button at %d,%d",
-          originX, originY, originOk ? "ok" : "unavailable", g_buttonX, g_buttonY);
+    // Native click observers, bound the same way V2TechButton binds the
+    // topbar player buttons: the button's Observable (+0x54) gets a clone of
+    // the topbar's CButtonObserverGlue whose handler (+8) is our thunk.
+    if (g_openButton)
+        g_openBound = Subscribe(g_openButton, &g_openGlue, reinterpret_cast<void*>(&OpenThunk),
+                                "comic_open");
+    if (g_closeButton)
+        g_closeBound = Subscribe(g_closeButton, &g_closeGlue,
+                                 reinterpret_cast<void*>(&CloseThunk), "comic_close");
+    UILog("observers: open=%d close=%d", g_openBound ? 1 : 0, g_closeBound ? 1 : 0);
     ResolveCultures();
     ApplyVisibility();
-}
-
-// Screen origin of a root-level window (the topbar). Uses the TGCX root path:
-// inner at +0x494, renderer at +0x90, and the owner chain summed up to the
-// scene (renderer+0x6B9E0). The round button is positioned relative to the
-// topbar in topbar.gui, so its screen rect is this origin plus button_x/y.
-bool WindowScreenOrigin(void* window, int* outX, int* outY) {
-    if (!window || !outX || !outY)
-        return false;
-    uintptr_t renderer = 0;
-    uintptr_t inner = 0;
-    __try {
-        renderer = *reinterpret_cast<uintptr_t*>(static_cast<char*>(window) + 0x90);
-        inner = *reinterpret_cast<uintptr_t*>(static_cast<char*>(window) + 0x494);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    if (!renderer || !inner)
-        return false;
-    const uintptr_t scene = renderer + 0x6B9E0;
-    float sx = 0.0f, sy = 0.0f;
-    for (int level = 0; level < 8; ++level) {
-        __try {
-            sx += *reinterpret_cast<float*>(inner + 0x84);
-            sy -= *reinterpret_cast<float*>(inner + 0x88);
-            const uintptr_t owner = *reinterpret_cast<uintptr_t*>(inner + 0xE4);
-            if (owner == scene) {
-                *outX = static_cast<int>(sx);
-                *outY = static_cast<int>(sy);
-                return true;
-            }
-            if (!owner)
-                return false;
-            inner = owner;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
-    }
-    return false;
-}
-
-bool ControlScreen(void* control, bool windowRoot, int* outX, int* outY) {
-    if (!control || !g_topbarWindow || !outX || !outY)
-        return false;
-    void* renderer = nullptr;
-    uintptr_t inner = 0;
-    // Windows injected into topbar.gui are children of the topbar window and
-    // share its renderer; standalone roots carry their own at +0x90.
-    void* rendererRoot = windowRoot
-        ? (g_tabHosted ? g_topbarWindow : g_tab)
-        : (g_congressHosted ? g_topbarWindow : g_congressWindow);
-    __try {
-        renderer = rendererRoot
-            ? *reinterpret_cast<void**>(static_cast<char*>(rendererRoot) + 0x90)
-            : nullptr;
-        inner = windowRoot
-            ? *reinterpret_cast<uintptr_t*>(static_cast<char*>(control) + 0x494)
-            : *reinterpret_cast<uintptr_t*>(static_cast<char*>(control) + 0x94);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    if (!renderer || !inner)
-        return false;
-    const uintptr_t scene = reinterpret_cast<uintptr_t>(renderer) + 0x6B9E0;
-    float sx = 0.0f, sy = 0.0f;
-    for (int level = 0; level < 8; ++level) {
-        __try {
-            sx += *reinterpret_cast<float*>(inner + 0x84);
-            sy -= *reinterpret_cast<float*>(inner + 0x88);
-            const uintptr_t owner = *reinterpret_cast<uintptr_t*>(inner + 0xE4);
-            if (owner == scene) {
-                *outX = static_cast<int>(sx);
-                *outY = static_cast<int>(sy);
-                return true;
-            }
-            if (!owner)
-                return false;
-            inner = owner;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
-    }
-    return false;
 }
 
 void OnComicFrame() {
@@ -886,50 +812,6 @@ void OnComicFrame() {
         }
         g_hotkeyDown = down;
 
-        // Mouse poll scoped to the round button and the close X only. The
-        // native button observer is shared with other topbar controls and
-        // used to close the window from any interface click.
-        const bool mouse = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        if (mouse && !g_mouseDown) {
-            POINT point = {};
-            if (GetCursorPos(&point)) {
-                HWND window = GetForegroundWindow();
-                DWORD process = 0;
-                if (window)
-                    GetWindowThreadProcessId(window, &process);
-                if (window && process == GetCurrentProcessId() &&
-                    ScreenToClient(window, &point)) {
-                    // Topbar origin + the .gui position of the round button.
-                    // When the chain is unavailable, the topbar is assumed to
-                    // sit at the screen origin, as in the stock layout.
-                    int originX = 0, originY = 0;
-                    if (!WindowScreenOrigin(g_topbarWindow, &originX, &originY)) {
-                        originX = 0;
-                        originY = 0;
-                    }
-                    const int tabX = originX + g_buttonX;
-                    const int tabY = originY + g_buttonY;
-                    const bool haveTab = g_tab != nullptr;
-                    UILog("left click at %ld,%ld (round button %d,%d origin %d,%d)",
-                          point.x, point.y, tabX, tabY, originX, originY);
-                    if (g_lastGerman && haveTab &&
-                        point.x >= tabX && point.x < tabX + 48 &&
-                        point.y >= tabY && point.y < tabY + 48) {
-                        UILog("round button click");
-                        ToggleCongress();
-                    } else if (g_congressOpen && g_closeButton) {
-                        int closeX = 0, closeY = 0;
-                        if (ControlScreen(g_closeButton, false, &closeX, &closeY) &&
-                            point.x >= closeX && point.x < closeX + 24 &&
-                            point.y >= closeY && point.y < closeY + 24) {
-                            UILog("close X click");
-                            CloseCongress();
-                        }
-                    }
-                }
-            }
-        }
-        g_mouseDown = mouse;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static bool faultLogged = false;
         if (!faultLogged) {
