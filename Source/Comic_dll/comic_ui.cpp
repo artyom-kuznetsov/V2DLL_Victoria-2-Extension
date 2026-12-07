@@ -620,7 +620,9 @@ void OpenCongress() {
     if (g_congressOpen)
         return;
     const bool text = SetText(g_congressWindow, "comic_status", "Hotkey: Ctrl+Alt+G");
+    const bool promoted = PromoteWindow(g_congressWindow);
     const bool shown = ShowWindowNative(g_congressWindow, true);
+    UILog("open: promote=%d show=%d", promoted ? 1 : 0, shown ? 1 : 0);
     UILog("open: text=%d show=%d", text ? 1 : 0, shown ? 1 : 0);
     if (shown) {
         g_congressOpen = true;
@@ -665,12 +667,21 @@ void ApplyVisibility() {
     lastApply = now;
     g_visibilityKnown = true;
     g_lastGerman = german;
-    if (g_tab)
-        ShowWindowNative(g_tab, german);
-    if (!german)
-        CloseCongress();
-    else if (g_congressWindow && !g_congressOpen)
+    if (g_tab) {
+        if (german) {
+            if (!WindowVisible(g_tab))
+                PromoteWindow(g_tab);
+            ShowWindowNative(g_tab, true);
+        } else {
+            ShowWindowNative(g_tab, false);
+        }
+    }
+    if (!german) {
+        if (g_congressOpen)
+            CloseCongress();
+    } else if (g_congressWindow && !g_congressOpen) {
         ShowWindowNative(g_congressWindow, false);
+    }
     if (changed)
         UILog("button visible=%d", german ? 1 : 0);
 }
@@ -715,6 +726,14 @@ void SetupTopbar(void* topbar) {
     UILog("interface host: topbar tab=%08X congress=%08X",
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbarTab)),
           static_cast<unsigned>(reinterpret_cast<uintptr_t>(topbarCongress)));
+    if (!topbarTab && g_tab) {
+        const bool placed = SetWindowPosition(g_tab, g_buttonX, g_buttonY);
+        UILog("comic_tab placed=%d at %d,%d", placed ? 1 : 0, g_buttonX, g_buttonY);
+    }
+    if (!topbarCongress && g_congressWindow) {
+        const bool placed = SetWindowPosition(g_congressWindow, 340, 100);
+        UILog("comic_congress placed=%d at 340,100", placed ? 1 : 0);
+    }
     if (g_tab)
         g_openButton = FindControl(g_tab, 0x34, RVA_FIND_BUTTON, "comic_open");
     if (g_congressWindow)
@@ -754,8 +773,11 @@ bool ControlScreen(void* control, bool windowRoot, int* outX, int* outY) {
         return false;
     void* renderer = nullptr;
     uintptr_t inner = 0;
+    void* rootWindow = windowRoot ? control : g_congressWindow;
     __try {
-        renderer = *reinterpret_cast<void**>(static_cast<char*>(g_topbarWindow) + 0x90);
+        renderer = rootWindow
+            ? *reinterpret_cast<void**>(static_cast<char*>(rootWindow) + 0x90)
+            : nullptr;
         inner = windowRoot
             ? *reinterpret_cast<uintptr_t*>(static_cast<char*>(control) + 0x494)
             : *reinterpret_cast<uintptr_t*>(static_cast<char*>(control) + 0x94);
