@@ -317,9 +317,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     PREVIEW.mkdir(parents=True, exist_ok=True)
 
-    mapping, ids, content = make_map(game)
-    mapping.save(OUT / "comic_map_germany.tga")
-    mapping.save(PREVIEW / "comic_map_germany_preview.png")
+    _mapping, ids, content = make_map(game)
     placeholder = Image.new("RGBA", (250, 230), (0, 0, 0, 0))
     placeholder.save(OUT / "comic_map_placeholder.tga")
     data = bytearray(250 * 230 * 2)
