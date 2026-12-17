@@ -1,3 +1,7 @@
+### Settings files
+`creatinecore_settings.ini` belongs to the loader (`creatinecore.dll`): `LOAD_DLL_FROM_MOD_FOLDER`, `LOCAL_MOD_CONFIG` and logging.
+`patch.ini` belongs to the built-in patches/extensions (`patch.dll`) and is created with the defaults on first launch.
+`LOCAL_MOD_CONFIG` is a `patch.ini` key: with `LOCAL_MOD_CONFIG=1`, copying `patch.ini` into the active mod folder overrides it for that mod. `creatinecore_settings.ini` is global loader configuration only.
 
 ### dll_Submods
 Every `*.dll` in `z_CreatineCore\dll_Submods\` is loaded at startup (alphabetical order, after all built-in patches), whichever mod is running.
@@ -31,6 +35,8 @@ If there are units with support stat in reserve during battle, they will be prio
 If enabled, units from second row will be able to damage enemy's second row units, 20% redirected from damage to the first row (made by balticšprott).
 #### 11. ARMY_FIX_SATELLITE_COMMAND
 The "Command army" button on a satellite is always available (vanilla: only while you fight a war together), and the command over the satellite's armies is kept after peace is made (made by balticšprott).
+#### 12. cleanup_armies_of_landless_countries
+Lives in `v2dll_country_daily_optimizer.ini` (see Stability and Performance). After the daily economy tick, destroys the armies of all registered countries that have no provinces (using the game's native army destructor). Meant to remove "ghost armies" left after annexation. It can also delete legitimate forces of landless countries. Off by default.
   
 ### Economic
 #### 1. TRADE_PRICE_DELTA_PERCENTUAL 
@@ -140,9 +146,8 @@ This does not calculate for money pops have, thus needs still do not reflect rea
 #### 19. PRODUCTION_STATE_RGO_ICONS
 Adds present RGO icons next to state name in production tab. Requires modification of `country_production.gui` file in order to work.
 Check `interface/Industry Tab Icons.gui.disabled` for instructions.
-  
 #### 20. FACTORY_LACK_ICON_DEBOUNCE_MS
-In the production tab the red backing of a factory's input goods icon (lack of the goods) is shown only if the lack lasts at least this many milliseconds (0 = vanilla). Fixes a one-frame flash of red icons on all factories that appeared on some days, when the window was drawn between the production and the purchase steps of the daily tick. Only the look changes.
+Stops factory input goods from flashing red (as if there is a shortage) during a day-tick if there is no actual shortage (made by balticšprott).
 
 ### Miscellaneous
 #### 1. PATCH_REMOVE_CONSCIOUSNESS_PLURALITY_GROWTH 
@@ -291,17 +296,139 @@ Adds optional recruitment restrictions to land unit definitions in `common/units
 These custom rules do not change the vanilla `primary_culture = yes` behavior, 
 which allows both primary and accepted cultures.  
 
-Localization keys: `PRIMARY_CULTURE_ONLY_RECRUITMENT`, `ACCEPTED_CULTURE_ONLY_RECRUITMENT`, `COLONIAL_ONLY_RECRUITMENT`, `NON_COLONIAL_ONLY_RECRUITMENT` (already added to `creatinecore.csv`).
+Localization keys: `PRIMARY_CULTURE_ONLY_RECRUITMENT`, `ACCEPTED_CULTURE_ONLY_RECRUITMENT`, `COLONIAL_ONLY_RECRUITMENT`, `NON_COLONIAL_ONLY_RECRUITMENT` (already added to `creatinecore.csv`) (made by COUNTRY_ADJ).
 #### 9. FIX_PROVINCE_FLAGS
 With this patch, `has_province_flag = x`, `set_province_flag = x` and `clr_province_flag = x` work, similarly to other paradox games (made by balticšprott).
   
+#### 10. NEW_COUNTRY_SCOPE_CONDITIONS
+Adds the country-scope triggers `country_religion = <religion>` and `unit_enabled = <unit_type>` for event triggers and decision `potential` / `allow` blocks.
+
+`country_religion` checks the country's state religion. `unit_enabled` checks whether the country has activated the named unit. It reflects whether the country can build that unit in principle: a shortage of eligible POPs or a brigade-limit restriction does not make the trigger false.
+
+`NEW_COUNTRY_SCOPE_CONDITIONS=1` enables both triggers. Tooltip localization uses `CC_COUNTRY_RELIGION_IS`, `CC_COUNTRY_RELIGION_IS_NOT`, `UNIT_ENABLED_IS`, and `UNIT_ENABLED_NOT` (made by COUNTRY_ADJ).
+#### 11. NEW_POP_MODIFIERS
+Adds twelve POP militancy and consciousness effects, enabled with `NEW_POP_MODIFIERS=1`.
+
+Province modifier effects apply only inside the province and only to the matching POP cultures:
+- `prov_non_accepted_mil_modifier` / `prov_non_accepted_con_modifier` — non-accepted cultures.
+- `prov_primary_mil_modifier` / `prov_primary_con_modifier` — the country's primary culture.
+- `prov_accepted_mil_modifier` / `prov_accepted_con_modifier` — accepted cultures.
+
+Country modifier effects apply across the country, filtered to the relevant POP group:
+- `primary_pop_militancy_modifier` / `primary_pop_consciousness_modifier` — primary culture.
+- `accepted_pop_militancy_modifier` / `accepted_pop_consciousness_modifier` — accepted cultures.
+- `colonial_pop_militancy_modifier` / `colonial_pop_consciousness_modifier` — POPs in colonial provinces.
+
+The country effects are also supported in technology and invention effects (made by COUNTRY_ADJ).
+
+#### 12. CHANGE_COLOR_CONSOLE
+Enables the `change_color TAG R G B` console command. `TAG` is a country tag; each RGB component must be from 0 to 255. The selected color is saved with the game and is replaced when gameplay applies a native country color change. Set to `0` to disable command registration. (made by COUNTRY_ADJ)
+
+#### 13. ACTIVATE_DEACTIVATE_UNIT
+Adds the country effects `activate_unit = <unit_type>` and `deactivate_unit = <unit_type>` for events and decisions. The same effects are supported in technology and invention effects. Use the unit type identifier from `common/units`.
+
+The console commands `activate_unit <unit_type>` and `deactivate_unit <unit_type>` activate or deactivate that unit for the current country.
+
+Set `ACTIVATE_DEACTIVATE_UNIT=1` in `creatinecore_settings.ini` to enable the custom unit effects, unit technology/invention fixes, and unit console commands. The separate `ACTIVATE_INVENTION` setting controls `activate_invention`. With `0`, the game's vanilla `activate_unit` in technologies and inventions still works; custom `deactivate_unit` support and both console commands are disabled. `unit_enabled` is controlled independently by `NEW_COUNTRY_SCOPE_CONDITIONS`.
+
+Effect and tooltip localization keys include `ACTIVATE_UNIT_EFFECT`, `DEACTIVATE_UNIT_EFFECT`, and `UNIT_WILL_BE_DEACTIVATED_BY_SOURCE` (included in `creatinecore.csv`) (made by COUNTRY_ADJ)
+#### 14. CREATE_SUBSTATE
+Adds the country effect `create_substate = TAG`; the target country becomes an autonomous substate of the country executing the effect. Use the effect in event and decision effects.
+
+The console command `create_substate TAG1 TAG2` creates the same relation directly. `TAG1` is the overlord and `TAG2` is the country that becomes its substate.
+
+`CREATE_SUBSTATE=1` enables the effect and console command (default: `1`). Set it to `0` to disable both. The effect tooltip uses `CREATE_SUBSTATE_EFFECT` in `creatinecore.csv`.
+
+#### 15. JOIN_WAR_EFFECT
+Registers the country-scope `join_war` effect, which can add the current country to an ongoing war. Set `JOIN_WAR_EFFECT=1` to enable it (default: `1`); set it to `0` to leave the effect unregistered. The setting is read at game startup. See the project README under Script Extensions for effect syntax and selector behavior. (made by COUNTRY_ADJ)
+
+#### 16. ACTIVATE_INVENTION
+Enables the country-scope event and decision effects `activate_invention = <invention_id>` and `deactivate_invention = <invention_id>`. The first unlocks the specified invention; the second removes it and reverses its invention effects. Use an identifier defined in an `inventions/` script file.
+
+`ACTIVATE_INVENTION=1` enables both effects by default; set it to `0` to disable them. The setting is read at game startup and works independently of `ACTIVATE_DEACTIVATE_UNIT`. Tooltips use `ACTIVATE_INVENTION_EFFECT` and `DEACTIVATE_INVENTION_EFFECT` with the `$NAME$` token in `creatinecore.csv`. After deactivation, an invention whose `limit` is met returns to the normal discovery checks and can be unlocked again through its usual chance. (made by COUNTRY_ADJ)
+
+### Great Powers
+These options live in `v2dll_country_daily_optimizer.ini` (see Stability and Performance).
+#### 1. great_nations_count_override
+If non-zero (`1..32`), rewrites `GREAT_NATIONS_COUNT` in the active mod's `common/defines.lua` on startup. Creates a `defines.lua.v2dll.bak` backup the first time and requires a game restart. Above `8` it also installs a display limit, because vanilla `.gui` files only have 8 `country_gp*` / `sort_by_gp*` controls and the game crashes otherwise. Great powers 9+ stay active in the simulation but are not shown in the diplomacy and production windows. `0` = off.
+#### 2. keep_puppets_when_great_powers
+When a puppet is promoted to great power, it keeps its overlord instead of the native code destroying the satellite relation. Off by default. Check diplomacy, wars and save/load, since the game does not expect a great power with an overlord.
+#### 3. block_puppets_from_great_powers
+A country with an overlord can no longer become a great power (same exclusion the game uses for one-province countries). On by default. A puppet already marked as great power is demoted on the next economic lists rebuild. Takes priority over №2.
+
+### Puppets
+These options live in `v2dll_country_daily_optimizer.ini`, section `[Puppets]`. All of them are `0` (off, native behaviour) by default.
+#### 1. allow_puppet_justify
+Allows a puppet (satellite) to justify wargoals / casus belli by itself.
+#### 2. allow_justify_puppets
+Allows other countries to justify wargoals against a puppet.
+#### 3. allow_puppet_add_wargoal
+Allows a puppet to add wargoals to a war.
+#### 4. allow_puppet_declare
+Allows a puppet to declare wars by itself.
+#### 5. allow_declare_puppets
+Allows other countries to declare war on a puppet.
+#### 6. no_puppet_war_autocancel
+Wars involving a puppet are no longer cancelled automatically by the game.
+#### 7. allow_puppet_peace
+Allows a puppet to make peace by itself.
+#### 8. allow_peace_with_puppets
+Allows other countries to offer and sign peace with a puppet.
+#### 9. allow_puppet_occupations
+Allows occupation of a puppet's provinces (and by a puppet) during wars.
+#### 10. allow_puppet_ai_diplomacy
+Lets the AI run diplomacy for puppets instead of skipping them.
+
 ### Stability and Performance
 #### 1. PATCH_COMPRESS_FLAG_CACHE
 Compresses flag cache to reduce RAM usage (made by wyrm).
 #### 2. PATCH_PREFETCH_POPS, PATCH_CULL_DECISION_CHECKS, PATCH_CULL_CB_CHECKS, PATCH_PREFETCH_RELATIONS, PATCH_PREFETCH_AI_RELATIONS, PATCH_FAST_AI_QUEUE, PATCH_PARALLEL_DECISIONS, PATCH_PARALLEL_EVENTS
 Some of the performance patches made by wyrm. Should improve game speed, especially on heavy mods.
 #### ccore_performance_patch.dll
-Our own performance patch is now treated as a submod; go to `z_CreatineCore/dll_Submods/ccore_performance_patch.ini` for configuration (`ENABLE=0` there turns the whole module off)
+Our own performance patch is now treated as a submod; go to `z_CreatineCore/dll_Submods/ccore_performance_patch.ini` for configuration
+
+#### v2dll_country_daily_optimizer
+These options live in `v2dll_country_daily_optimizer.ini` inside the active mod folder, section `[CountryDailyOptimizer]`. Every patch checks the exact bytes of Victoria II 3.04 before installing; if anything does not match, it is not installed and the native behaviour stays. Always test on a copy of your save.
+#### Wars, ScriptExtensions and Events
+Add these settings to `v2dll_country_daily_optimizer.ini`:
+```ini
+[Wars]
+cancel_wars_with_missing_countries=1
+[ScriptExtensions]
+date_trigger=1
+guard_missing_modifiers=1
+[Events]
+fire_on_time=1
+```
+
+- `cancel_wars_with_missing_countries=1`: Before the daily war update, removes participants whose countries no longer exist from each side. If that leaves a side empty, the game's normal update cancels the war. This addresses wars stuck because an event targeted a non-existent or annexed country.
+- `date_trigger=1`: Adds `date = MM/DD/YYYY` support in script trigger blocks; it becomes true on that date and remains true afterward. For example, `date = 01/21/1837`.
+- `guard_missing_modifiers=1`: Guards tooltips for missing country/province modifier effects and `has_*_modifier` triggers. Missing modifier names display `INVALID MODIFIERS` instead of making the tooltip dereference a missing definition.
+- `fire_on_time=1`: Makes date-, year-, and month-dependent events eligible for scanning as soon as their time condition is reached, instead of waiting for the next monthly candidate rebuild. The full trigger is still checked before the event fires.
+
+All four are enabled by the values above. Their patches are guarded for Victoria II 3.04; if the expected game bytes do not match, the patch is skipped and native behavior remains.
+#### 3. skip_empty_country_daily_update
+Skips `Country_DailyUpdate` for countries that have no provinces. Can skip daily logic that landless or exiled countries still need. Off by default.
+#### 4. skip_empty_country_prepass
+Skips `Country_PrePass` for countries that have no provinces. Can change transfers or relation logic between countries. Off by default.
+#### 5. prefetch_country_relations
+Experimental cache prefetch for country relations and country pairs. Does not reduce iterations and may even be slower on some CPUs. Off by default (can also be enabled with the env variable `V2DLL_PREFETCH_RELATION_HOTSPOTS=1`).
+#### 6. optimize_ai_target_lookup
+Replaces the linked-list membership search in `AI_TargetScan` with a temporary 683-bit set, built once per call and per thread. If the list is invalid or longer than 4096 nodes, it falls back to the native search. Off by default.
+#### 7. prefetch_pop_reset_chain
+Prefetches the next pop and the cache lines written during the daily pop reset pass. Does not change any values. Off by default.
+#### 8. prefetch_pop_culture / prefetch_pop_religion
+Separate prefetch hints for the culture (`pop+0x6C`) and religion (`pop+0x70`) pointers of pops. Independent from each other and from №7. Off by default.
+#### 9. event_scan_interval_days
+`2` keeps the vanilla alternating event scan, `4` scans country and province events every four days, compensating the MTTH multipliers. Events without MTTH can be delayed up to two days and the RNG sequence changes. **In multiplayer everyone must use the same value.**
+#### 10. render_thread_core
+Temporarily pins the current thread to the chosen logical processor (`2` = second, `3` = third) while `Render_MapFrame` runs, then restores the affinity. `0` disables it. It does not make rendering parallel and may not help.
+#### 11. ai_thread_core
+Same as №10 but for `AI_FrameUpdate`. Does not create a new thread.
+#### 12. disable_map_3d_scene_render
+Skips the batch pass `FUN_00999BB0` inside `Render_MapFrame`. This is not real culling, and it can hide visible content.
+#### 13. disable_log
+Silences the plugin `.log` file (`v2dll_country_daily_optimizer.log`). The existing log stays untouched but gets no new lines.
   
 ### Diagnostics 
 #### 1. ENABLE_LOG 
@@ -320,4 +447,9 @@ Creates Windows memory dump on game crash (made by av213238).
 Caps state savings to fix repeating desyncs in MP (made by balticšprott).
 #### 7. MP_HOST_HUMAN_SYNC=1
 Should prevent one certain miscellanous desync issue. Not confirmed.
-  
+#### 8. V2DLL_PREFETCH_RELATION_HOTSPOTS=1
+Environment variable of `v2dll_country_daily_optimizer`, read when the plugin starts. Enables the relation prefetch (same as `prefetch_country_relations`).
+#### 9. V2DLL_PREFETCH_LIVING_COUNTRIES_ONLY=1
+Environment variable. Limits that prefetch to countries that have provinces.
+#### 10. V2DLL_PROFILE_COUNTRY_DAILY=1
+Environment variable. Logs timing windows of `Country_DailyUpdate`.

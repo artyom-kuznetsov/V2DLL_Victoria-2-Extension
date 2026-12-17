@@ -6,4 +6,7 @@
   <Project Path="V2/V2.vcxproj" Id="c4029d16-8e05-48e2-9a72-708a5fa913e7">
     <BuildType Solution="Debug|x86" Project="Release" />
   </Project>
+  <Project Path="../patch/patch.vcxproj" Id="8f3c2a14-6d7b-4e29-9b51-4c0f7e2a6d83">
+    <BuildType Solution="Debug|x86" Project="Release" />
+  </Project>
 </Solution>

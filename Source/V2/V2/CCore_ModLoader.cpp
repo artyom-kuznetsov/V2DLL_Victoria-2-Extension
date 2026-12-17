@@ -297,6 +297,10 @@ void LoadV2Submods()
             size_t len = strlen(fd.cFileName);
             if (len < 5 || _stricmp(fd.cFileName + len - 4, ".dll") != 0)
                 continue;
+            // The built-in patch module is loaded by creatinecore.dll itself
+            // (next to it, or from dll_Submods\ as a fallback); do not load it twice.
+            if (!_stricmp(fd.cFileName, "patch.dll") && GetModuleHandleA("patch.dll"))
+                continue;
             if (count >= V2MOD_MAX_PLUGINS)
             {
                 Log("ModLoader: dll_Submods has more than %d DLLs, the rest is skipped", V2MOD_MAX_PLUGINS);

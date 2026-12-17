@@ -10,7 +10,11 @@ https://discord.gg/kkypeQukWF
 
 ## How to install CreatineCore
 1. Put all the files from `CreatineCore_LATEST_INSTALL` folder into your game folder.
-2. Go to `z_CreatineCore` folder and tweak `creatinecore_dll_settings.ini` for your liking - every patch is optional (some of them have to be ran in tandem though).
+2. Go to `z_CreatineCore` folder: tweak `patch.ini` for the built-in patches/extensions and `creatinecore_settings.ini` for the loader (`LOAD_DLL_FROM_MOD_FOLDER`, `LOCAL_MOD_CONFIG`, logging). Every patch is optional (some of them have to be run in tandem though). With `LOCAL_MOD_CONFIG=1` in `patch.ini`, a `patch.ini` copied into a mod folder overrides the global patch settings for that mod. `creatinecore_settings.ini` is global loader configuration only.
+
+### patch.dll
+The built-in patches and script extensions live in `z_CreatineCore\patch.dll` and read their own `z_CreatineCore\patch.ini` (created with defaults on first launch); `creatinecore.dll` is only the loader (`LOAD_DLL_FROM_MOD_FOLDER`, mod/submod DLL loading and the plugin API) and reads its global `z_CreatineCore\creatinecore_settings.ini` (`LOAD_DLL_FROM_MOD_FOLDER`, `ENABLE_LOG`, `DEBUG_LOG`). Put both DLLs in `z_CreatineCore` (or `patch.dll` in `z_CreatineCore\dll_Submods\`). Removing or renaming `patch.dll` leaves the loader working without the built-in patches.
+Its Visual Studio project is separate from the V2 loader project: open `Source\V2\V2.slnx`, where `patch` is listed, or build `Source\patch\patch.vcxproj` (Release|Win32). The output is `Source\patch\Release\patch.dll`; building the V2 project also builds it through the project reference.
 
 ### dll_Submods
 Every `*.dll` in `z_CreatineCore\dll_Submods\` is loaded at startup (alphabetical order, after all built-in patches), whichever mod is running.
@@ -135,7 +139,7 @@ realistically this means you are allowed to only place the largest icon and othe
 Goods without the key, or with nothing found, keep their frame from the atlas. 
 The `icon` key is cut out of `goods.txt` before the game parses it, so the vanilla parser never sees it (made by balticšprott).
 #### 12. ENABLE_RESTART_GAME_BUTTON
-Button in "ESC" menu (`menubar.gui`) called `true_exit` will restart the game with the same modset (made by maxioten).
+Button in "ESC" menu (`menubar.gui`) called `true_exit` will restart the game with the same modset, including every selected mod and submod on the command line (made by maxioten).
 #### 13. FIX_BUDGET_TOTAL_INCOME_LABEL
 The "Total income" row of the budget window did not include tariff income. This patch fixes it (made by balticšprott).
 #### 14. PATCH_NEEDS_HONEST_UI
@@ -303,12 +307,18 @@ Adds optional recruitment restrictions to land unit definitions in `common/units
 These custom rules do not change the vanilla `primary_culture = yes` behavior, 
 which allows both primary and accepted cultures.  
 
-Localization keys: `PRIMARY_CULTURE_ONLY_RECRUITMENT`, `ACCEPTED_CULTURE_ONLY_RECRUITMENT`, `COLONIAL_ONLY_RECRUITMENT`, `NON_COLONIAL_ONLY_RECRUITMENT` (already added to `creatinecore.csv`).
+Localization keys: `PRIMARY_CULTURE_ONLY_RECRUITMENT`, `ACCEPTED_CULTURE_ONLY_RECRUITMENT`, `COLONIAL_ONLY_RECRUITMENT`, `NON_COLONIAL_ONLY_RECRUITMENT` (already added to `creatinecore.csv`).(made by COUNTRY_ADJ)
 #### 9. FIX_PROVINCE_FLAGS
 With this patch, `has_province_flag = x`, `set_province_flag = x` and `clr_province_flag = x` work, similarly to other paradox games (made by balticšprott).
   
-#### 10. NEW_POP_MODIFIERS
-Adds twelve POP militancy and consciousness effects, enabled together with `NEW_POP_MODIFIERS = 1` in `creatinecore_dll_settings.ini`.
+#### 10. NEW_COUNTRY_SCOPE_CONDITIONS
+Adds the country-scope triggers `country_religion = <religion>` and `unit_enabled = <unit_type>` for event triggers and decision `potential` / `allow` blocks.
+
+`country_religion` checks the country's state religion. `unit_enabled` checks whether the country has activated the named unit. It reflects whether the country can build that unit in principle: a shortage of eligible POPs or a brigade-limit restriction does not make the trigger false.
+
+`NEW_COUNTRY_SCOPE_CONDITIONS=1` enables both triggers. Tooltip localization uses `CC_COUNTRY_RELIGION_IS`, `CC_COUNTRY_RELIGION_IS_NOT`, `UNIT_ENABLED_IS`, and `UNIT_ENABLED_NOT` (made by COUNTRY_ADJ).
+#### 11. NEW_POP_MODIFIERS
+Adds twelve POP militancy and consciousness effects, enabled together with `NEW_POP_MODIFIERS = 1` in `patch.ini`.
 
 Province modifier effects apply only inside the province and only to the matching POP cultures:
 - `prov_non_accepted_mil_modifier` / `prov_non_accepted_con_modifier` — non-accepted cultures.
@@ -321,6 +331,48 @@ Country modifier effects apply across the country, filtered to the relevant POP 
 - `colonial_pop_militancy_modifier` / `colonial_pop_consciousness_modifier` — POPs in colonial provinces.
 
 The country effects are also supported in technology and invention effects (made by COUNTRY_ADJ).
+
+#### 12. CHANGE_COLOR_CONSOLE
+Adds the in-game console command `change_color TAG R G B` (RGB values 0–255). The chosen country color is stored in the save and remains in effect until gameplay changes the country color through its native rules. Set `CHANGE_COLOR_CONSOLE=1` in `creatinecore_settings.ini` to enable; set it to `0` to unregister the command. (made by COUNTRY_ADJ)
+
+#### 13. ACTIVATE_DEACTIVATE_UNIT
+Adds the country effects `activate_unit = <unit_type>` and `deactivate_unit = <unit_type>` for events and decisions. The same effects are supported in technology and invention effects. Use the unit type identifier from `common/units`.
+
+The console commands `activate_unit <unit_type>` and `deactivate_unit <unit_type>` activate or deactivate that unit for the current country.
+
+Set `ACTIVATE_DEACTIVATE_UNIT=1` in `creatinecore_settings.ini` to enable the custom unit effects, unit technology/invention fixes, and unit console commands. The separate `ACTIVATE_INVENTION` setting controls `activate_invention`. With `0`, the game's vanilla `activate_unit` in technologies and inventions still works; custom `deactivate_unit` support and both console commands are disabled. `unit_enabled` is controlled independently by `NEW_COUNTRY_SCOPE_CONDITIONS`.
+
+Effect and tooltip localization keys include `ACTIVATE_UNIT_EFFECT`, `DEACTIVATE_UNIT_EFFECT`, and `UNIT_WILL_BE_DEACTIVATED_BY_SOURCE` (included in `creatinecore.csv`) (made by COUNTRY_ADJ).
+#### 14. CREATE_SUBSTATE
+Adds the country effect `create_substate = TAG`. The target country becomes an autonomous substate of the country executing the effect. Use it in event and decision effects.
+The console command `create_substate TAG1 TAG2` creates the same relation directly: `TAG1` is the overlord, and `TAG2` becomes its substate. (made by COUNTRY_ADJ).
+
+#### 15. JOIN_WAR_EFFECT
+Adds the country-scope effect `join_war` for joining ongoing wars. Use `side` to select a country or countries already fighting on the side the entrant should join, and `against` to select country or countries on the opposing side. Either selector may be used alone, or both may be combined to target a specific side in a specific war. Each selector accepts country trigger conditions.
+
+```txt
+PRU = {
+    join_war = {
+        side = { tag = ENG }
+        against = { tag = RUS }
+        leader = no
+    }
+}
+```
+
+With only `against = { tag = RUS }`, Prussia joins the opposing side in each ongoing war where Russia is a participant. `leader = yes` requests the entrant to become war leader; omitted or `no` leaves the existing leader in place. Tooltip lines use `JOIN_WAR_SIDE_LINE` and `JOIN_WAR_AGAINST_LINE` from `creatinecore.csv`.
+
+Set `JOIN_WAR_EFFECT=1` in `creatinecore_settings.ini` to register the effect (default: `1`). Set it to `0` to disable `join_war`. The setting is read at game startup.(made by COUNTRY_ADJ)
+
+#### 16. ACTIVATE_INVENTION
+Adds the country-scope effects `activate_invention = <invention_id>` and `deactivate_invention = <invention_id>` for events and decisions. The first unlocks the specified invention for the country executing the effect; the second removes it and reverses its invention effects. Use the identifier defined in an `inventions/` script file.
+
+```txt
+activate_invention = quantum_theory
+deactivate_invention = quantum_theory
+```
+
+Set `ACTIVATE_INVENTION=1` in `creatinecore_settings.ini` to enable both effects (default: `1`); set it to `0` to disable them. This setting is independent of `ACTIVATE_DEACTIVATE_UNIT` and is read at game startup. The tooltips use `ACTIVATE_INVENTION_EFFECT` and `DEACTIVATE_INVENTION_EFFECT` with the `$NAME$` token (included in `creatinecore.csv`). After deactivation, an invention whose `limit` is met returns to the normal discovery checks and can be unlocked again through its usual chance. (made by COUNTRY_ADJ)
 
 ### Stability and Performance
 #### 1. PATCH_COMPRESS_FLAG_CACHE
