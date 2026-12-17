@@ -1126,6 +1126,45 @@ instalador no escribe ninguno de los siete sitios y el plugin registra el
 rechazo; en ese caso hay que mantener `great_nations_count_override` en 8 o
 menos para no volver a provocar el cierre.
 
+Con el límite en 8, el plugin también limita el bucle de
+`FUN_0061CA40` (`0x61F7B1`, `MOV [EBP-0x84],EAX`) que recorre el vector de
+grandes potencias y busca el control hijo por índice; sin ese clamp, el índice 8
+devuelve `NULL` y el juego crashea en `0x61F7FD` al pasar el mouse por las
+fichas del país. El límite de visualización es 8 por defecto. Un mod puede
+optar por 16 potencias visibles en la ventana de diplomacia si entrega su propio
+`interface/country_diplomacy.gui` con el comentario marcador
+`# v2dll_great_powers_16` y 16 controles `sort_by_gp`/`sort_by_gpflag`.
+`IGoR_puir 13.0.5` usa un panel compacto de 2 columnas x 8 filas: mantiene
+`diplomacy_greatpower_pos` en `30,52`, pone
+`diplomacy_countpercol_and_xoffset` en `x=8` (8 filas por columna) e `y=310`
+(desplazamiento x de la segunda columna), y reduce
+`diplomacy_greatpower_info` a `300x30` con texturas pequeñas declaradas en
+`interface/country_diplomacy.gfx` (`diplo_gp_entry_small.tga`, los iconos
+pequeños de estadísticas y la bandera 16x11 de títeres). Así entran dos
+columnas de ocho filas por encima de los botones de filtro (x=30..640,
+y=52..292) sin tapar la lista de países ni el panel de datos. El plugin detecta
+el marcador solo en el mod activo y sube el límite de diplomacia a 16; ese
+mismo límite se usa en el bucle de mostrar/ocultar de pestañas (`FUN_00621C10`),
+así que las 8 potencias extra se ocultan y muestran junto con las 8 vanilla al
+cambiar de pestaña. La lista de países conserva sus 8 celdas `country_gp` en la ventana de
+diplomacia común. `IGoR_puir 13.0.5` además aporta
+`interface/country_production.gui` marcado con 16 `sort_by_gp`/`sort_by_gpflag`,
+16 celdas `country_gp` compactas (paso de 25 px, `Arial10_black`) e
+`invest_non_gp_extra_info` de `134x25` para que la rejilla 4x4 de inversión
+ocupe los mismos 100 px de alto; el límite de producción sube a 16. El bucle de
+actualización de inversión `FUN_006F4A00` recorre todo el vector de grandes
+potencias y busca cada panel por índice; se añadió un clamp validado en
+`VA 0x006F502E` que limita el bucle al límite de producción y evita el NULL en
+`0x006F50EF` al pulsar el botón de fábrica con más de 8 potencias.
+
+Las 16 fichas de esfera/opinión de países no gran potencia también entran en el
+panel lateral: `diplomacy_non_gp_wrap_count` usa `x=4` y
+`diplomacy_non_gp_extra_info` pasa a `78x35` (bandera 24x17, opinión, influencia
+e inversión apiladas en `Arial10_black`, y los iconos de 16x16 debajo de la
+bandera) con el fondo vanilla `GFX_diplo_extra_bg2` en `37,228`; la rejilla 4x4
+ocupa la misma zona `312x140` que la rejilla 2x4 vanilla y no tapa los botones
+de acciones.
+
 ### Títeres que ascienden a gran potencia
 
 En `FUN_0053D680`, la promoción marca primero el indicador de gran potencia en

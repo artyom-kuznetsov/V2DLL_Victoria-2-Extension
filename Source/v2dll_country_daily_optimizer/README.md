@@ -451,13 +451,15 @@ plus the `sync_realign:` / `sync_dump:` host-comparison dumps, so the host and
 each client can be compared directly. The same lines are also sent to the
 shared plugin log; set `hostjoin_log=0` to stop writing the dedicated file.
 
-The plugin resolves the active game mod from the engine's `CSettings` and, if
-that is not readable yet, from `-mod=` on the command line, then reads
-`<game>\mod\<mod>\v2dll_country_daily_optimizer.ini`. The CreatineCore
-loader's `api->modFolder` points at `z_CreatineCore\dll_Submods`, not at the
-game mod, so the old lookup missed the mod INI. If the mod does not ship one:
-`local_config=1` (default) uses/creates the local INI next to the plugin DLL;
-`local_config=0` uses/creates the INI inside the active mod folder. The key is
+The plugin resolves every active game mod from `-mod=` / `-mod ` on the
+command line (values may contain spaces without quotes; each `.mod` file's
+`path` line is read) and falls back to the engine's `CSettings` string, then
+reads `<game>\mod\<mod>\v2dll_country_daily_optimizer.ini`. If any active mod
+(main mod or ticked submod) ships that INI, that file is always preferred. The
+CreatineCore loader's `api->modFolder` points at `z_CreatineCore\dll_Submods`,
+not at the game mod, so the old lookup missed the mod INI. If no active mod
+ships one: `local_config=1` (default) uses/creates the local INI next to the
+plugin DLL; `local_config=0` uses/creates the INI inside the active mod folder. The key is
 read from the local INI when the mod has none, or from the mod INI when it
 exists. The selected INI's folder also holds `v2dll_direct.ini`, and
 `great_nations_count_override` writes the active mod's `common/defines.lua`.
@@ -476,12 +478,67 @@ Values above `8` are supported by an additional guarded patch. The vanilla
 only `country_gp0`..`country_gp7`, `sort_by_gp0`..`sort_by_gp7` and
 `sort_by_gpflag0`..`sort_by_gpflag7`. Without the patch, the window builders ask
 for index `8+`, receive a `NULL` widget, and crash when the window opens or
-refreshes. The plugin clamps five count loops and two `sort_by_gpflag` loops to
-the first eight entries. Great Powers 9+ still exist and are ranked by the
-simulation, and the backend `great_powers_list` can show them, but the country
-diplomacy and production windows show only the first eight. If the guarded byte
-patterns do not match (for example, a different game build), the patch is
-rejected and logged; in that case keep the override at `8` or lower.
+refreshes. The plugin clamps the count loops, the two `sort_by_gpflag` loops, and
+the two facts-updater loops (the non-GP branch of `FUN_00627580` and the
+`FUN_0061CA40` facts loop at `0x0061F7B1`, which crashed when hovering a country)
+to the controls that exist. By default the display limit is eight. Great Powers
+9+ still exist and are ranked by the simulation, and the backend
+`great_powers_list` can show them, but the country diplomacy and production
+windows show only the first eight. If the guarded byte patterns do not match (for
+example, a different game build), the patch is rejected and logged; in that case
+keep the override at `8` or lower.
+
+A mod can opt in to 16 visible Great Powers in the diplomacy window by shipping
+its own `interface/country_diplomacy.gui` with the marker comment
+`# v2dll_great_powers_16` and sixteen `sort_by_gp`/`sort_by_gpflag` controls.
+`IGoR_puir 13.0.5` uses a compact 2-column x 8-row panel: it keeps
+`diplomacy_greatpower_pos` at `30,52`, sets
+`diplomacy_countpercol_and_xoffset` to `x=8` (eight rows per column) and
+`y=310` (column x-offset), and shrinks `diplomacy_greatpower_info` to
+`300x30` with its own small textures declared in
+`interface/country_diplomacy.gfx` (`gfx/interface/diplo_gp_entry_small.tga`,
+the small stat icons, and the 16x11 puppet flag). That fits two columns of
+eight rows above the country filter buttons (x=30..640, y=52..292) without
+covering the country list or the facts panel. The plugin detects the marker in
+the active mod and raises the diplomacy limit to 16. The same 16 limit is used
+by the diplomacy tab show/hide loop (`FUN_00621C10`), so the extra eight Great
+Power panels disappear together with the vanilla eight when another tab (wars,
+war justification, crisis) is selected. The country-list rows keep their eight `country_gp` cells in the diplomacy
+window and the production window and all other mods stay at the crash-safe
+limit of eight unless their own `country_production.gui` opts in.
+`IGoR_puir 13.0.5` ships such a marked `interface/country_production.gui`:
+sixteen `sort_by_gp`/`sort_by_gpflag` controls and sixteen compact `country_gp`
+cells in `investment_country_entry` (25 px pitch, `Arial10_black`), plus
+`invest_non_gp_extra_info` at `134x25` so the 4x4 investment grid fits the
+original 100 px panel height. With the marker the production display limit rises
+to 16 too.
+
+The production/investment view update (`FUN_006F4A00`) walks the whole
+`great_powers` vector and looks up each GP panel by index string; it now has a
+guarded clamp at `VA 0x006F502E` (`mov [ebp-0x10],edx; mov [ebp-0x1c],eax;
+mov [ebp-0x14],ecx`) that caps the loop to the production display limit, so
+clicking the build-factory button with more than eight powers never dereferences
+a NULL panel (`0x006F50EF`) on a GUI without 16 controls.
+
+`IGoR_puir 13.0.5` also fits all 16 non-GP sphere/opinion tiles in the country
+facts sidebar: `diplomacy_non_gp_wrap_count` is `x=4` and
+`diplomacy_non_gp_extra_info` is `78x35` (flag `24x17`, opinion, influence and
+invest stacked in `Arial10_black`, 16x16 discredited/banned icons below the
+flag), keeping the vanilla `GFX_diplo_extra_bg2` background at `37,228`. The 4x4
+grid occupies the same `312x140` area as the vanilla 2x4 grid, so the 16 tiles
+do not overlap the diplomacy action buttons.
+
+The GP selection dialogs (`GPSelectDiplomacyDialog`, used for actions such as
+Ban Great Power's embassy, and the plugin's own GP picker) also iterate the
+runtime `great_powers` vector, not `GREAT_NATIONS_COUNT`. With 16 powers the
+vanilla `GPSelectOption` grid (4 per row, 2 rows) overlaps the remaining 12
+entries in the second row. `IGoR_puir 13.0.5` therefore ships
+`interface/diplomacydialog.gui` with a compact `GPSelectOption` (`60x110`) and
+8 options per row with a 110 px row offset: 16 entries fit as two rows of
+eight inside the 550 px dialog. Each option keeps the country flag (36x26
+`GFX_flag_new_medium`), full wrapping country name (`Arial10`), discredited and
+banned-embassy icons, opinion and influence values. The extra sprites and
+textures are declared in the mod's `interface/country_diplomacy.gfx`.
 
 Setting the option to `0` disables this override and restores
 `defines.lua.v2dll.bak` when the optimizer created that backup. If no backup

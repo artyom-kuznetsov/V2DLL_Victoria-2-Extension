@@ -84,12 +84,18 @@ extern "C" void __cdecl v2dll_GreatPowerMainEligibilityThunk();
 extern "C" void __cdecl v2dll_GreatPowerCandidateEligibilityThunk();
 extern "C" void __cdecl v2dll_GreatPowerVacancyEligibilityThunk();
 extern "C" void __cdecl v2dll_GreatPowerCountLimitThunk();
+extern "C" void __cdecl v2dll_GreatPowerRowCountLimitThunk();
+extern "C" void __cdecl v2dll_GreatPowerProductionCountLimitThunk();
 extern "C" void __cdecl v2dll_GreatPowerFlagLoopEcxThunk();
 extern "C" void __cdecl v2dll_GreatPowerFlagLoopEdxThunk();
 extern "C" void __cdecl v2dll_GreatPowerCountEsiLimitThunk();
 extern "C" void __cdecl v2dll_GreatPowerNonGpCountLimitThunk();
+extern "C" void __cdecl v2dll_GreatPowerFactsLoopLimitThunk();
 extern "C" void __cdecl v2dll_GreatPowerCountFloorThunk();
+extern "C" void __cdecl v2dll_GreatPowerInvestLoopLimitThunk();
 extern "C" uint32_t g_v2dllGreatNationsCountFloor;
+extern "C" uint32_t g_v2dllGreatPowerDiplomacyDisplayLimit;
+extern "C" uint32_t g_v2dllGreatPowerProductionDisplayLimit;
 extern "C" uintptr_t g_v2dllAiTargetFallbackAsm;
 extern "C" uintptr_t g_v2dllAiTargetFoundAsm;
 extern "C" uintptr_t g_v2dllAiTargetSearchAsm;
@@ -132,10 +138,13 @@ constexpr uint32_t kGreatPowerMainEligibilityRva = 0x28D640; // VA 0x0068D640
 constexpr uint32_t kGreatPowerCandidateEligibilityRva = 0x28C6C3; // VA 0x0068C6C3
 constexpr uint32_t kGreatPowerVacancyEligibilityRva = 0x28D845; // VA 0x0068D845
 // The vanilla interface defines only country_gp0..7, sort_by_gp0..7 and
-// sort_by_gpflag0..7. With GREAT_NATIONS_COUNT above 8 the window builders
-// still ask for index 8+, receive a NULL widget, and dereference it. Clamp the
-// per-window loops to the eight controls that actually exist.
-constexpr uint32_t kGreatPowerDisplayLimit = 8;
+// sort_by_gpflag0..7. Mods can ship their own country_diplomacy.gui with 16
+// controls; the display limits are selected at load time from the active mod's
+// interface (16 only when the mod ships the marked 16-control file, 8
+// otherwise). Values above each window's limit stay active in the simulation
+// but are hidden in windows that lack controls.
+constexpr uint32_t kGreatPowerBaseDisplayLimit = 8;
+constexpr uint32_t kGreatPowerModDisplayLimit = 16;
 constexpr int kMaxGreatNationsCount = 32;
 constexpr uint32_t kGreatPowerCountLimitRvas[] = {
     0x223589, // VA 0x00623589, FUN_00622270, sort_by_gp%d / diplomacy_greatpower_info
@@ -143,20 +152,34 @@ constexpr uint32_t kGreatPowerCountLimitRvas[] = {
     0x2F6D0F, // VA 0x006F6D0F, FUN_006F53A0, country_gp%d
     0x2F3239, // VA 0x006F3239, FUN_006EFDB0, invest_non_gp_extra_info grid (first loop)
     0x2F3443, // VA 0x006F3443, FUN_006EFDB0, sort_by_gp%d (second loop, crash site)
-    0x221DFF, // VA 0x00621DFF, FUN_00621C10, diplomacy country panel numeric widget loop
+    0x221DFF, // VA 0x00621DFF, FUN_00621C10, diplomacy tab show/hide loop over GP info widgets
 };
 constexpr uint32_t kGreatPowerFlagLoopEcxRva = 0x2F3CA8; // VA 0x006F3CA8, FUN_006F3C70
 constexpr uint32_t kGreatPowerFlagLoopEdxRva = 0x22503A; // VA 0x0062503A, FUN_00625000
 // FUN_00627580 (the diplomacy_country_facts builder) keeps the scaled count in
 // ECX, runs the native division and stores count/1000 in ESI. It does not use
 // the generic count thunk, so patch only the seven-byte tail after the division
-// and clamp ESI to the eight diplomacy_greatpower_info widgets that exist.
+// and clamp ESI to the diplomacy_greatpower_info controls that exist.
 constexpr uint32_t kGreatPowerCountEsiLimitRva = 0x229540; // VA 0x00629540, FUN_00627580
 // The non-Great-Power branch of FUN_00627580 (0x00629DB2) iterates the
 // great_powers vector and looks up nongp_country_opinion%d for each entry. Its
 // bound is (end-begin)/4, so a ninth Great Power reaches index 8, receives a
-// NULL widget and crashes at 0x00629E36. Clamp the stored bound to eight.
+// NULL widget and crashes at 0x00629E36. Clamp the stored bound to the active
+// diplomacy display limit.
 constexpr uint32_t kGreatPowerNonGpCountLimitRva = 0x229DD8; // VA 0x00629DD8, FUN_00627580
+// FUN_0061CA40 (the diplomacy country facts updater) walks the great_powers
+// vector and retrieves the per-GP child control by index string. Its loop-count
+// store at 0x0061F7B1 is clamped here as well: with only eight controls the
+// ninth lookup returns NULL and crashes at 0x0061F7FD. This closes the crash
+// that remained after the constructor was limited to eight entries.
+constexpr uint32_t kGreatPowerFactsLoopCountRva = 0x21F7B1; // VA 0x0061F7B1, FUN_0061CA40, MOV [EBP-0x84],EAX
+// FUN_006F4A00 (production/investment view update) walks the full great_powers
+// vector and looks up GP investment panel widgets by index string "0".."N".
+// If only the production display limit controls exist (8 in base game, 16 in a
+// marked mod), indices above the limit return NULL and crash at 0x006F50EF.
+// Replace the three stores that save the vector pointer/loop index/count with a
+// CALL that clamps the loop bound to the production display limit.
+constexpr uint32_t kGreatPowerInvestLoopLimitRva = 0x2F502E; // VA 0x006F502E, FUN_006F4A00
 // EconomyManager_RebuildEconomicLists (0x0068D250) is the only consumer of the
 // scaled GREAT_NATIONS_COUNT that decides how many countries keep Great Power
 // status: it divides the define by 1000 and stores the result at [esp+0x10].
@@ -2274,8 +2297,10 @@ static const char kPasswordGui[] =
 "}\r\n";
 
 // The active game mod is not api->modFolder in the CreatineCore loader: that
-// value is the submod directory (z_CreatineCore\dll_Submods). Try the engine's
-// CSettings string first and fall back to -mod= on the command line.
+// value is the submod directory (z_CreatineCore\dll_Submods). The launcher
+// passes one "-mod=mod/<file>.mod" per ticked mod (and "-mod <name>" when a
+// combo box is used), and the values may contain spaces without quotes. Resolve
+// every argument from the command line and read the .mod file's path line.
 static void NormalizeModName(char* value) {
     if (!value) return;
     char* start = value;
@@ -2297,38 +2322,392 @@ static void NormalizeModName(char* value) {
     if (start != value) memmove(value, start, strlen(start) + 1);
 }
 
+struct ActiveModFolderInfo {
+    char name[MAX_PATH];
+    char folder[MAX_PATH];
+};
+
+static void NormalizePathSlashes(char* path) {
+    if (!path) return;
+    for (char* p = path; *p; ++p) {
+        if (*p == '/') *p = '\\';
+    }
+}
+
+static bool PathExistsAsFile(const char* path) {
+    if (!path || !path[0]) return false;
+    const DWORD attributes = GetFileAttributesA(path);
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool PathExistsAsDirectory(const char* path) {
+    if (!path || !path[0]) return false;
+    const DWORD attributes = GetFileAttributesA(path);
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+// Read the path = "..." line of a .mod file. The key must start the line so
+// replace_path lines do not match; quoted and unquoted values are accepted.
+static bool ReadModDeclaredPath(const char* modFilePath, char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    FILE* f = nullptr;
+    if (fopen_s(&f, modFilePath, "r") != 0 || !f) return false;
+    char line[1024];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (_strnicmp(p, "path", 4) != 0) continue;
+        char* q = p + 4;
+        if (*q != ' ' && *q != '\t' && *q != '=') continue;
+        while (*q == ' ' || *q == '\t') ++q;
+        if (*q != '=') continue;
+        ++q;
+        while (*q == ' ' || *q == '\t') ++q;
+        const bool quoted = (*q == '"');
+        if (quoted) ++q;
+        size_t length = 0;
+        while (*q && *q != '\r' && *q != '\n' &&
+               (quoted ? *q != '"' : (*q != ' ' && *q != '\t' && *q != '#'))) {
+            if (length + 1 < outSize) out[length++] = *q;
+            ++q;
+        }
+        out[length] = '\0';
+        if (length > 0) {
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    if (found) NormalizePathSlashes(out);
+    return found;
+}
+
+static bool FindModFileCandidate(const char* modArg, const char* gameDir,
+                                 char* outModFile, size_t outSize) {
+    if (!outModFile || outSize == 0) return false;
+    outModFile[0] = '\0';
+    if (!modArg || !modArg[0]) return false;
+    char candidate[MAX_PATH * 2] = {};
+    if (PathExistsAsFile(modArg)) {
+        strncpy_s(outModFile, outSize, modArg, _TRUNCATE);
+        return true;
+    }
+    if (gameDir && gameDir[0]) {
+        _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s",
+                    gameDir, modArg);
+        if (PathExistsAsFile(candidate)) {
+            strncpy_s(outModFile, outSize, candidate, _TRUNCATE);
+            return true;
+        }
+        const size_t length = strlen(modArg);
+        const bool hasModExtension =
+            length > 4 && _stricmp(modArg + length - 4, ".mod") == 0;
+        const bool hasPrefix = _strnicmp(modArg, "mod\\", 4) == 0;
+        if (!hasModExtension && !hasPrefix) {
+            _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\mod\\%s.mod",
+                        gameDir, modArg);
+            if (PathExistsAsFile(candidate)) {
+                strncpy_s(outModFile, outSize, candidate, _TRUNCATE);
+                return true;
+            }
+            _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\mod\\%s",
+                        gameDir, modArg);
+            if (PathExistsAsFile(candidate)) {
+                strncpy_s(outModFile, outSize, candidate, _TRUNCATE);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Extract one -mod argument value starting at valueStart. Unquoted -mod= values
+// may contain spaces; they end at the .mod extension (or before the next
+// option). The launcher's combo box uses "-mod <name>" (space, no '='), which
+// runs to the next option/end. Returns the position after the consumed value.
+static const char* ParseModArgValue(const char* valueStart, bool equalsForm,
+                                    char* token, size_t tokenSize) {
+    if (!token || tokenSize == 0) return valueStart;
+    token[0] = '\0';
+    const char* p = valueStart;
+    if (!equalsForm) {
+        while (*p == ' ' || *p == '\t') ++p;
+    }
+    if (*p == '"') {
+        ++p;
+        size_t length = 0;
+        while (*p && *p != '"') {
+            if (length + 1 < tokenSize) token[length++] = *p;
+            ++p;
+        }
+        token[length] = '\0';
+        if (*p == '"') ++p;
+        return p;
+    }
+    const char* end = nullptr;
+    if (equalsForm) {
+        for (const char* scan = p; *scan; ++scan) {
+            if (_strnicmp(scan, ".mod", 4) == 0) {
+                const char after = scan[4];
+                if (after == '\0' || after == ' ' || after == '\t' ||
+                    after == '"' || after == '\r' || after == '\n') {
+                    end = scan + 4;
+                    break;
+                }
+            }
+        }
+    }
+    if (!end) {
+        end = p;
+        while (*end) {
+            if (end[0] == ' ' && end[1] == '-' && end[2] != '\0') break;
+            ++end;
+        }
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t' ||
+                           end[-1] == '\r' || end[-1] == '\n')) {
+            --end;
+        }
+    }
+    size_t length = static_cast<size_t>(end - p);
+    if (length + 1 > tokenSize) length = tokenSize - 1;
+    memcpy(token, p, length);
+    token[length] = '\0';
+    return end;
+}
+
+static void AddActiveModCandidate(const char* token, bool equalsForm,
+                                  const char* gameDir,
+                                  ActiveModFolderInfo* mods, int maxMods,
+                                  int* count) {
+    (void)equalsForm;
+    if (!token || !token[0] || !count || *count >= maxMods) return;
+    char clean[MAX_PATH] = {};
+    strncpy_s(clean, sizeof(clean), token, _TRUNCATE);
+    char* start = clean;
+    while (*start == ' ' || *start == '\t' || *start == '"') ++start;
+    char* finish = start + strlen(start);
+    while (finish > start && (finish[-1] == ' ' || finish[-1] == '\t' ||
+                              finish[-1] == '"' || finish[-1] == '\r' ||
+                              finish[-1] == '\n')) {
+        --finish;
+    }
+    *finish = '\0';
+    if (start != clean) memmove(clean, start, strlen(start) + 1);
+    NormalizePathSlashes(clean);
+    if (!clean[0]) return;
+
+    char modFile[MAX_PATH * 2] = {};
+    char declared[MAX_PATH] = {};
+    char folder[MAX_PATH] = {};
+    const bool foundModFile = FindModFileCandidate(clean, gameDir, modFile,
+                                                   sizeof(modFile));
+    if (foundModFile && ReadModDeclaredPath(modFile, declared, sizeof(declared)) &&
+        declared[0]) {
+        const bool absolute = (declared[0] == '\\' ||
+                               (strlen(declared) >= 2 && declared[1] == ':'));
+        if (absolute) {
+            strncpy_s(folder, sizeof(folder), declared, _TRUNCATE);
+        } else if (gameDir && gameDir[0]) {
+            _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%s\\%s",
+                        gameDir, declared);
+        } else {
+            strncpy_s(folder, sizeof(folder), declared, _TRUNCATE);
+        }
+    }
+    if (!folder[0]) {
+        char baseName[MAX_PATH] = {};
+        if (foundModFile && modFile[0]) {
+            const char* leaf = strrchr(modFile, '\\');
+            leaf = leaf ? leaf + 1 : modFile;
+            strncpy_s(baseName, sizeof(baseName), leaf, _TRUNCATE);
+        } else {
+            strncpy_s(baseName, sizeof(baseName), clean, _TRUNCATE);
+        }
+        const size_t baseLength = strlen(baseName);
+        if (baseLength > 4 && _stricmp(baseName + baseLength - 4, ".mod") == 0) {
+            baseName[baseLength - 4] = '\0';
+        }
+        if (gameDir && gameDir[0]) {
+            char modCandidate[MAX_PATH] = {};
+            _snprintf_s(modCandidate, sizeof(modCandidate), _TRUNCATE, "%s\\mod\\%s",
+                        gameDir, baseName);
+            if (PathExistsAsDirectory(modCandidate) ||
+                _strnicmp(clean, "mod\\", 4) != 0) {
+                strncpy_s(folder, sizeof(folder), modCandidate, _TRUNCATE);
+            } else {
+                _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%s\\%s",
+                            gameDir, clean);
+            }
+        } else {
+            strncpy_s(folder, sizeof(folder), baseName, _TRUNCATE);
+        }
+    }
+    if (!folder[0]) return;
+
+    char name[MAX_PATH] = {};
+    if (gameDir && gameDir[0] &&
+        _strnicmp(folder, gameDir, strlen(gameDir)) == 0 &&
+        folder[strlen(gameDir)] == '\\') {
+        const char* relative = folder + strlen(gameDir) + 1;
+        if (_strnicmp(relative, "mod\\", 4) == 0) relative += 4;
+        strncpy_s(name, sizeof(name), relative, _TRUNCATE);
+    } else {
+        const char* leaf = strrchr(folder, '\\');
+        strncpy_s(name, sizeof(name), leaf ? leaf + 1 : folder, _TRUNCATE);
+    }
+    if (!name[0]) strncpy_s(name, sizeof(name), clean, _TRUNCATE);
+
+    for (int i = 0; i < *count; ++i) {
+        if (_stricmp(mods[i].folder, folder) == 0) return;
+    }
+    strncpy_s(mods[*count].folder, MAX_PATH, folder, _TRUNCATE);
+    strncpy_s(mods[*count].name, MAX_PATH, name, _TRUNCATE);
+    ++*count;
+}
+
+static int ResolveActiveMods(const char* gameDir, ActiveModFolderInfo* mods,
+                             int maxMods) {
+    if (!mods || maxMods <= 0) return 0;
+    memset(mods, 0, sizeof(ActiveModFolderInfo) * static_cast<size_t>(maxMods));
+    int count = 0;
+    const char* commandLine = GetCommandLineA();
+    const char* p = commandLine;
+    while (p && *p && count < maxMods) {
+        const char* hit = nullptr;
+        bool equalsForm = false;
+        for (const char* q = p; *q; ++q) {
+            if (q[0] == '-' &&
+                (q[1] == 'm' || q[1] == 'M') &&
+                (q[2] == 'o' || q[2] == 'O') &&
+                (q[3] == 'd' || q[3] == 'D')) {
+                if (q[4] == '=') {
+                    hit = q;
+                    equalsForm = true;
+                    break;
+                }
+                if (q[4] == ' ' || q[4] == '\t') {
+                    hit = q;
+                    equalsForm = false;
+                    break;
+                }
+            }
+        }
+        if (!hit) break;
+        char token[MAX_PATH] = {};
+        const char* consumed = ParseModArgValue(hit + 5, equalsForm, token,
+                                                sizeof(token));
+        if (token[0]) {
+            AddActiveModCandidate(token, equalsForm, gameDir, mods, maxMods, &count);
+        }
+        if (!consumed || consumed <= hit) consumed = hit + 5;
+        p = consumed;
+    }
+
+    // CSettings holds the engine's own active mod string. It is usually
+    // available only after startup, but use it as a fallback when the command
+    // line carried no -mod argument.
+    if (count == 0 && gameDir && gameDir[0]) {
+        const char* stored = ActiveModDirectory();
+        if (stored && stored[0]) {
+            char name[MAX_PATH] = {};
+            strncpy_s(name, sizeof(name), stored, _TRUNCATE);
+            NormalizeModName(name);
+            if (name[0]) {
+                _snprintf_s(mods[count].folder, MAX_PATH, _TRUNCATE, "%s\\mod\\%s",
+                            gameDir, name);
+                strncpy_s(mods[count].name, MAX_PATH, name, _TRUNCATE);
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+static int CollectActiveModFolders(ActiveModFolderInfo* mods, int maxMods) {
+    char gameDir[MAX_PATH] = {};
+    if (!GetGameDirectory(gameDir, sizeof(gameDir))) return 0;
+    return ResolveActiveMods(gameDir, mods, maxMods);
+}
+
+static bool GetActiveModFolder(char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    ActiveModFolderInfo mods[16];
+    const int count = CollectActiveModFolders(mods, 16);
+    if (count > 0) {
+        strncpy_s(out, outSize, mods[0].folder, _TRUNCATE);
+        return out[0] != '\0';
+    }
+    char gameDir[MAX_PATH] = {};
+    const char* stored = ActiveModDirectory();
+    if (stored && stored[0] && GetGameDirectory(gameDir, sizeof(gameDir))) {
+        char name[MAX_PATH] = {};
+        strncpy_s(name, sizeof(name), stored, _TRUNCATE);
+        NormalizeModName(name);
+        if (name[0]) {
+            _snprintf_s(out, outSize, _TRUNCATE, "%s\\mod\\%s", gameDir, name);
+            return out[0] != '\0';
+        }
+    }
+    return false;
+}
+
+static bool GetActiveModFolderAt(int index, char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    ActiveModFolderInfo mods[16];
+    const int count = CollectActiveModFolders(mods, 16);
+    if (index < 0 || index >= count) return false;
+    strncpy_s(out, outSize, mods[index].folder, _TRUNCATE);
+    return out[0] != '\0';
+}
+
+static int GetActiveModFolderCount() {
+    ActiveModFolderInfo mods[16];
+    return CollectActiveModFolders(mods, 16);
+}
+
+// First active mod folder that contains relativeFile (e.g. an INI or
+// common\defines.lua). Command-line order is preserved.
+static bool FindActiveModFolderWithFile(const char* relativeFile, char* out,
+                                        size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    if (!relativeFile || !relativeFile[0]) return false;
+    ActiveModFolderInfo mods[16];
+    const int count = CollectActiveModFolders(mods, 16);
+    for (int i = 0; i < count; ++i) {
+        char candidate[MAX_PATH * 2] = {};
+        if (_snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s",
+                        mods[i].folder, relativeFile) < 0) {
+            continue;
+        }
+        if (PathExistsAsFile(candidate)) {
+            strncpy_s(out, outSize, mods[i].folder, _TRUNCATE);
+            return out[0] != '\0';
+        }
+    }
+    return false;
+}
+
 static void GetActiveModName(char* out, size_t outSize) {
     if (!out || outSize == 0) return;
     out[0] = '\0';
+    ActiveModFolderInfo mods[16];
+    const int count = CollectActiveModFolders(mods, 16);
+    if (count > 0) {
+        strncpy_s(out, outSize, mods[0].name, _TRUNCATE);
+        return;
+    }
     const char* stored = ActiveModDirectory();
     if (stored && stored[0]) {
         strncpy_s(out, outSize, stored, _TRUNCATE);
         NormalizeModName(out);
-        if (out[0]) return;
     }
-    const char* commandLine = GetCommandLineA();
-    const char* option = commandLine ? strstr(commandLine, "-mod=") : nullptr;
-    if (!option) return;
-    const char* value = option + 5;
-    char token[MAX_PATH] = {};
-    if (*value == '"') {
-        ++value;
-        const char* close = strchr(value, '"');
-        const size_t length = close ? static_cast<size_t>(close - value)
-                                    : strlen(value);
-        if (length >= sizeof(token)) return;
-        memcpy(token, value, length);
-        token[length] = '\0';
-    } else {
-        const char* end = value;
-        while (*end && *end != ' ' && *end != '\t') ++end;
-        const size_t length = static_cast<size_t>(end - value);
-        if (length >= sizeof(token)) return;
-        memcpy(token, value, length);
-        token[length] = '\0';
-    }
-    NormalizeModName(token);
-    if (token[0]) strncpy_s(out, outSize, token, _TRUNCATE);
 }
 
 // Merge the two password controls into a naming_window instead of replacing the
@@ -2509,12 +2888,22 @@ static void EnsurePasswordGuiFile(LogFn logFunction) {
                     gameDirectory) >= 0) {
         ensureAt(directory);
     }
-    char activeMod[128] = {};
-    GetActiveModName(activeMod, sizeof(activeMod));
-    if (activeMod[0] &&
-        _snprintf_s(directory, sizeof(directory), _TRUNCATE,
-                    "%s\\mod\\%s\\interface", gameDirectory, activeMod) >= 0) {
-        ensureAt(directory);
+    ActiveModFolderInfo mods[16];
+    const int modCount = CollectActiveModFolders(mods, 16);
+    for (int i = 0; i < modCount; ++i) {
+        if (_snprintf_s(directory, sizeof(directory), _TRUNCATE,
+                        "%s\\interface", mods[i].folder) >= 0) {
+            ensureAt(directory);
+        }
+    }
+    if (modCount == 0) {
+        char activeMod[MAX_PATH] = {};
+        GetActiveModName(activeMod, sizeof(activeMod));
+        if (activeMod[0] &&
+            _snprintf_s(directory, sizeof(directory), _TRUNCATE,
+                        "%s\\mod\\%s\\interface", gameDirectory, activeMod) >= 0) {
+            ensureAt(directory);
+        }
     }
 }
 
@@ -2561,6 +2950,83 @@ static bool ResolveLogDirectory(char* out, size_t outSize, LogFn logFunction) {
     return false;
 }
 
+static bool GuiFileContainsToken(const char* modFolder, const char* fileName, const char* token) {
+    if (!modFolder || !modFolder[0] || !fileName || !fileName[0] || !token || !token[0]) {
+        return false;
+    }
+    char path[MAX_PATH] = {};
+    if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\interface\\%s", modFolder, fileName) < 0) {
+        return false;
+    }
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const DWORD size = GetFileSize(file, nullptr);
+    if (size == INVALID_FILE_SIZE || size == 0 || size > 4u * 1024u * 1024u) {
+        CloseHandle(file);
+        return false;
+    }
+    char* buffer = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(size) + 1));
+    if (!buffer) {
+        CloseHandle(file);
+        return false;
+    }
+    DWORD read = 0;
+    const BOOL readOk = ReadFile(file, buffer, size, &read, nullptr);
+    CloseHandle(file);
+    bool found = false;
+    if (readOk && read == size) {
+        buffer[read] = '\0';
+        found = strstr(buffer, token) != nullptr;
+    }
+    HeapFree(GetProcessHeap(), 0, buffer);
+    return found;
+}
+
+// The IGoR_puir interface ships a marked country_diplomacy.gui with 16 Great
+// Power controls. Other mods and the base game keep the eight-control layout
+// and the plugin clamps every window loop to eight there, which is crash-free.
+// The marker keeps this opt-in bound to the exact modified interface file.
+static void DetectGreatPowerDisplayLimits(const char* modFolder, LogFn logFunction) {
+    g_v2dllGreatPowerDiplomacyDisplayLimit = kGreatPowerBaseDisplayLimit;
+    g_v2dllGreatPowerProductionDisplayLimit = kGreatPowerBaseDisplayLimit;
+    const int modCount = GetActiveModFolderCount();
+    const int passes = modCount > 0 ? modCount + 1 : 1;
+    for (int pass = 0; pass < passes; ++pass) {
+        char folder[MAX_PATH] = {};
+        if (pass == 0) {
+            if (!modFolder || !modFolder[0]) continue;
+            strncpy_s(folder, sizeof(folder), modFolder, _TRUNCATE);
+        } else if (!GetActiveModFolderAt(pass - 1, folder, sizeof(folder))) {
+            continue;
+        }
+        const bool markedDiplomacy = GuiFileContainsToken(
+            folder, "country_diplomacy.gui", "v2dll_great_powers_16");
+        if (markedDiplomacy &&
+            GuiFileContainsToken(folder, "country_diplomacy.gui", "sort_by_gp15") &&
+            GuiFileContainsToken(folder, "country_diplomacy.gui", "sort_by_gpflag15")) {
+            g_v2dllGreatPowerDiplomacyDisplayLimit = kGreatPowerModDisplayLimit;
+        }
+        const bool markedProduction = GuiFileContainsToken(
+            folder, "country_production.gui", "v2dll_great_powers_16");
+        if (markedProduction &&
+            GuiFileContainsToken(folder, "country_production.gui", "country_gp15") &&
+            GuiFileContainsToken(folder, "country_production.gui", "sort_by_gp15") &&
+            GuiFileContainsToken(folder, "country_production.gui", "sort_by_gpflag15")) {
+            g_v2dllGreatPowerProductionDisplayLimit = kGreatPowerModDisplayLimit;
+        }
+    }
+    if (logFunction) {
+        logFunction("Great Power display limit: diplomacy=%u production=%u (base=%u, mod=%u)",
+                    static_cast<unsigned>(g_v2dllGreatPowerDiplomacyDisplayLimit),
+                    static_cast<unsigned>(g_v2dllGreatPowerProductionDisplayLimit),
+                    static_cast<unsigned>(kGreatPowerBaseDisplayLimit),
+                    static_cast<unsigned>(kGreatPowerModDisplayLimit));
+    }
+}
+
 static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
     // The CreatineCore loader passes the submod directory
     // (z_CreatineCore\dll_Submods) as api->modFolder, not the active game mod.
@@ -2575,20 +3041,30 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
     char hostJoinPath[MAX_PATH] = {};
 
     char gameDirectory[MAX_PATH] = {};
-    char activeMod[128] = {};
     char activeModFolder[MAX_PATH] = {};
+    char modIniFolder[MAX_PATH] = {};
     if (GetGameDirectory(gameDirectory, sizeof(gameDirectory))) {
-        GetActiveModName(activeMod, sizeof(activeMod));
-        if (activeMod[0]) {
-            _snprintf_s(activeModFolder, sizeof(activeModFolder), _TRUNCATE,
-                        "%s\\mod\\%s", gameDirectory, activeMod);
+        GetActiveModFolder(activeModFolder, sizeof(activeModFolder));
+        // Prefer the ini shipped by any active mod (main mod or submod); when no
+        // active mod ships one, local_config decides where the fallback lives
+        // (next to the plugin DLL for 1, in the primary active mod for 0).
+        if (!FindActiveModFolderWithFile("v2dll_country_daily_optimizer.ini",
+                                         modIniFolder, sizeof(modIniFolder))) {
+            strncpy_s(modIniFolder, sizeof(modIniFolder), activeModFolder, _TRUNCATE);
         }
     }
-    const bool hasModFolder = activeModFolder[0] != '\0';
+    char modDefinesFolder[MAX_PATH] = {};
+    if (FindActiveModFolderWithFile("common\\defines.lua", modDefinesFolder,
+                                    sizeof(modDefinesFolder))) {
+        // Found the active mod whose defines.lua the engine loads.
+    } else {
+        strncpy_s(modDefinesFolder, sizeof(modDefinesFolder), modIniFolder, _TRUNCATE);
+    }
+    const bool hasModFolder = modIniFolder[0] != '\0';
     if (hasModFolder &&
         _snprintf_s(modIniPath, sizeof(modIniPath), _TRUNCATE,
                     "%s\\v2dll_country_daily_optimizer.ini",
-                    activeModFolder) < 0) {
+                    modIniFolder) < 0) {
         if (logFunction) logFunction("Country optimizer options unavailable: mod folder path is too long");
         return false;
     }
@@ -2657,6 +3133,8 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
     }
 
     ReadTextOptionsFromIni(iniPath, logFunction);
+    g_v2dllGreatNationsCountFloor = g_greatNationsCountOverride;
+    DetectGreatPowerDisplayLimits(activeModFolder[0] ? activeModFolder : nullptr, logFunction);
     if (logFunction) {
         logFunction("Country optimizer config: mod_ini='%s' exists=%u local_config=%u "
                     "selected='%s' logs='%s'",
@@ -2686,7 +3164,7 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
             if (logFunction) logFunction("hostjoin log: %s", hostJoinPath);
         }
     }
-    ApplyGreatNationsCountOverride(hasModFolder ? activeModFolder : nullptr,
+    ApplyGreatNationsCountOverride(modDefinesFolder[0] ? modDefinesFolder : nullptr,
                                    g_greatNationsCountOverride, logFunction);
     if (logFunction) {
         logFunction("Country optimizer options: skip_empty_country_daily_update=%u skip_empty_country_prepass=%u cleanup_armies_of_landless_countries=%u render_thread_core=%lu ai_thread_core=%lu prefetch_country_relations=%u optimize_ai_target_lookup=%u great_nations_count_override=%lu keep_puppets_when_great_powers=%u block_puppets_from_great_powers=%u prefetch_pop_reset_chain=%u prefetch_pop_culture=%u prefetch_pop_religion=%u event_scan_interval_days=%lu disable_map_3d_scene_render=%u cancel_wars_with_missing_countries=%u date_trigger=%u fire_on_time=%u guard_missing_modifiers=%u host_only_kick=%u stable_checksum=%u auto_rehost=%u clean_state_on_menu=%u rehost_flush_frames=%lu host_lobby_wait_ms=%lu client_join_delay_ms=%lu auto_rehost_timeout_ms=%lu; config=%s log=%s",
@@ -3529,19 +4007,22 @@ bool InstallGreatPowerDisplayLimit(uintptr_t imageBase) {
     // loop that many times, looking up country_gp%d, sort_by_gp%d,
     // diplomacy_greatpower_info%d or instantiating invest_non_gp_extra_info
     // cells. Six replace the 17-byte signed-division sequence with a CALL that
-    // returns min(count, 8); FUN_00627580 keeps the native division and only its
-    // seven-byte ESI tail is redirected. Two further builders loop over the
-    // Great Power vector and look up sort_by_gpflag%d; their bound is clamped at
-    // the prologue instead. Finally, FUN_00627580's non-Great-Power branch loops
-    // over that same vector looking up nongp_country_opinion%d; the stored vector
-    // bound is clamped so a ninth power cannot reach a missing widget. Great
-    // Powers 9+ remain active in the simulation and in the backend
-    // great_powers_list, but are not shown in these windows.
+    // returns the count clamped to the active window limit; FUN_00627580 keeps
+    // the native division and only its seven-byte ESI tail is redirected. Two
+    // further builders loop over the Great Power vector and look up
+    // sort_by_gpflag%d; their bound is clamped at the prologue instead.
+    // FUN_00627580's non-Great-Power branch and FUN_0061CA40's facts update also
+    // loop over the vector; both stored bounds are clamped so a power above the
+    // available controls never reaches a NULL widget. Great Powers above the
+    // display limit remain active in the simulation and in the backend
+    // great_powers_list, but are not shown in the affected windows.
     static const unsigned char countExpected[17] = {
         0xB8,0xD3,0x4D,0x62,0x10,0xF7,0xE9,0xC1,0xFA,0x06,0x8B,0xC2,0xC1,0xE8,0x1F,0x03,0xC2
     };
     static const unsigned char countEsiExpected[7] = {0x8B,0xF2,0xC1,0xEE,0x1F,0x03,0xF2};
     static const unsigned char nonGpCountExpected[7] = {0x89,0x84,0x24,0x80,0x00,0x00,0x00};
+    static const unsigned char factsLoopCountExpected[6] = {0x89,0x85,0x7C,0xFF,0xFF,0xFF};
+    static const unsigned char investLoopCountExpected[9] = {0x89,0x55,0xF0,0x89,0x45,0xE4,0x89,0x4D,0xEC};
     static const unsigned char loopEcxExpected[5] = {0x56,0x33,0xDB,0x33,0xF6};
     static const unsigned char loopEdxExpected[5] = {0xC1,0xFA,0x02,0x33,0xDB};
     struct PatchSite {
@@ -3554,17 +4035,17 @@ bool InstallGreatPowerDisplayLimit(uintptr_t imageBase) {
         bool allowPrepatched;
         bool alreadyPatched;
     };
-    PatchSite sites[10] = {
+    PatchSite sites[12] = {
         {kGreatPowerCountLimitRvas[0], countExpected, sizeof(countExpected),
          reinterpret_cast<uintptr_t>(&v2dll_GreatPowerCountLimitThunk), 0, 0, false, false},
         {kGreatPowerCountLimitRvas[1], countExpected, sizeof(countExpected),
-         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerCountLimitThunk), 0, 0, false, false},
+         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerRowCountLimitThunk), 0, 0, false, false},
         {kGreatPowerCountLimitRvas[2], countExpected, sizeof(countExpected),
-         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerCountLimitThunk), 0, 0, false, false},
+         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerProductionCountLimitThunk), 0, 0, false, false},
         {kGreatPowerCountLimitRvas[3], countExpected, sizeof(countExpected),
-         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerCountLimitThunk), 0, 0, false, false},
+         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerProductionCountLimitThunk), 0, 0, false, false},
         {kGreatPowerCountLimitRvas[4], countExpected, sizeof(countExpected),
-         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerCountLimitThunk), 0, 0, false, false},
+         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerProductionCountLimitThunk), 0, 0, false, false},
         {kGreatPowerCountLimitRvas[5], countExpected, sizeof(countExpected),
          reinterpret_cast<uintptr_t>(&v2dll_GreatPowerCountLimitThunk), 0, 0, false, false},
         {kGreatPowerCountEsiLimitRva, countEsiExpected, sizeof(countEsiExpected),
@@ -3575,6 +4056,10 @@ bool InstallGreatPowerDisplayLimit(uintptr_t imageBase) {
          reinterpret_cast<uintptr_t>(&v2dll_GreatPowerFlagLoopEdxThunk), 0, 0, false, false},
         {kGreatPowerNonGpCountLimitRva, nonGpCountExpected, sizeof(nonGpCountExpected),
          reinterpret_cast<uintptr_t>(&v2dll_GreatPowerNonGpCountLimitThunk), 0, 0, true, false},
+        {kGreatPowerFactsLoopCountRva, factsLoopCountExpected, sizeof(factsLoopCountExpected),
+         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerFactsLoopLimitThunk), 0, 0, false, false},
+        {kGreatPowerInvestLoopLimitRva, investLoopCountExpected, sizeof(investLoopCountExpected),
+         reinterpret_cast<uintptr_t>(&v2dll_GreatPowerInvestLoopLimitThunk), 0, 0, false, false},
     };
     if (!imageBase) return false;
 
@@ -3943,6 +4428,8 @@ extern "C" {
 volatile LONG g_v2dllSkipMapSceneAsm = 0;
 volatile LONG g_v2dllKeepPuppetsWhenGreatPowerAsm = 0;
 uint32_t g_v2dllGreatNationsCountFloor = 0;
+uint32_t g_v2dllGreatPowerDiplomacyDisplayLimit = 8;
+uint32_t g_v2dllGreatPowerProductionDisplayLimit = 8;
 uintptr_t g_v2dllKeepPuppetsResumeAsm = 0;
 uintptr_t g_v2dllJustifyPuppetAllowAsm = 0;
 uintptr_t g_v2dllJustifyPuppetLoopAsm = 0;
@@ -4246,9 +4733,13 @@ __declspec(naked) void __cdecl v2dll_GreatPowerVacancyEligibilityThunk() {
     }
 }
 
-// The five window builders enter with the scaled GREAT_NATIONS_COUNT in ECX and
-// expect the native signed-division sequence to leave EAX=EDX=count/1000. Return
-// min(count/1000, 8) in EAX while preserving ECX and the native EDX value.
+// The window builders enter with the scaled GREAT_NATIONS_COUNT in ECX and
+// expect the native signed-division sequence to leave EAX=EDX=count/1000.
+// Return max(native count, configured override) clamped to the diplomacy
+// display limit in EAX, while preserving ECX and the native EDX quotient. The
+// floor matters when defines.lua still says 8 but great_nations_count_override
+// raised the simulation's Great Power count: the constructor must create the
+// 16 controls the facts updater and the tab show/hide loop will look up.
 __declspec(naked) void __cdecl v2dll_GreatPowerCountLimitThunk() {
     __asm {
         push ecx
@@ -4257,10 +4748,61 @@ __declspec(naked) void __cdecl v2dll_GreatPowerCountLimitThunk() {
         mov ecx, 1000
         idiv ecx
         mov ecx, eax
-        cmp eax, 8
+        mov edx, dword ptr [g_v2dllGreatNationsCountFloor]
+        cmp eax, edx
+        jge gp_count_floor_applied
+        mov eax, edx
+    gp_count_floor_applied:
+        cmp eax, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
         jle gp_count_limit_done
-        mov eax, 8
+        mov eax, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
     gp_count_limit_done:
+        mov edx, ecx
+        pop ecx
+        ret
+    }
+}
+
+// The diplomacy country-row builders (FUN_00625A50 and FUN_00621C10) still have
+// only eight country_gp controls in the base and mod interface. Keep this path
+// at eight regardless of the Great Power panel limit.
+__declspec(naked) void __cdecl v2dll_GreatPowerRowCountLimitThunk() {
+    __asm {
+        push ecx
+        mov eax, ecx
+        cdq
+        mov ecx, 1000
+        idiv ecx
+        mov ecx, eax
+        cmp eax, 8
+        jle gp_row_count_limit_done
+        mov eax, 8
+    gp_row_count_limit_done:
+        mov edx, ecx
+        pop ecx
+        ret
+    }
+}
+
+// Production window builders use the production display limit (8 unless a mod
+// explicitly ships a marked 16-control country_production.gui).
+__declspec(naked) void __cdecl v2dll_GreatPowerProductionCountLimitThunk() {
+    __asm {
+        push ecx
+        mov eax, ecx
+        cdq
+        mov ecx, 1000
+        idiv ecx
+        mov ecx, eax
+        mov edx, dword ptr [g_v2dllGreatNationsCountFloor]
+        cmp eax, edx
+        jge gp_production_floor_applied
+        mov eax, edx
+    gp_production_floor_applied:
+        cmp eax, dword ptr [g_v2dllGreatPowerProductionDisplayLimit]
+        jle gp_production_count_limit_done
+        mov eax, dword ptr [g_v2dllGreatPowerProductionDisplayLimit]
+    gp_production_count_limit_done:
         mov edx, ecx
         pop ecx
         ret
@@ -4276,9 +4818,9 @@ __declspec(naked) void __cdecl v2dll_GreatPowerCountEsiLimitThunk() {
         mov esi, edx
         shr esi, 31
         add esi, edx
-        cmp esi, 8
+        cmp esi, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
         jle gp_count_esi_limit_done
-        mov esi, 8
+        mov esi, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
     gp_count_esi_limit_done:
         ret
     }
@@ -4290,11 +4832,30 @@ __declspec(naked) void __cdecl v2dll_GreatPowerCountEsiLimitThunk() {
 // stored bound) to the eight nongp_country_opinion controls that exist.
 __declspec(naked) void __cdecl v2dll_GreatPowerNonGpCountLimitThunk() {
     __asm {
-        cmp eax, 8
+        cmp eax, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
         jle gp_nongp_count_limit_done
-        mov eax, 8
+        mov eax, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
     gp_nongp_count_limit_done:
         mov dword ptr [esp + 84h], eax
+        ret
+    }
+}
+
+// FUN_0061CA40 (diplomacy_country_facts updater) walks the great_powers vector
+// and retrieves the per-GP child control by index string. Replace the store of
+// the loop bound (MOV [EBP-0x84],EAX) with a CALL that clamps EAX to the active
+// diplomacy display limit. EBP is the function frame, so the original local is
+// still [EBP-0x84]; ECX is preserved for the loop body.
+__declspec(naked) void __cdecl v2dll_GreatPowerFactsLoopLimitThunk() {
+    __asm {
+        push ecx
+        mov ecx, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
+        cmp eax, ecx
+        jle gp_facts_loop_limit_done
+        mov eax, ecx
+    gp_facts_loop_limit_done:
+        pop ecx
+        mov dword ptr [ebp - 84h], eax
         ret
     }
 }
@@ -4313,6 +4874,25 @@ __declspec(naked) void __cdecl v2dll_GreatPowerCountFloorThunk() {
     gp_count_floor_done:
         mov dword ptr [esp + 14h], eax
         mov eax, dword ptr [ebx + 4]
+        ret
+    }
+}
+
+// FUN_006F4A00 production/investment view: clamp the great_powers loop bound
+// to the production display limit. The replaced 9 bytes are:
+//   mov [ebp-0x10], edx ; save vector pointer
+//   mov [ebp-0x1c], eax ; loop index = 0
+//   mov [ebp-0x14], ecx ; loop bound = vector size
+// This thunk reproduces all three stores and clamps ECX to the limit.
+__declspec(naked) void __cdecl v2dll_GreatPowerInvestLoopLimitThunk() {
+    __asm {
+        mov dword ptr [ebp - 10h], edx
+        mov dword ptr [ebp - 1ch], eax
+        cmp ecx, dword ptr [g_v2dllGreatPowerProductionDisplayLimit]
+        jle gp_invest_loop_limit_done
+        mov ecx, dword ptr [g_v2dllGreatPowerProductionDisplayLimit]
+    gp_invest_loop_limit_done:
+        mov dword ptr [ebp - 14h], ecx
         ret
     }
 }
@@ -4339,9 +4919,9 @@ __declspec(naked) void __cdecl v2dll_GreatPowerFlagLoopEcxThunk() {
         push esi
         xor ebx, ebx
         xor esi, esi
-        cmp ecx, 8
+        cmp ecx, dword ptr [g_v2dllGreatPowerProductionDisplayLimit]
         jle gp_flag_ecx_limit_done
-        mov ecx, 8
+        mov ecx, dword ptr [g_v2dllGreatPowerProductionDisplayLimit]
     gp_flag_ecx_limit_done:
         push edx
         ret
@@ -4354,9 +4934,9 @@ __declspec(naked) void __cdecl v2dll_GreatPowerFlagLoopEdxThunk() {
     __asm {
         sar edx, 2
         xor ebx, ebx
-        cmp edx, 8
+        cmp edx, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
         jle gp_flag_edx_limit_done
-        mov edx, 8
+        mov edx, dword ptr [g_v2dllGreatPowerDiplomacyDisplayLimit]
     gp_flag_edx_limit_done:
         ret
     }
@@ -10026,9 +10606,11 @@ static bool InstallDailyHotspotHooks(
     if (g_greatNationsCountOverride > 8) {
         if (InstallGreatPowerDisplayLimit(imageBase)) {
             installed = true;
-            logFunction("Great Power display limit installed for GREAT_NATIONS_COUNT=%lu (window limit=%u); GP 9+ stay active but are hidden in the diplomacy/production Great Power lists",
-                        static_cast<unsigned long>(g_greatNationsCountOverride), kGreatPowerDisplayLimit);
-            WriteSkipLogLine("--- great_nations_count_override > 8; diplomacy/production windows show only the first 8 Great Powers ---\r\n");
+            logFunction("Great Power display limit installed for GREAT_NATIONS_COUNT=%lu (diplomacy limit=%u, production limit=%u); powers above each limit stay active but are hidden in windows without controls",
+                        static_cast<unsigned long>(g_greatNationsCountOverride),
+                        static_cast<unsigned>(g_v2dllGreatPowerDiplomacyDisplayLimit),
+                        static_cast<unsigned>(g_v2dllGreatPowerProductionDisplayLimit));
+            WriteSkipLogLine("--- great_nations_count_override > 8; display limits applied (diplomacy/production windows hide powers above their control count) ---\r\n");
             if (InstallGreatPowerCountFloor(imageBase)) {
                 installed = true;
                 logFunction("Great Power count floor installed at RVA 0x%06X; the economic rebuild retains at least %lu Great Powers even if defines.lua is not updated",
@@ -10383,16 +10965,7 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     // api->modFolder is the CreatineCore submod directory, not the game mod.
     // Keep the real active mod path for the rehost save fallback.
     g_modFolderPath[0] = '\0';
-    {
-        char activeMod[128] = {};
-        char gameDirectory[MAX_PATH] = {};
-        GetActiveModName(activeMod, sizeof(activeMod));
-        if (activeMod[0] &&
-            GetGameDirectory(gameDirectory, sizeof(gameDirectory))) {
-            _snprintf_s(g_modFolderPath, sizeof(g_modFolderPath), _TRUNCATE,
-                        "%s\\mod\\%s", gameDirectory, activeMod);
-        }
-    }
+    GetActiveModFolder(g_modFolderPath, sizeof(g_modFolderPath));
     ResolveRehostSavePath();
     // The game loads interface/*.gui after the submod DLLs are initialized. Make
     // the host password available in the base game and the active mod, so a mod
@@ -10405,15 +10978,7 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     // reported. api->modFolder is the submod directory, not the game mod, so
     // resolve the real active mod for the diagnostic.
     char kickModFolder[MAX_PATH] = {};
-    char activeModName[128] = {};
-    char gameDirectoryForLog[MAX_PATH] = {};
-    if (GetGameDirectory(gameDirectoryForLog, sizeof(gameDirectoryForLog))) {
-        GetActiveModName(activeModName, sizeof(activeModName));
-        if (activeModName[0]) {
-            _snprintf_s(kickModFolder, sizeof(kickModFolder), _TRUNCATE,
-                        "%s\\mod\\%s", gameDirectoryForLog, activeModName);
-        }
-    }
+    GetActiveModFolder(kickModFolder, sizeof(kickModFolder));
     LogKickGuiOverlayCheck(kickModFolder[0] ? kickModFolder : api->modFolder);
 
     // The lobby save list is populated once, at startup, right after this
