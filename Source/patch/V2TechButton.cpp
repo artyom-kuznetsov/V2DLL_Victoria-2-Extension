@@ -16134,20 +16134,32 @@ static HMODULE EventMusicTryLoad(const wchar_t* dir, char* usedPath, size_t cap)
 
 static void LoadEventMusicDll()
 {
-    // Primero junto a esta DLL (carpeta z_CreatineCore\); si no esta, junto al .exe (instalacion antigua).
-    wchar_t exeDir[MAX_PATH] = {}, selfDir[MAX_PATH] = {};
+    // patch.dll vive en dll_Submods\, asi que su propia carpeta ya no es
+    // z_CreatineCore\. Primero se busca eventmusic.dll en z_CreatineCore\
+    // (resuelto desde creatinecore.dll en InitOwnDir), luego junto a esta DLL
+    // y por ultimo junto al .exe (instalacion antigua).
+    InitOwnDir();
+    wchar_t exeDir[MAX_PATH] = {}, selfDir[MAX_PATH] = {}, coreDir[MAX_PATH] = {};
     bool haveExe = EventMusicDirOf(NULL, exeDir, MAX_PATH);
     bool haveSelf = g_selfModule && EventMusicDirOf(g_selfModule, selfDir, MAX_PATH);
-    if (!haveExe && !haveSelf) { Log("EventMusic: no se pudo obtener la ruta del juego"); return; }
+    bool haveCore = g_ccoreDirW[0] && swprintf_s(coreDir, MAX_PATH, L"%s\\", g_ccoreDirW) > 0;
+    if (!haveExe && !haveSelf && !haveCore) { Log("EventMusic: no se pudo obtener la ruta del juego"); return; }
 
     char usedPath[MAX_PATH] = {};
     DWORD firstErr = 0;
-    if (haveSelf)
+    if (haveCore)
     {
-        g_eventMusicModule = EventMusicTryLoad(selfDir, usedPath, sizeof(usedPath));
+        g_eventMusicModule = EventMusicTryLoad(coreDir, usedPath, sizeof(usedPath));
         if (!g_eventMusicModule) firstErr = GetLastError();
     }
-    if (!g_eventMusicModule && haveExe && (!haveSelf || _wcsicmp(exeDir, selfDir) != 0))
+    if (!g_eventMusicModule && haveSelf && (!haveCore || _wcsicmp(selfDir, coreDir) != 0))
+    {
+        g_eventMusicModule = EventMusicTryLoad(selfDir, usedPath, sizeof(usedPath));
+        if (!g_eventMusicModule && !firstErr) firstErr = GetLastError();
+    }
+    if (!g_eventMusicModule && haveExe
+        && (!haveCore || _wcsicmp(exeDir, coreDir) != 0)
+        && (!haveSelf || _wcsicmp(exeDir, selfDir) != 0))
     {
         g_eventMusicModule = EventMusicTryLoad(exeDir, usedPath, sizeof(usedPath));
         if (!g_eventMusicModule && !firstErr) firstErr = GetLastError();
