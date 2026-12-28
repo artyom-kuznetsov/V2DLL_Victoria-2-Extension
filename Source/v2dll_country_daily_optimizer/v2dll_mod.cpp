@@ -60,8 +60,11 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <ctype.h>
+#include <time.h>
 #include <string>
+#include <vector>
 #include <xmmintrin.h>
+#include <emmintrin.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #include "V2ModAPI.h"
@@ -133,6 +136,12 @@ constexpr uint32_t kAiTargetMembershipRva = 0x44B2CB; // VA 0x0084B2CB
 constexpr uint32_t kAiTargetMembershipFallbackRva = 0x44B2EE; // VA 0x0084B2EE
 constexpr uint32_t kAiTargetMembershipFoundRva = 0x44B303; // VA 0x0084B303
 constexpr uint32_t kAiTargetMembershipSearchRva = 0x44B2D1; // VA 0x0084B2D1
+// CEU3Graphics::ShowBasicLoadText: __thiscall(this=ECX, text, bClearScreen,
+// bChangePicture), RET 0x0C. It redraws the whole loading screen per call.
+constexpr uint32_t kLoadScreenShowTextRva = 0x3E1210; // VA 0x007E1210
+// File stream checksum used by "Creating checksum for all files" (FUN_009DA400
+// -> this virtual method). It folds every file byte in a branchy scalar loop.
+constexpr uint32_t kFileChecksumRva = 0x5939A0; // VA 0x009939A0
 constexpr uint32_t kGreatPowerPuppetCheckRva = 0x13D6A6; // VA 0x0053D6A6
 constexpr uint32_t kGreatPowerMainEligibilityRva = 0x28D640; // VA 0x0068D640
 constexpr uint32_t kGreatPowerCandidateEligibilityRva = 0x28C6C3; // VA 0x0068C6C3
@@ -703,6 +712,13 @@ bool g_livingOnlyPrefetch = false;
 bool g_skipEmptyDailyUpdate = false;
 bool g_skipEmptyPrePass = false;
 bool g_disableMap3DSceneRender = false;
+bool g_throttleLoadingScreen = true;
+uint32_t g_loadingScreenThrottleMs = 50;
+bool g_fastFileChecksum = true;
+bool g_fastTextureCache = true;
+bool g_fastFlagsCache = true;
+bool g_fastFileIo = true;
+bool g_fastStartup = true;
 bool g_cleanupArmiesOfLandlessCountries = false;
 bool g_disableLogging = false;
 bool g_mpStateChecksum = true;
@@ -875,6 +891,7 @@ volatile LONG g_rowKickClickFaultLogged = 0;
 volatile LONG g_rowKickMappingLogs = 0;
 uintptr_t g_kickMarkPlayerTarget = 0;
 unsigned char* g_nativeKickTrampoline = nullptr;
+unsigned char* g_loadScreenTrampoline = nullptr;
 TriggerFactoryFn g_nextTriggerFactory = nullptr;
 void** g_dateTriggerVtable = nullptr;
 void* g_dateTriggerVtableBuf[17] = {};
@@ -1889,6 +1906,13 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
             "event_scan_interval_days=2\r\n"
             "disable_log=0\r\n"
             "disable_map_3d_scene_render=0\r\n"
+            "loading_screen_throttle=1\r\n"
+            "loading_screen_throttle_ms=50\r\n"
+            "fast_file_checksum=1\r\n"
+            "fast_texture_cache=1\r\n"
+            "fast_flags_cache=1\r\n"
+            "fast_file_io=1\r\n"
+            "fast_startup=1\r\n"
             "\r\n[Multiplayer]\r\n"
             "state_checksum=1\r\n"
             "oos_notice=1\r\n"
@@ -2027,6 +2051,41 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
         strcmp(optionValue, "__missing__") == 0) {
         WritePrivateProfileStringA("CountryDailyOptimizer", "disable_map_3d_scene_render", "0", iniPath);
     }
+    if (GetPrivateProfileStringA("CountryDailyOptimizer", "loading_screen_throttle",
+                                  "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
+        strcmp(optionValue, "__missing__") == 0) {
+        WritePrivateProfileStringA("CountryDailyOptimizer", "loading_screen_throttle", "1", iniPath);
+    }
+    if (GetPrivateProfileStringA("CountryDailyOptimizer", "loading_screen_throttle_ms",
+                                  "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
+        strcmp(optionValue, "__missing__") == 0) {
+        WritePrivateProfileStringA("CountryDailyOptimizer", "loading_screen_throttle_ms", "50", iniPath);
+    }
+    if (GetPrivateProfileStringA("CountryDailyOptimizer", "fast_file_checksum",
+                                  "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
+        strcmp(optionValue, "__missing__") == 0) {
+        WritePrivateProfileStringA("CountryDailyOptimizer", "fast_file_checksum", "1", iniPath);
+    }
+    if (GetPrivateProfileStringA("CountryDailyOptimizer", "fast_texture_cache",
+                                  "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
+        strcmp(optionValue, "__missing__") == 0) {
+        WritePrivateProfileStringA("CountryDailyOptimizer", "fast_texture_cache", "1", iniPath);
+    }
+    if (GetPrivateProfileStringA("CountryDailyOptimizer", "fast_flags_cache",
+                                  "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
+        strcmp(optionValue, "__missing__") == 0) {
+        WritePrivateProfileStringA("CountryDailyOptimizer", "fast_flags_cache", "1", iniPath);
+    }
+    if (GetPrivateProfileStringA("CountryDailyOptimizer", "fast_file_io",
+                                  "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
+        strcmp(optionValue, "__missing__") == 0) {
+        WritePrivateProfileStringA("CountryDailyOptimizer", "fast_file_io", "1", iniPath);
+    }
+    if (GetPrivateProfileStringA("CountryDailyOptimizer", "fast_startup",
+                                  "__missing__", optionValue, sizeof(optionValue), iniPath) == 0 ||
+        strcmp(optionValue, "__missing__") == 0) {
+        WritePrivateProfileStringA("CountryDailyOptimizer", "fast_startup", "1", iniPath);
+    }
 
     g_skipEmptyDailyUpdate = GetPrivateProfileIntA("CountryDailyOptimizer",
         "skip_empty_country_daily_update", 0, iniPath) == 1;
@@ -2099,6 +2158,22 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
     }
     g_disableMap3DSceneRender = GetPrivateProfileIntA("CountryDailyOptimizer",
         "disable_map_3d_scene_render", 0, iniPath) == 1;
+    g_throttleLoadingScreen = GetPrivateProfileIntA("CountryDailyOptimizer",
+        "loading_screen_throttle", 1, iniPath) == 1;
+    g_loadingScreenThrottleMs = static_cast<uint32_t>(GetPrivateProfileIntA(
+        "CountryDailyOptimizer", "loading_screen_throttle_ms", 50, iniPath));
+    if (g_loadingScreenThrottleMs < 1) g_loadingScreenThrottleMs = 1;
+    if (g_loadingScreenThrottleMs > 1000) g_loadingScreenThrottleMs = 1000;
+    g_fastFileChecksum = GetPrivateProfileIntA("CountryDailyOptimizer",
+        "fast_file_checksum", 1, iniPath) == 1;
+    g_fastTextureCache = GetPrivateProfileIntA("CountryDailyOptimizer",
+        "fast_texture_cache", 1, iniPath) == 1;
+    g_fastFlagsCache = GetPrivateProfileIntA("CountryDailyOptimizer",
+        "fast_flags_cache", 1, iniPath) == 1;
+    g_fastFileIo = GetPrivateProfileIntA("CountryDailyOptimizer",
+        "fast_file_io", 1, iniPath) == 1;
+    g_fastStartup = GetPrivateProfileIntA("CountryDailyOptimizer",
+        "fast_startup", 1, iniPath) == 1;
     g_cleanupArmiesOfLandlessCountries = GetPrivateProfileIntA("CountryDailyOptimizer",
         "cleanup_armies_of_landless_countries", 0, iniPath) == 1;
     g_renderThreadCore = static_cast<uint32_t>(GetPrivateProfileIntA(
@@ -2325,6 +2400,7 @@ static void NormalizeModName(char* value) {
 struct ActiveModFolderInfo {
     char name[MAX_PATH];
     char folder[MAX_PATH];
+    char userDir[MAX_PATH];
 };
 
 static void NormalizePathSlashes(char* path) {
@@ -2348,20 +2424,23 @@ static bool PathExistsAsDirectory(const char* path) {
            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-// Read the path = "..." line of a .mod file. The key must start the line so
-// replace_path lines do not match; quoted and unquoted values are accepted.
-static bool ReadModDeclaredPath(const char* modFilePath, char* out, size_t outSize) {
-    if (!out || outSize == 0) return false;
+// Read a string key = "..." line of a .mod file (for example path or
+// user_dir). The key must start the line so replace_path lines do not match;
+// quoted and unquoted values are accepted.
+static bool ReadModStringValue(const char* modFilePath, const char* key,
+                               char* out, size_t outSize) {
+    if (!modFilePath || !key || !key[0] || !out || outSize == 0) return false;
     out[0] = '\0';
     FILE* f = nullptr;
     if (fopen_s(&f, modFilePath, "r") != 0 || !f) return false;
+    const size_t keyLength = strlen(key);
     char line[1024];
     bool found = false;
     while (fgets(line, sizeof(line), f)) {
         char* p = line;
         while (*p == ' ' || *p == '\t') ++p;
-        if (_strnicmp(p, "path", 4) != 0) continue;
-        char* q = p + 4;
+        if (_strnicmp(p, key, keyLength) != 0) continue;
+        char* q = p + keyLength;
         if (*q != ' ' && *q != '\t' && *q != '=') continue;
         while (*q == ' ' || *q == '\t') ++q;
         if (*q != '=') continue;
@@ -2384,6 +2463,10 @@ static bool ReadModDeclaredPath(const char* modFilePath, char* out, size_t outSi
     fclose(f);
     if (found) NormalizePathSlashes(out);
     return found;
+}
+
+static bool ReadModDeclaredPath(const char* modFilePath, char* out, size_t outSize) {
+    return ReadModStringValue(modFilePath, "path", out, outSize);
 }
 
 static bool FindModFileCandidate(const char* modArg, const char* gameDir,
@@ -2503,8 +2586,12 @@ static void AddActiveModCandidate(const char* token, bool equalsForm,
     char modFile[MAX_PATH * 2] = {};
     char declared[MAX_PATH] = {};
     char folder[MAX_PATH] = {};
+    char userDir[MAX_PATH] = {};
     const bool foundModFile = FindModFileCandidate(clean, gameDir, modFile,
                                                    sizeof(modFile));
+    if (foundModFile) {
+        ReadModStringValue(modFile, "user_dir", userDir, sizeof(userDir));
+    }
     if (foundModFile && ReadModDeclaredPath(modFile, declared, sizeof(declared)) &&
         declared[0]) {
         const bool absolute = (declared[0] == '\\' ||
@@ -2566,6 +2653,7 @@ static void AddActiveModCandidate(const char* token, bool equalsForm,
     }
     strncpy_s(mods[*count].folder, MAX_PATH, folder, _TRUNCATE);
     strncpy_s(mods[*count].name, MAX_PATH, name, _TRUNCATE);
+    strncpy_s(mods[*count].userDir, MAX_PATH, userDir, _TRUNCATE);
     ++*count;
 }
 
@@ -2620,6 +2708,11 @@ static int ResolveActiveMods(const char* gameDir, ActiveModFolderInfo* mods,
                 _snprintf_s(mods[count].folder, MAX_PATH, _TRUNCATE, "%s\\mod\\%s",
                             gameDir, name);
                 strncpy_s(mods[count].name, MAX_PATH, name, _TRUNCATE);
+                char modFile[MAX_PATH * 2] = {};
+                if (FindModFileCandidate(name, gameDir, modFile, sizeof(modFile))) {
+                    ReadModStringValue(modFile, "user_dir", mods[count].userDir,
+                                       MAX_PATH);
+                }
                 ++count;
             }
         }
@@ -3167,7 +3260,7 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
     ApplyGreatNationsCountOverride(modDefinesFolder[0] ? modDefinesFolder : nullptr,
                                    g_greatNationsCountOverride, logFunction);
     if (logFunction) {
-        logFunction("Country optimizer options: skip_empty_country_daily_update=%u skip_empty_country_prepass=%u cleanup_armies_of_landless_countries=%u render_thread_core=%lu ai_thread_core=%lu prefetch_country_relations=%u optimize_ai_target_lookup=%u great_nations_count_override=%lu keep_puppets_when_great_powers=%u block_puppets_from_great_powers=%u prefetch_pop_reset_chain=%u prefetch_pop_culture=%u prefetch_pop_religion=%u event_scan_interval_days=%lu disable_map_3d_scene_render=%u cancel_wars_with_missing_countries=%u date_trigger=%u fire_on_time=%u guard_missing_modifiers=%u host_only_kick=%u stable_checksum=%u auto_rehost=%u clean_state_on_menu=%u rehost_flush_frames=%lu host_lobby_wait_ms=%lu client_join_delay_ms=%lu auto_rehost_timeout_ms=%lu; config=%s log=%s",
+        logFunction("Country optimizer options: skip_empty_country_daily_update=%u skip_empty_country_prepass=%u cleanup_armies_of_landless_countries=%u render_thread_core=%lu ai_thread_core=%lu prefetch_country_relations=%u optimize_ai_target_lookup=%u great_nations_count_override=%lu keep_puppets_when_great_powers=%u block_puppets_from_great_powers=%u prefetch_pop_reset_chain=%u prefetch_pop_culture=%u prefetch_pop_religion=%u event_scan_interval_days=%lu disable_map_3d_scene_render=%u loading_screen_throttle=%u loading_screen_throttle_ms=%lu fast_file_checksum=%u fast_texture_cache=%u fast_flags_cache=%u fast_file_io=%u fast_startup=%u cancel_wars_with_missing_countries=%u date_trigger=%u fire_on_time=%u guard_missing_modifiers=%u host_only_kick=%u stable_checksum=%u auto_rehost=%u clean_state_on_menu=%u rehost_flush_frames=%lu host_lobby_wait_ms=%lu client_join_delay_ms=%lu auto_rehost_timeout_ms=%lu; config=%s log=%s",
                     static_cast<unsigned>(g_skipEmptyDailyUpdate),
                     static_cast<unsigned>(g_skipEmptyPrePass),
                     static_cast<unsigned>(g_cleanupArmiesOfLandlessCountries),
@@ -3183,6 +3276,13 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
                     static_cast<unsigned>(g_prefetchPopReligion),
                     static_cast<unsigned long>(g_eventScanIntervalDays),
                     static_cast<unsigned>(g_disableMap3DSceneRender),
+                    static_cast<unsigned>(g_throttleLoadingScreen),
+                    static_cast<unsigned long>(g_loadingScreenThrottleMs),
+                    static_cast<unsigned>(g_fastFileChecksum),
+                    static_cast<unsigned>(g_fastTextureCache),
+                    static_cast<unsigned>(g_fastFlagsCache),
+                    static_cast<unsigned>(g_fastFileIo),
+                    static_cast<unsigned>(g_fastStartup),
                     static_cast<unsigned>(g_cancelWarsWithMissingCountries),
                     static_cast<unsigned>(g_dateTrigger),
                     static_cast<unsigned>(g_fireOnTime),
@@ -8267,7 +8367,7 @@ bool InstallEntryHook(uintptr_t imageBase, uint32_t rva,
     auto* entry = reinterpret_cast<unsigned char*>(imageBase + rva);
     if (memcmp(entry, expected, copiedBytes) != 0) {
         if (g_log) {
-            g_log("join_password: prologue at RVA 0x%06X differs; native join retained",
+            g_log("entry hook at RVA 0x%06X differs; native behavior retained",
                   rva);
         }
         return false;
@@ -9536,6 +9636,2278 @@ bool InstallNativeKickGuard(uintptr_t imageBase) {
     return true;
 }
 
+// --- Loading screen redraw throttle -----------------------------------------
+// Port of the CK2/EU4 3.5 loadscreen.cpp change ("the loading screen no longer
+// redraws for every tiny step, which slowed down loading"): each loading step
+// that is finished in under 50 ms is not worth a full-screen clear, background
+// draw, text pass and Present. A step that also changes the background picture
+// (bChangePicture) always draws, exactly like the source patch.
+static ULONGLONG g_v2dllLoadScreenLastDrawTick = 0;
+
+
+
+int __cdecl v2dll_ShouldDrawLoadScreen(int bChangePicture) {
+    const ULONGLONG now = GetTickCount64();
+    if (bChangePicture || g_v2dllLoadScreenLastDrawTick == 0 ||
+        now - g_v2dllLoadScreenLastDrawTick >=
+            static_cast<ULONGLONG>(g_loadingScreenThrottleMs)) {
+        g_v2dllLoadScreenLastDrawTick = now;
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" __declspec(naked) void v2dll_LoadScreenThrottleThunk() {
+    // Entry hook for ShowBasicLoadText (__thiscall, RET 0x0C). Stack on entry:
+    // [esp] return, [esp+4] text, [esp+8] bClearScreen, [esp+0xc] bChangePicture.
+    // Skip the native call when throttled; the callee cleans the three args.
+    __asm {
+        pushfd
+        pushad
+
+        mov eax, dword ptr [esp + 48]
+        push eax
+        call v2dll_ShouldDrawLoadScreen
+        add esp, 4
+        mov dword ptr [esp + 28], eax
+        popad
+        popfd
+        test eax, eax
+        jz skip_load_screen_draw
+        jmp dword ptr [g_loadScreenTrampoline]
+    skip_load_screen_draw:
+        ret 0Ch
+    }
+}
+
+// --- Fast file checksum (exact replacement for FUN_009939A0) ----------------
+// FUN_006377A0 calls FUN_009DA400 for every game file during "Creating
+// checksum for all files". FUN_009DA400 opens the file and invokes the stream's
+// virtual checksum method FUN_009939A0, which reads 256 KiB chunks and runs a
+// per-byte mod-65535 loop (two conditional subtractions per byte). That loop
+// accounts for most of the ~10 s checksum phase. This replacement keeps the
+// same stream calls, chunking and return value, but folds 64-byte blocks with
+// SSE2 weighted sums and only reduces modulo 65535 once per block.
+constexpr uint32_t kPhysfsEofRva = 0x720740;  // VA 0x00B20740
+constexpr uint32_t kPhysfsReadRva = 0x7206E0; // VA 0x00B206E0
+typedef int (__cdecl* V2PhysfsEofFn)(void*);
+typedef int (__cdecl* V2PhysfsReadFn)(void*, void*, int, int);
+V2PhysfsEofFn g_v2dllPhysfsEof = nullptr;
+V2PhysfsReadFn g_v2dllPhysfsRead = nullptr;
+unsigned char* g_fileChecksumTrampoline = nullptr;
+
+alignas(16) static const short kChecksumWeights[8][8] = {
+    {64, 63, 62, 61, 60, 59, 58, 57},
+    {56, 55, 54, 53, 52, 51, 50, 49},
+    {48, 47, 46, 45, 44, 43, 42, 41},
+    {40, 39, 38, 37, 36, 35, 34, 33},
+    {32, 31, 30, 29, 28, 27, 26, 25},
+    {24, 23, 22, 21, 20, 19, 18, 17},
+    {16, 15, 14, 13, 12, 11, 10, 9},
+    {8, 7, 6, 5, 4, 3, 2, 1},
+};
+
+static inline uint32_t V2ChecksumReduceMod65535(uint64_t value) {
+    value = (value & 0xFFFFu) + (value >> 16);
+    value = (value & 0xFFFFu) + (value >> 16);
+    if (value >= 65535u) value -= 65535u;
+    return static_cast<uint32_t>(value);
+}
+
+// Fold one already-read buffer into the running pair of sums. The native
+// checksum produces a = sum(bytes) and b = sum of running prefix sums, both
+// modulo 65535; a 64-byte block adds weighted = sum(byte[i] * (64 - i)) to b
+// and blockSum to a.
+static inline void V2ChecksumConsume(const unsigned char* buffer, int got,
+                                     uint32_t* pa, uint32_t* pb,
+                                     bool* pAnyNonZero) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i w0 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[0]));
+    const __m128i w1 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[1]));
+    const __m128i w2 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[2]));
+    const __m128i w3 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[3]));
+    const __m128i w4 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[4]));
+    const __m128i w5 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[5]));
+    const __m128i w6 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[6]));
+    const __m128i w7 = _mm_load_si128(reinterpret_cast<const __m128i*>(kChecksumWeights[7]));
+    uint32_t a = *pa;
+    uint32_t b = *pb;
+    bool anyNonZero = *pAnyNonZero;
+    int offset = 0;
+    while (offset + 64 <= got) {
+        const unsigned char* p = buffer + offset;
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
+        const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48));
+
+        __m128i acc = _mm_madd_epi16(_mm_unpacklo_epi8(v0, zero), w0);
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpackhi_epi8(v0, zero), w1));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi8(v1, zero), w2));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpackhi_epi8(v1, zero), w3));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi8(v2, zero), w4));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpackhi_epi8(v2, zero), w5));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi8(v3, zero), w6));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpackhi_epi8(v3, zero), w7));
+        __m128i h = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(1, 0, 3, 2)));
+        h = _mm_add_epi32(h, _mm_shuffle_epi32(h, _MM_SHUFFLE(2, 3, 0, 1)));
+        const uint32_t weighted = static_cast<uint32_t>(_mm_cvtsi128_si32(h));
+
+        __m128i sad = _mm_sad_epu8(v0, zero);
+        sad = _mm_add_epi64(sad, _mm_sad_epu8(v1, zero));
+        sad = _mm_add_epi64(sad, _mm_sad_epu8(v2, zero));
+        sad = _mm_add_epi64(sad, _mm_sad_epu8(v3, zero));
+        const uint32_t blockSum =
+            static_cast<uint32_t>(_mm_cvtsi128_si32(sad)) +
+            static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(sad, 8)));
+        if (blockSum != 0) anyNonZero = true;
+
+        b = V2ChecksumReduceMod65535(
+            static_cast<uint64_t>(b) + 64ull * a + weighted);
+        a = V2ChecksumReduceMod65535(static_cast<uint64_t>(a) + blockSum);
+        offset += 64;
+    }
+    for (int i = offset; i < got; ++i) {
+        const uint32_t value = buffer[i];
+        if (value != 0) anyNonZero = true;
+        a += value;
+        if (a >= 65535u) a -= 65535u;
+        b += a;
+        if (b >= 65535u) b -= 65535u;
+    }
+    *pa = a;
+    *pb = b;
+    *pAnyNonZero = anyNonZero;
+}
+
+int __cdecl v2dll_FastFileChecksumCall(void* self, int limit) {
+    if (!self || !g_v2dllPhysfsEof || !g_v2dllPhysfsRead) return 0;
+    void** vtable = *reinterpret_cast<void***>(self);
+    if (!vtable) return 0;
+    if (limit == -1) {
+        typedef int (__thiscall* GetSizeFn)(void*);
+        GetSizeFn getSize = reinterpret_cast<GetSizeFn>(vtable[0x38 / 4]);
+        limit = getSize(self);
+    }
+    typedef void (__thiscall* RewindFn)(void*);
+    RewindFn rewind = reinterpret_cast<RewindFn>(vtable[0x30 / 4]);
+    rewind(self);
+    unsigned char* const handleField = static_cast<unsigned char*>(self) + 0x30;
+
+    unsigned char buffer[0x40000];
+    uint32_t a = 0; // high 16-bit half of the native return value
+    uint32_t b = 0; // low 16-bit half of the native return value
+    bool anyNonZero = false;
+    int total = 0;
+    while (true) {
+        if (g_v2dllPhysfsEof(*reinterpret_cast<void**>(handleField)) != 0) break;
+        if (total >= limit) break;
+        int want = limit - total;
+        if (want > 0x40000) want = 0x40000;
+        const int got = g_v2dllPhysfsRead(
+            *reinterpret_cast<void**>(handleField), buffer, 1, want);
+        if (got <= 0) break;
+        V2ChecksumConsume(buffer, got, &a, &b, &anyNonZero);
+        total += got;
+    }
+    // The native byte loop leaves 0xFFFF (not 0) once a half reached a
+    // non-zero multiple of 65535; reproduce that exact representation.
+    if (anyNonZero) {
+        if (a == 0) a = 65535;
+        if (b == 0) b = 65535;
+    }
+    return static_cast<int>((a << 16) | b);
+}
+
+extern "C" __declspec(naked) void v2dll_FastFileChecksumThunk() {
+    // Entry hook for FUN_009939A0 (__thiscall(self=ECX, limit), RET 4).
+    __asm {
+        push dword ptr [esp + 4]
+        push ecx
+        call v2dll_FastFileChecksumCall
+        add esp, 8
+        ret 4
+    }
+}
+
+// --- Cached/direct file checksum entry (exact replacement for FUN_009DA400) --
+// Profiling showed the SSE2 stream method itself now runs in ~0.6 s total, while
+// "Creating checksum for all files" still spends ~8 s opening and closing each
+// file through PHYSFS (~1-2 ms per file on Windows). FUN_009DA400(std::string*)
+// is the per-file entry used by the startup checksum pass. This hook resolves
+// the virtual path to its physical file (active mod overlay, then game folder
+// as PHYSFS fallback, with the native routine as fallback whenever the
+// resolution is ambiguous), reads it directly with Win32 and caches the exact
+// native 32-bit result per physical path + size + last-write-time in a small
+// binary file next to the plugin. A cache hit never touches the file.
+constexpr uint32_t kFileChecksumEntryRva = 0x5DA400;
+typedef int (__fastcall* V2FileChecksumEntryFn)(void*);
+static V2FileChecksumEntryFn g_fileChecksumEntryOrig = nullptr;
+static unsigned char* g_fileChecksumEntryTrampoline = nullptr;
+
+struct V2ChecksumCacheEntry {
+    std::string path;
+    uint64_t size;
+    uint64_t mtime;
+    uint32_t checksum;
+    int next;
+};
+static const int kChecksumCacheBucketCount = 16384;
+static std::vector<V2ChecksumCacheEntry> g_checksumCacheEntries;
+static std::vector<int> g_checksumCacheBuckets;
+static bool g_checksumCacheLoaded = false;
+static bool g_checksumCacheSaveDisabled = false;
+static int g_checksumCacheDirty = 0;
+static char g_checksumCacheFile[MAX_PATH * 2] = {};
+static std::string g_checksumGameDir;
+static std::vector<std::string> g_checksumModDirs;
+static std::vector<std::string> g_checksumReplacePrefixes;
+static bool g_checksumPathsReady = false;
+
+static uint32_t V2ChecksumHashString(const std::string& value) {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < value.size(); ++i) {
+        hash ^= static_cast<unsigned char>(value[i]);
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static void V2ChecksumLowerPath(const char* path, std::string* outKey) {
+    if (!outKey) return;
+    outKey->assign(path ? path : "");
+    for (size_t i = 0; i < outKey->size(); ++i) {
+        char c = (*outKey)[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        else if (c == '/') c = '\\';
+        (*outKey)[i] = c;
+    }
+}
+
+static void V2ChecksumCacheAddLoaded(const std::string& path, uint64_t size,
+                                     uint64_t mtime, uint32_t checksum) {
+    V2ChecksumCacheEntry entry;
+    entry.path = path;
+    entry.size = size;
+    entry.mtime = mtime;
+    entry.checksum = checksum;
+    const int bucket = static_cast<int>(
+        V2ChecksumHashString(path) & (kChecksumCacheBucketCount - 1));
+    entry.next = g_checksumCacheBuckets[bucket];
+    g_checksumCacheBuckets[bucket] = static_cast<int>(g_checksumCacheEntries.size());
+    g_checksumCacheEntries.push_back(entry);
+}
+
+static void V2ChecksumCacheLoad() {
+    g_checksumCacheBuckets.assign(kChecksumCacheBucketCount, -1);
+    g_checksumCacheEntries.clear();
+    g_checksumCacheLoaded = true;
+    if (!g_checksumCacheFile[0]) return;
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_checksumCacheFile, "rb") != 0 || !f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    const long length = ftell(f);
+    if (length < 12 || length > 64 * 1024 * 1024) { fclose(f); return; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return; }
+    std::vector<unsigned char> data(static_cast<size_t>(length));
+    const bool readOk = fread(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    if (!readOk) return;
+    const unsigned char* p = data.data();
+    const unsigned char* end = p + data.size();
+    uint32_t magic = 0, version = 0, count = 0;
+    memcpy(&magic, p, 4); p += 4;
+    memcpy(&version, p, 4); p += 4;
+    memcpy(&count, p, 4); p += 4;
+    if (magic != 0x32434356u || version != 1 || count > 200000) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (end - p < 22) break;
+        uint16_t pathLen = 0;
+        uint32_t checksum = 0;
+        uint64_t size = 0, mtime = 0;
+        memcpy(&pathLen, p, 2); p += 2;
+        memcpy(&checksum, p, 4); p += 4;
+        memcpy(&size, p, 8); p += 8;
+        memcpy(&mtime, p, 8); p += 8;
+        if (pathLen == 0 || pathLen > 1024 || end - p < pathLen) break;
+        std::string path(reinterpret_cast<const char*>(p), pathLen);
+        p += pathLen;
+        V2ChecksumCacheAddLoaded(path, size, mtime, checksum);
+    }
+}
+
+static void V2ChecksumCacheSave() {
+    if (!g_checksumCacheLoaded || g_checksumCacheSaveDisabled ||
+        !g_checksumCacheFile[0] || g_checksumCacheDirty == 0) {
+        return;
+    }
+    std::vector<unsigned char> data;
+    data.reserve(12 + g_checksumCacheEntries.size() * 64);
+    auto put = [&data](const void* source, size_t bytes) {
+        const unsigned char* begin = static_cast<const unsigned char*>(source);
+        data.insert(data.end(), begin, begin + bytes);
+    };
+    const uint32_t magic = 0x32434356u;
+    const uint32_t version = 1;
+    const uint32_t count = static_cast<uint32_t>(g_checksumCacheEntries.size());
+    put(&magic, 4);
+    put(&version, 4);
+    put(&count, 4);
+    for (size_t i = 0; i < g_checksumCacheEntries.size(); ++i) {
+        const V2ChecksumCacheEntry& entry = g_checksumCacheEntries[i];
+        const uint16_t pathLen = static_cast<uint16_t>(
+            entry.path.size() > 1024 ? 1024 : entry.path.size());
+        put(&pathLen, 2);
+        put(&entry.checksum, 4);
+        put(&entry.size, 8);
+        put(&entry.mtime, 8);
+        put(entry.path.data(), pathLen);
+    }
+    char tmp[MAX_PATH * 2 + 32] = {};
+    _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "%s.%lu.tmp", g_checksumCacheFile,
+                static_cast<unsigned long>(GetCurrentProcessId()));
+    FILE* f = nullptr;
+    if (fopen_s(&f, tmp, "wb") != 0 || !f) {
+        g_checksumCacheSaveDisabled = true;
+        return;
+    }
+    const bool writeOk = fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    if (!writeOk || !MoveFileExA(tmp, g_checksumCacheFile, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileA(tmp);
+        g_checksumCacheSaveDisabled = true;
+        return;
+    }
+    g_checksumCacheDirty = 0;
+}
+
+static const V2ChecksumCacheEntry* V2ChecksumCacheFind(const std::string& path,
+                                                       uint64_t size,
+                                                       uint64_t mtime) {
+    if (!g_checksumCacheLoaded) return nullptr;
+    const int bucket = static_cast<int>(
+        V2ChecksumHashString(path) & (kChecksumCacheBucketCount - 1));
+    for (int i = g_checksumCacheBuckets[bucket]; i >= 0;
+         i = g_checksumCacheEntries[i].next) {
+        const V2ChecksumCacheEntry& entry = g_checksumCacheEntries[i];
+        if (entry.size == size && entry.mtime == mtime && entry.path == path) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+static void V2ChecksumCacheStore(const std::string& path, uint64_t size,
+                                 uint64_t mtime, uint32_t checksum) {
+    if (!g_checksumCacheLoaded) return;
+    const int bucket = static_cast<int>(
+        V2ChecksumHashString(path) & (kChecksumCacheBucketCount - 1));
+    for (int i = g_checksumCacheBuckets[bucket]; i >= 0;
+         i = g_checksumCacheEntries[i].next) {
+        V2ChecksumCacheEntry& entry = g_checksumCacheEntries[i];
+        if (entry.path == path) {
+            entry.size = size;
+            entry.mtime = mtime;
+            entry.checksum = checksum;
+            ++g_checksumCacheDirty;
+            if (g_checksumCacheDirty >= 256) V2ChecksumCacheSave();
+            return;
+        }
+    }
+    if (g_checksumCacheEntries.size() >= 200000) return;
+    V2ChecksumCacheEntry entry;
+    entry.path = path;
+    entry.size = size;
+    entry.mtime = mtime;
+    entry.checksum = checksum;
+    entry.next = g_checksumCacheBuckets[bucket];
+    g_checksumCacheEntries.push_back(entry);
+    g_checksumCacheBuckets[bucket] =
+        static_cast<int>(g_checksumCacheEntries.size() - 1);
+    ++g_checksumCacheDirty;
+    if (g_checksumCacheDirty >= 256) V2ChecksumCacheSave();
+}
+
+static void V2ChecksumReadReplacePaths(const std::string& modFolder) {
+    char modFile[MAX_PATH * 2] = {};
+    _snprintf_s(modFile, sizeof(modFile), _TRUNCATE, "%s.mod", modFolder.c_str());
+    if (!PathExistsAsFile(modFile)) {
+        char gameDir[MAX_PATH] = {};
+        if (!GetGameDirectory(gameDir, sizeof(gameDir))) return;
+        const char* scan = GetCommandLineA();
+        while (scan && *scan) {
+            const char* hit = nullptr;
+            bool equalsForm = false;
+            for (const char* q = scan; *q; ++q) {
+                if (q[0] == '-' &&
+                    (q[1] == 'm' || q[1] == 'M') &&
+                    (q[2] == 'o' || q[2] == 'O') &&
+                    (q[3] == 'd' || q[3] == 'D')) {
+                    if (q[4] == '=') { hit = q; equalsForm = true; break; }
+                    if (q[4] == ' ' || q[4] == '\t') { hit = q; equalsForm = false; break; }
+                }
+            }
+            if (!hit) break;
+            char token[MAX_PATH] = {};
+            const char* consumed = ParseModArgValue(hit + 5, equalsForm, token,
+                                                    sizeof(token));
+            char candidate[MAX_PATH * 2] = {};
+            if (token[0] &&
+                FindModFileCandidate(token, gameDir, candidate, sizeof(candidate))) {
+                char declared[MAX_PATH] = {};
+                if (ReadModDeclaredPath(candidate, declared, sizeof(declared)) &&
+                    declared[0]) {
+                    char folder[MAX_PATH] = {};
+                    if (declared[0] == '\\' ||
+                        (strlen(declared) >= 2 && declared[1] == ':')) {
+                        strncpy_s(folder, sizeof(folder), declared, _TRUNCATE);
+                    } else {
+                        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%s\\%s",
+                                    gameDir, declared);
+                    }
+                    if (_stricmp(folder, modFolder.c_str()) == 0) {
+                        strncpy_s(modFile, sizeof(modFile), candidate, _TRUNCATE);
+                        break;
+                    }
+                }
+            }
+            if (!consumed || consumed <= hit) consumed = hit + 5;
+            scan = consumed;
+        }
+    }
+    if (!PathExistsAsFile(modFile)) return;
+    FILE* f = nullptr;
+    if (fopen_s(&f, modFile, "r") != 0 || !f) return;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (_strnicmp(p, "replace_path", 12) != 0) continue;
+        char* q = p + 12;
+        if (*q != ' ' && *q != '\t' && *q != '=') continue;
+        while (*q == ' ' || *q == '\t') ++q;
+        if (*q != '=') continue;
+        ++q;
+        while (*q == ' ' || *q == '\t') ++q;
+        const bool quoted = (*q == '"');
+        if (quoted) ++q;
+        std::string prefix;
+        while (*q && *q != '\r' && *q != '\n' &&
+               (quoted ? *q != '"' : (*q != ' ' && *q != '\t' && *q != '#'))) {
+            char c = *q++;
+            if (c == '\\') c = '/';
+            else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            prefix.push_back(c);
+        }
+        while (prefix.size() > 1 && prefix[prefix.size() - 1] == '/') {
+            prefix.erase(prefix.size() - 1);
+        }
+        if (!prefix.empty()) g_checksumReplacePrefixes.push_back(prefix);
+    }
+    fclose(f);
+}
+
+// Native FUN_00992240 only applies the replace_path filter when the directory
+// string it is asked to enumerate is EXACTLY a replace_path entry (top-level
+// directory); nested subdirectories fall through to the normal PHYSFS union.
+static bool V2ChecksumDirIsReplacedExact(const std::string& relLowerForward) {
+    for (size_t i = 0; i < g_checksumReplacePrefixes.size(); ++i) {
+        if (relLowerForward == g_checksumReplacePrefixes[i]) return true;
+    }
+    return false;
+}
+
+static void V2ChecksumEnsurePaths() {
+    if (g_checksumPathsReady) return;
+    g_checksumPathsReady = true;
+    char gameDir[MAX_PATH] = {};
+    if (GetGameDirectory(gameDir, sizeof(gameDir))) g_checksumGameDir = gameDir;
+    ActiveModFolderInfo mods[8];
+    const int count = CollectActiveModFolders(mods, 8);
+    for (int i = 0; i < count; ++i) g_checksumModDirs.push_back(mods[i].folder);
+    if (g_checksumModDirs.empty() && g_modFolderPath[0]) {
+        g_checksumModDirs.push_back(g_modFolderPath);
+    }
+    if (!g_checksumModDirs.empty()) V2ChecksumReadReplacePaths(g_checksumModDirs[0]);
+    char pluginDir[MAX_PATH] = {};
+    if (GetPluginDirectory(pluginDir, sizeof(pluginDir))) {
+        _snprintf_s(g_checksumCacheFile, sizeof(g_checksumCacheFile), _TRUNCATE,
+                    "%s\\v2dll_checksum_cache.bin", pluginDir);
+    }
+    V2ChecksumCacheLoad();
+}
+
+static bool V2ChecksumGetFileInfo(const std::string& path, uint64_t* outSize,
+                                  uint64_t* outMtime) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) {
+        return false;
+    }
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    ULARGE_INTEGER size;
+    size.HighPart = data.nFileSizeHigh;
+    size.LowPart = data.nFileSizeLow;
+    ULARGE_INTEGER mtime;
+    mtime.HighPart = data.ftLastWriteTime.dwHighDateTime;
+    mtime.LowPart = data.ftLastWriteTime.dwLowDateTime;
+    *outSize = size.QuadPart;
+    *outMtime = mtime.QuadPart;
+    return true;
+}
+
+static bool V2ChecksumResolvePhysical(const char* virtualPath,
+                                      std::string* outPath, uint64_t* outSize,
+                                      uint64_t* outMtime) {
+    if (!virtualPath || !virtualPath[0]) return false;
+    char rel[MAX_PATH * 2] = {};
+    const char* p = virtualPath;
+    while (*p == '/' || *p == '\\') ++p;
+    if (!*p) return false;
+    size_t relLen = 0;
+    for (; *p; ++p) {
+        char c = *p;
+        if (c == '/') c = '\\';
+        if (c == ':' || relLen + 1 >= sizeof(rel)) return false;
+        rel[relLen++] = c;
+    }
+    rel[relLen] = '\0';
+    for (size_t i = 0; i + 1 < relLen; ++i) {
+        if (rel[i] == '.' && rel[i + 1] == '.' &&
+            (i == 0 || rel[i - 1] == '\\') &&
+            (i + 2 == relLen || rel[i + 2] == '\\')) {
+            return false;
+        }
+    }
+    const bool singleMod = g_checksumModDirs.size() <= 1;
+    std::string winner;
+    uint64_t winnerSize = 0, winnerMtime = 0;
+    int hits = 0;
+    for (size_t i = 0; i < g_checksumModDirs.size(); ++i) {
+        const std::string candidate = g_checksumModDirs[i] + "\\" + rel;
+        uint64_t size = 0, mtime = 0;
+        if (!V2ChecksumGetFileInfo(candidate, &size, &mtime)) continue;
+        if (singleMod) {
+            *outPath = candidate;
+            *outSize = size;
+            *outMtime = mtime;
+            return true;
+        }
+        winner = candidate;
+        winnerSize = size;
+        winnerMtime = mtime;
+        ++hits;
+    }
+    // PHYSFS keeps the base game folder visible under the mod as a fallback
+    // even for replace_path directories (the mod simply overrides same-named
+    // files); mirror that overlay so the enumerated file set is identical.
+    if (!g_checksumGameDir.empty()) {
+        const std::string candidate = g_checksumGameDir + "\\" + rel;
+        uint64_t size = 0, mtime = 0;
+        if (V2ChecksumGetFileInfo(candidate, &size, &mtime)) {
+            if (singleMod) {
+                if (hits == 0) {
+                    *outPath = candidate;
+                    *outSize = size;
+                    *outMtime = mtime;
+                    return true;
+                }
+            } else {
+                winner = candidate;
+                winnerSize = size;
+                winnerMtime = mtime;
+                ++hits;
+            }
+        }
+    }
+    if (!singleMod && hits == 1) {
+        *outPath = winner;
+        *outSize = winnerSize;
+        *outMtime = winnerMtime;
+        return true;
+    }
+    return false;
+}
+
+static bool V2ChecksumComputePhysicalFile(const char* physicalPath,
+                                          uint32_t* outChecksum) {
+    HANDLE h = CreateFileA(physicalPath, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    unsigned char buffer[0x10000];
+    uint32_t a = 0;
+    uint32_t b = 0;
+    bool anyNonZero = false;
+    bool ok = true;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, buffer, sizeof(buffer), &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (got == 0) break;
+        V2ChecksumConsume(buffer, static_cast<int>(got), &a, &b, &anyNonZero);
+    }
+    CloseHandle(h);
+    if (!ok) return false;
+    if (anyNonZero) {
+        if (a == 0) a = 65535;
+        if (b == 0) b = 65535;
+    }
+    *outChecksum = (a << 16) | b;
+    return true;
+}
+
+static bool V2ChecksumVirtualFile(const char* virtualPath, uint32_t* outChecksum) {
+    if (!virtualPath || !virtualPath[0] || !outChecksum) return false;
+    V2ChecksumEnsurePaths();
+    std::string physical;
+    uint64_t size = 0, mtime = 0;
+    if (!V2ChecksumResolvePhysical(virtualPath, &physical, &size, &mtime)) return false;
+    std::string key;
+    V2ChecksumLowerPath(physical.c_str(), &key);
+    const V2ChecksumCacheEntry* cached = V2ChecksumCacheFind(key, size, mtime);
+    if (cached) {
+        *outChecksum = cached->checksum;
+        return true;
+    }
+    uint32_t checksum = 0;
+    if (!V2ChecksumComputePhysicalFile(physical.c_str(), &checksum)) return false;
+    V2ChecksumCacheStore(key, size, mtime, checksum);
+    *outChecksum = checksum;
+    return true;
+}
+
+static int __cdecl V2ChecksumEntryCore(void* pathString) {
+    if (!pathString || !g_fileChecksumEntryOrig) return 0;
+    const unsigned char* bytes = static_cast<const unsigned char*>(pathString);
+    uint32_t capacity = 0;
+    memcpy(&capacity, bytes + 0x14, sizeof(capacity));
+    const char* virtualPath = capacity >= 0x10
+        ? *reinterpret_cast<const char* const*>(bytes)
+        : reinterpret_cast<const char*>(bytes);
+    if (!virtualPath || !virtualPath[0]) return 0;
+    uint32_t checksum = 0;
+    if (V2ChecksumVirtualFile(virtualPath, &checksum)) {
+        return static_cast<int>(checksum);
+    }
+    return g_fileChecksumEntryOrig(pathString);
+}
+
+// --- Fast directory checksum walk (exact replacement for FUN_009DA4B0) ------
+// FUN_009DA4B0(this, dir, ext, recursive) is called ~39 times by the startup
+// checksum pass. It enumerated every directory through PHYSFS, resolved the
+// real directory of each entry and built std::string paths for ~4,900 files;
+// with the per-file hook cached that enumeration was nearly all the remaining
+// ~5 s of the checksum phase. This replacement walks the same physical overlay
+// (mod folder first, then game folder fallback, as PHYSFS exposes it even for
+// replace_path directories) with FindFirstFileA, de-duplicates names
+// case-insensitively, keeps the
+// native extension suffix filter, and feeds each virtual path through the same
+// exact cached/direct checksum. Any unexpected layout falls back to the native
+// routine for the whole subtree.
+constexpr uint32_t kDirChecksumRva = 0x5DA4B0;
+typedef void (__fastcall* V2DirChecksumFn)(void*, void*, const char*, const char*, int);
+static V2DirChecksumFn g_dirChecksumOrig = nullptr;
+static unsigned char* g_dirChecksumTrampoline = nullptr;
+
+struct V2FastDirItem {
+    std::string name;
+    bool isDir;
+    bool fromMod;
+};
+
+static void V2FastDirScanPhysical(const std::string& physicalDir, bool fromMod,
+                                  std::vector<V2FastDirItem>* items,
+                                  bool* anyBase) {
+    const DWORD attributes = GetFileAttributesA(physicalDir.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return;
+    }
+    *anyBase = true;
+    const std::string pattern = physicalDir + "\\*";
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 ||
+            strcmp(fd.cFileName, "..") == 0 ||
+            strcmp(fd.cFileName, ".svn") == 0) {
+            continue;
+        }
+        // PHYSFS merges mounts case-sensitively on its own list: an exact
+        // same-case name is shadowed by the first (mod) mount, but a
+        // case-variant name from a lower-priority mount also shows up.
+        bool duplicate = false;
+        for (size_t i = 0; i < items->size(); ++i) {
+            if (strcmp((*items)[i].name.c_str(), fd.cFileName) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        V2FastDirItem item;
+        item.name = fd.cFileName;
+        item.isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        item.fromMod = fromMod;
+        items->push_back(item);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+static bool V2FastDirWalk(const std::string& dir, const std::string& ext,
+                          bool recursive, uint32_t* sum) {
+    std::string dirForward;
+    dirForward.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); ++i) {
+        char c = dir[i];
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        dirForward.push_back(c);
+    }
+    const bool modOnlyHere = V2ChecksumDirIsReplacedExact(dirForward);
+    std::vector<V2FastDirItem> items;
+    bool anyBase = false;
+    for (size_t m = 0; m < g_checksumModDirs.size(); ++m) {
+        V2FastDirScanPhysical(g_checksumModDirs[m] + "\\" + dir, true, &items, &anyBase);
+    }
+    if (!g_checksumGameDir.empty()) {
+        V2FastDirScanPhysical(g_checksumGameDir + "\\" + dir, false, &items, &anyBase);
+    }
+    if (!anyBase) return false;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].isDir) continue;
+        if (modOnlyHere && !items[i].fromMod) continue;
+        const std::string& name = items[i].name;
+        if (name.size() < ext.size() ||
+            memcmp(name.data() + name.size() - ext.size(), ext.data(),
+                   ext.size()) != 0) {
+            continue;
+        }
+        const std::string virtualPath = dir + "\\" + name;
+        uint32_t checksum = 0;
+        if (!V2ChecksumVirtualFile(virtualPath.c_str(), &checksum)) return false;
+        *sum += checksum;
+    }
+    if (recursive) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!items[i].isDir) continue;
+            const std::string child = dir + "\\" + items[i].name;
+            if (!V2FastDirWalk(child, ext, true, sum)) return false;
+        }
+    }
+    return true;
+}
+
+static void __fastcall v2dll_FastDirChecksum(void* self, void* unusedEdx,
+                                             const char* dir, const char* ext,
+                                             int recursive) {
+    (void)unusedEdx;
+    if (!g_dirChecksumOrig) return;
+    bool useFast = self && dir && dir[0] && ext && g_fastFileChecksum;
+    std::string normalized;
+    if (useFast) {
+        V2ChecksumEnsurePaths();
+        if (g_checksumModDirs.size() > 1) useFast = false;
+    }
+    if (useFast) {
+        const char* p = dir;
+        while (*p == '/' || *p == '\\') ++p;
+        if (!*p) {
+            useFast = false;
+        } else {
+            for (; *p; ++p) {
+                char c = *p;
+                if (c == '/') c = '\\';
+                if (c == ':') { useFast = false; break; }
+                normalized.push_back(c);
+            }
+            while (!normalized.empty() && normalized[normalized.size() - 1] == '\\') {
+                normalized.erase(normalized.size() - 1);
+            }
+            if (normalized.empty()) useFast = false;
+        }
+        if (useFast) {
+            for (size_t i = 0; i + 1 < normalized.size(); ++i) {
+                if (normalized[i] == '.' && normalized[i + 1] == '.' &&
+                    (i == 0 || normalized[i - 1] == '\\') &&
+                    (i + 2 == normalized.size() || normalized[i + 2] == '\\')) {
+                    useFast = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (useFast) {
+        uint32_t sum = 0;
+        if (V2FastDirWalk(normalized, std::string(ext), recursive != 0, &sum)) {
+            *reinterpret_cast<uint32_t*>(static_cast<char*>(self) + 0x10) += sum;
+            return;
+        }
+    }
+    g_dirChecksumOrig(self, nullptr, dir, ext, recursive);
+}
+
+extern "C" __declspec(naked) void v2dll_FileChecksumEntryThunk() {
+    // Entry hook for FUN_009DA400 (__fastcall(std::string* path=ECX)).
+    __asm {
+        push ecx
+        call V2ChecksumEntryCore
+        add esp, 4
+        ret
+    }
+}
+
+// --- Fast texture cache (cached DDS of D3DX-created textures) ---------------
+// D3DXCreateTextureFromFileInMemoryEx is called for hundreds of DDS/TGA/BMP
+// images during startup (UI, map terrain, flag atlases). Patch.dll forces DXT1
+// for the flag atlases; other call sites load with Format=D3DFMT_UNKNOWN and
+// D3DX performs format conversion/resampling (for example the 3744x1440 DXT5
+// colormap or the 24-bit 2048x2048 terrain sheets) on every start. This hook
+// wraps the real d3dx9_41 export: for managed-pool, default-size, single-mip /
+// from-file loads of at least 256 KiB it keeps a DDS copy of the exact texture
+// D3DX produced (all mip levels, actual format, plus the D3DXIMAGE_INFO for
+// the source file), keyed by a hash of the input bytes and the call parameters.
+// Later starts feed that DDS to D3DX, which only copies the stored
+// blocks/rows; the created texture and reported image info are identical.
+typedef HRESULT (__stdcall* V2D3dxCreateTexFromMemExFn)(
+    void* device, const void* data, UINT size, UINT width, UINT height,
+    UINT mipLevels, DWORD usage, DWORD format, DWORD pool, DWORD filter,
+    DWORD mipFilter, DWORD colorKey, void* srcInfo, void* palette,
+    void** texture);
+
+struct V2LockedRect { int Pitch; void* pBits; };
+
+static char g_textureCacheDir[MAX_PATH * 2] = {};
+static V2D3dxCreateTexFromMemExFn g_d3dxCreateTexFromMemExTrampoline = nullptr;
+
+// Path-keyed aliases for the flag atlas TGAs: when the VFS opens a
+// gfx/flags/flagfiles*.tga, an existing cached DDS (keyed by virtual path +
+// source size + mtime) is served instead of the 16 MB TGA; the D3DX hook writes
+// the alias after compressing/saving the atlas. The D3DX hook also restores
+// the original TGA D3DXIMAGE_INFO from the cached .info sidecar.
+static char g_vfsAtlasAliasKey[48] = {};
+static volatile LONG g_vfsAtlasPendingTga = 0;
+static char g_vfsServedDdsSidecar[MAX_PATH * 2 + 40] = {};
+static volatile LONG g_vfsServedDdsPending = 0;
+
+static char V2AsciiLower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+static bool V2VfsIsFlagAtlasVirtualPath(const char* path) {
+    if (!path) return false;
+    const char* p = path;
+    while (*p == '/' || *p == '\\') ++p;
+    static const char prefix[] = "gfx/flags/flagfiles";
+    for (size_t i = 0; prefix[i]; ++i) {
+        if (!p[i]) return false;
+        char c = V2AsciiLower(p[i]);
+        if (c == '\\') c = '/';
+        if (c != prefix[i]) return false;
+    }
+    const size_t len = strlen(p);
+    if (len < sizeof(prefix) - 1 + 4) return false;
+    const char* tail = p + len - 4;
+    return tail[0] == '.' && V2AsciiLower(tail[1]) == 't' &&
+           V2AsciiLower(tail[2]) == 'g' && V2AsciiLower(tail[3]) == 'a';
+}
+
+static uint64_t V2VfsAtlasAliasKey(const char* virtualPath, uint64_t size,
+                                   uint64_t mtime) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char* p = virtualPath; p && *p; ++p) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (c == '/') c = '\\';
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    h ^= size;
+    h *= 0x9E3779B185EBCA87ULL;
+    h ^= mtime;
+    h *= 0xC2B2AE3D27D4EB4FULL;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static bool V2VfsDdsBasenameValid(const char* s) {
+    if (!s || !s[0]) return false;
+    for (const char* p = s; *p; ++p) {
+        const char c = *p;
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static void V2VfsWriteAtlasAlias(const char* ddsPath) {
+    if (InterlockedExchange(&g_vfsAtlasPendingTga, 0) == 0) return;
+    if (!ddsPath || !g_textureCacheDir[0] || !g_vfsAtlasAliasKey[0]) return;
+    const char* base = strrchr(ddsPath, '\\');
+    base = base ? base + 1 : ddsPath;
+    char aliasPath[MAX_PATH * 2 + 96];
+    if (_snprintf_s(aliasPath, sizeof(aliasPath), _TRUNCATE, "%s\\alias_%s.txt",
+                    g_textureCacheDir, g_vfsAtlasAliasKey) < 0) {
+        return;
+    }
+    char tmp[MAX_PATH * 2 + 128];
+    _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "%s.%lu.tmp", aliasPath,
+                static_cast<unsigned long>(GetCurrentProcessId()));
+    FILE* f = nullptr;
+    if (fopen_s(&f, tmp, "wb") == 0 && f) {
+        const size_t n = strlen(base);
+        const bool ok = fwrite(base, 1, n, f) == n;
+        fclose(f);
+        if (ok) {
+            MoveFileExA(tmp, aliasPath, MOVEFILE_REPLACE_EXISTING);
+        } else {
+            DeleteFileA(tmp);
+        }
+    }
+}
+
+static uint64_t V2TextureHash64(const void* data, size_t size) {
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    uint64_t h1 = 0x9E3779B185EBCA87ULL ^ static_cast<uint64_t>(size);
+    uint64_t h2 = 0xC2B2AE3D27D4EB4FULL;
+    uint64_t h3 = 0x165667B19E3779F9ULL;
+    uint64_t h4 = 0x85EBCA77C2B2AE63ULL;
+    size_t remaining = size;
+    while (remaining >= 32) {
+        uint64_t a, b, c, d;
+        memcpy(&a, p, 8);
+        memcpy(&b, p + 8, 8);
+        memcpy(&c, p + 16, 8);
+        memcpy(&d, p + 24, 8);
+        h1 = (h1 ^ a) * 0x9E3779B185EBCA87ULL; h1 = (h1 << 31) | (h1 >> 33);
+        h2 = (h2 ^ b) * 0xC2B2AE3D27D4EB4FULL; h2 = (h2 << 27) | (h2 >> 37);
+        h3 = (h3 ^ c) * 0x165667B19E3779F9ULL; h3 = (h3 << 23) | (h3 >> 41);
+        h4 = (h4 ^ d) * 0x85EBCA77C2B2AE63ULL; h4 = (h4 << 19) | (h4 >> 45);
+        p += 32;
+        remaining -= 32;
+    }
+    uint64_t h = h1 ^ (h2 * 3ULL) ^ (h3 * 5ULL) ^ (h4 * 7ULL) ^
+                 (static_cast<uint64_t>(remaining) * 0x27D4EB2F165667C5ULL);
+    while (remaining-- > 0) {
+        h = (h ^ *p++) * 0x100000001B3ULL;
+    }
+    h ^= h >> 33; h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33; h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static void* V2ReadWholeFileBounded(const char* path, size_t* outSize, size_t maxSize) {
+    if (!path || !outSize) return nullptr;
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "rb") != 0 || !f) return nullptr;
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return nullptr; }
+    const __int64 len = _ftelli64(f);
+    if (len <= 0 || static_cast<uint64_t>(len) > static_cast<uint64_t>(maxSize)) {
+        fclose(f);
+        return nullptr;
+    }
+    if (_fseeki64(f, 0, SEEK_SET) != 0) { fclose(f); return nullptr; }
+    void* buf = malloc(static_cast<size_t>(len));
+    if (!buf) { fclose(f); return nullptr; }
+    const size_t rd = fread(buf, 1, static_cast<size_t>(len), f);
+    fclose(f);
+    if (rd != static_cast<size_t>(len)) { free(buf); return nullptr; }
+    *outSize = static_cast<size_t>(len);
+    return buf;
+}
+
+static uint32_t V2D3dFormatRowBytes(DWORD fmt, uint32_t w, bool* outBlock) {
+    if (outBlock) *outBlock = false;
+    switch (fmt) {
+        case 0x31545844u:  // DXT1
+            if (outBlock) *outBlock = true;
+            return ((w + 3) / 4) * 8;
+        case 0x33545844u:  // DXT3
+        case 0x34545844u:  // DXT4
+        case 0x35545844u:  // DXT5
+            if (outBlock) *outBlock = true;
+            return ((w + 3) / 4) * 16;
+        case 21u:  // A8R8G8B8
+        case 22u:  // X8R8G8B8
+        case 31u:  // A2B10G10R10
+        case 32u:  // A8B8G8R8
+        case 33u:  // X8B8G8R8
+        case 35u:  // A2R10G10B10
+            return w * 4;
+        case 20u:  // R8G8B8
+            return w * 3;
+        case 23u:  // R5G6B5
+        case 24u:  // X1R5G5B5
+        case 25u:  // A1R5G5B5
+        case 26u:  // A4R4G4B4
+        case 29u:  // A8R3G3B2
+        case 30u:  // X4R4G4B4
+            return w * 2;
+        case 28u:  // A8
+            return w;
+        default:
+            return 0;
+    }
+}
+
+static bool V2IsValidDdsBuffer(const void* dds, size_t size) {
+    if (!dds || size < 128) return false;
+    const unsigned char* b = static_cast<const unsigned char*>(dds);
+    if (memcmp(b, "DDS ", 4) != 0) return false;
+    uint32_t hdrSize = 0, h = 0, w = 0, pfSize = 0;
+    memcpy(&hdrSize, b + 4, 4);
+    memcpy(&h, b + 12, 4);
+    memcpy(&w, b + 16, 4);
+    memcpy(&pfSize, b + 76, 4);
+    return hdrSize == 124 && pfSize == 32 && w > 0 && h > 0;
+}
+
+static bool V2SaveTextureDdsFull(void* texture, const char* path,
+                                 uint32_t* outW, uint32_t* outH,
+                                 DWORD* outFmt, uint32_t* outLevels) {
+    if (!texture || !path || !path[0]) return false;
+    void** vtable = *reinterpret_cast<void***>(texture);
+    if (!vtable || !vtable[13] || !vtable[18] || !vtable[2]) return false;
+    typedef UINT (__stdcall* GetLevelCountFn)(void*);
+    typedef HRESULT (__stdcall* GetSurfaceLevelFn)(void*, UINT, void**);
+    typedef HRESULT (__stdcall* LockRectFn)(void*, V2LockedRect*, const void*, DWORD);
+    typedef HRESULT (__stdcall* UnlockRectFn)(void*);
+    typedef HRESULT (__stdcall* GetDescFn)(void*, void*);
+    typedef ULONG (__stdcall* ReleaseFn)(void*);
+    const UINT levels = reinterpret_cast<GetLevelCountFn>(vtable[13])(texture);
+    if (levels == 0 || levels > 32) return false;
+    std::vector<unsigned char> pixels;
+    DWORD baseFmt = 0;
+    uint32_t baseW = 0, baseH = 0, totalLevels = 0;
+    for (UINT level = 0; level < levels; ++level) {
+        void* surface = nullptr;
+        if (FAILED(reinterpret_cast<GetSurfaceLevelFn>(vtable[18])(texture, level, &surface)) ||
+            !surface) {
+            return false;
+        }
+        void** svt = *reinterpret_cast<void***>(surface);
+        if (!svt || !svt[12] || !svt[13] || !svt[14] || !svt[2]) {
+            reinterpret_cast<ReleaseFn>(vtable[2])(surface);
+            return false;
+        }
+        unsigned char desc[32] = {};
+        if (FAILED(reinterpret_cast<GetDescFn>(svt[12])(surface, desc))) {
+            reinterpret_cast<ReleaseFn>(svt[2])(surface);
+            return false;
+        }
+        DWORD fmt = 0;
+        uint32_t w = 0, h = 0;
+        memcpy(&fmt, desc + 0, 4);
+        memcpy(&w, desc + 24, 4);
+        memcpy(&h, desc + 28, 4);
+        if (level == 0) {
+            baseFmt = fmt;
+            baseW = w;
+            baseH = h;
+        }
+        bool isBlock = false;
+        const uint32_t rowBytes = V2D3dFormatRowBytes(fmt, w, &isBlock);
+        const uint32_t rows = isBlock ? ((h + 3) / 4) : h;
+        if (rowBytes == 0 || rows == 0) {
+            reinterpret_cast<ReleaseFn>(svt[2])(surface);
+            return false;
+        }
+        V2LockedRect rect = {0, nullptr};
+        if (FAILED(reinterpret_cast<LockRectFn>(svt[13])(surface, &rect, nullptr, 0)) ||
+            !rect.pBits) {
+            reinterpret_cast<ReleaseFn>(svt[2])(surface);
+            return false;
+        }
+        const uint32_t pitch = static_cast<uint32_t>(rect.Pitch);
+        bool copied = false;
+        if (static_cast<int>(pitch) >= static_cast<int>(rowBytes)) {
+            const size_t oldSize = pixels.size();
+            pixels.resize(oldSize + static_cast<size_t>(rowBytes) * rows);
+            for (uint32_t y = 0; y < rows; ++y) {
+                memcpy(&pixels[oldSize + static_cast<size_t>(y) * rowBytes],
+                       static_cast<const unsigned char*>(rect.pBits) +
+                           static_cast<size_t>(y) * pitch,
+                       rowBytes);
+            }
+            copied = true;
+        }
+        reinterpret_cast<UnlockRectFn>(svt[14])(surface);
+        reinterpret_cast<ReleaseFn>(svt[2])(surface);
+        if (!copied) return false;
+        ++totalLevels;
+    }
+    if (totalLevels == 0) return false;
+    unsigned char header[128] = {};
+    const auto put32 = [&](size_t off, uint32_t v) { memcpy(header + off, &v, 4); };
+    memcpy(header, "DDS ", 4);
+    const bool block = (baseFmt == 0x31545844u || baseFmt == 0x33545844u ||
+                        baseFmt == 0x34545844u || baseFmt == 0x35545844u);
+    const uint32_t rowBytes0 = V2D3dFormatRowBytes(baseFmt, baseW, nullptr);
+    if (rowBytes0 == 0) return false;
+    const uint32_t topSize = block ? rowBytes0 * ((baseH + 3) / 4) : rowBytes0 * baseH;
+    put32(4, 124);
+    uint32_t flags = 0x1u | 0x2u | 0x4u | 0x1000u | 0x20000u;
+    flags |= block ? 0x80000u : 0x8u;
+    put32(8, flags);
+    put32(12, baseH);
+    put32(16, baseW);
+    put32(20, block ? topSize : rowBytes0);
+    put32(24, 0);
+    put32(28, totalLevels);
+    put32(76, 32);
+    if (block) {
+        put32(80, 4);  // DDPF_FOURCC
+        put32(84, baseFmt);
+    } else {
+        uint32_t bits = 0, rm = 0, gm = 0, bm = 0, am = 0, pfflags = 0x40u;
+        switch (baseFmt) {
+            case 21u: bits = 32; rm = 0xFF0000; gm = 0xFF00; bm = 0xFF; am = 0xFF000000; pfflags = 0x41; break;
+            case 22u: bits = 32; rm = 0xFF0000; gm = 0xFF00; bm = 0xFF; am = 0; pfflags = 0x40; break;
+            case 32u: bits = 32; rm = 0xFF; gm = 0xFF00; bm = 0xFF0000; am = 0xFF000000; pfflags = 0x41; break;
+            case 33u: bits = 32; rm = 0xFF; gm = 0xFF00; bm = 0xFF0000; am = 0; pfflags = 0x40; break;
+            case 31u: bits = 32; rm = 0x3FF; gm = 0xFFC00; bm = 0x3FF00000; am = 0xC0000000; pfflags = 0x41; break;
+            case 35u: bits = 32; rm = 0x3FF00000; gm = 0xFFC00; bm = 0x3FF; am = 0xC0000000; pfflags = 0x41; break;
+            case 20u: bits = 24; rm = 0xFF0000; gm = 0xFF00; bm = 0xFF; am = 0; pfflags = 0x40; break;
+            case 23u: bits = 16; rm = 0xF800; gm = 0x7E0; bm = 0x1F; am = 0; pfflags = 0x40; break;
+            case 24u: bits = 16; rm = 0x7C00; gm = 0x3E0; bm = 0x1F; am = 0; pfflags = 0x40; break;
+            case 25u: bits = 16; rm = 0x7C00; gm = 0x3E0; bm = 0x1F; am = 0x8000; pfflags = 0x41; break;
+            case 26u: bits = 16; rm = 0xF00; gm = 0xF0; bm = 0xF; am = 0xF000; pfflags = 0x41; break;
+            case 29u: bits = 16; rm = 0xE0; gm = 0x1C; bm = 0x3; am = 0xC000; pfflags = 0x41; break;
+            case 30u: bits = 16; rm = 0xF00; gm = 0xF0; bm = 0xF; am = 0; pfflags = 0x40; break;
+            case 28u: bits = 8; pfflags = 0x2; break;
+            default: return false;
+        }
+        put32(80, pfflags);
+        put32(88, bits);
+        put32(92, rm);
+        put32(96, gm);
+        put32(100, bm);
+        put32(104, am);
+    }
+    put32(108, 0x1000u | ((totalLevels > 1) ? 0x400008u : 0u));
+    std::vector<unsigned char> file;
+    file.resize(128 + pixels.size());
+    memcpy(&file[0], header, 128);
+    if (!pixels.empty()) memcpy(&file[128], &pixels[0], pixels.size());
+    char tmp[MAX_PATH * 2 + 96];
+    _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "%s.%lu.tmp", path,
+                static_cast<unsigned long>(GetCurrentProcessId()));
+    FILE* f = nullptr;
+    bool ok = false;
+    if (fopen_s(&f, tmp, "wb") == 0 && f) {
+        const size_t wr = fwrite(&file[0], 1, file.size(), f);
+        fclose(f);
+        if (wr == file.size() && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+            ok = true;
+        } else {
+            DeleteFileA(tmp);
+        }
+    }
+    if (ok) {
+        if (outW) *outW = baseW;
+        if (outH) *outH = baseH;
+        if (outFmt) *outFmt = baseFmt;
+        if (outLevels) *outLevels = totalLevels;
+    }
+    return ok;
+}
+
+static bool V2IsCacheableTextureCall(const void* data, UINT size, DWORD format,
+                                     UINT mipLevels, UINT width, UINT height,
+                                     DWORD usage, DWORD pool, const void* palette,
+                                     DWORD colorKey) {
+    if (!data || size < 262144u || palette || pool != 1u || usage != 0u || colorKey != 0u) {
+        return false;
+    }
+    if (format != 0u && format != 0x31545844u) return false;
+    if (mipLevels != 0xFFFFFFFDu && mipLevels != 1u) return false;
+    if ((width != 0xFFFFFFFFu && width != 0xFFFFFFFEu) ||
+        (height != 0xFFFFFFFFu && height != 0xFFFFFFFEu)) {
+        return false;
+    }
+    return true;
+}
+
+static HRESULT __stdcall V2FastTextureCreateFromMemoryEx(
+    void* device, const void* data, UINT size, UINT width, UINT height,
+    UINT mipLevels, DWORD usage, DWORD format, DWORD pool, DWORD filter,
+    DWORD mipFilter, DWORD colorKey, void* srcInfo, void* palette,
+    void** texture) {
+    if (!g_d3dxCreateTexFromMemExTrampoline) return E_FAIL;
+    const unsigned char* magicBytes = static_cast<const unsigned char*>(data);
+    const bool isDds = data && size >= 4 && magicBytes[0] == 'D' &&
+                       magicBytes[1] == 'D' && magicBytes[2] == 'S' &&
+                       magicBytes[3] == ' ';
+    const bool isTga = data && size >= 18 && magicBytes[1] == 0 &&
+                       (magicBytes[2] == 2 || magicBytes[2] == 10);
+    const bool cacheable = g_fastTextureCache && g_textureCacheDir[0] &&
+        !(isDds && format != 0u) &&
+        V2IsCacheableTextureCall(data, size, format, mipLevels, width, height,
+                                 usage, pool, palette, colorKey);
+    if (!cacheable) {
+        const bool servedDds = InterlockedExchange(&g_vfsServedDdsPending, 0) != 0 &&
+                               isDds && format == 0x31545844u;
+        char sidecar[MAX_PATH * 2 + 40] = {};
+        if (servedDds) {
+            strncpy_s(sidecar, sizeof(sidecar), g_vfsServedDdsSidecar, _TRUNCATE);
+        }
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        const HRESULT hr = g_d3dxCreateTexFromMemExTrampoline(
+            device, data, size, width, height, mipLevels, usage, format, pool,
+            filter, mipFilter, colorKey, srcInfo, palette, texture);
+        QueryPerformanceCounter(&t1);
+        if (servedDds && SUCCEEDED(hr) && srcInfo && sidecar[0]) {
+            size_t infoSize = 0;
+            void* info = V2ReadWholeFileBounded(sidecar, &infoSize, 28);
+            if (info && infoSize >= 28) memcpy(srcInfo, info, 28);
+            if (info) free(info);
+        }
+        return hr;
+    }
+    const uint64_t hash = V2TextureHash64(data, size);
+    char path[MAX_PATH * 2 + 160];
+    _snprintf_s(path, sizeof(path), _TRUNCATE,
+                "%s\\%016llx_%08X_%08X_%08X_%08X_%08X_%08X.dds",
+                g_textureCacheDir, static_cast<unsigned long long>(hash),
+                static_cast<unsigned>(format), static_cast<unsigned>(mipLevels),
+                static_cast<unsigned>(width), static_cast<unsigned>(height),
+                static_cast<unsigned>(filter), static_cast<unsigned>(mipFilter));
+    size_t ddsSize = 0;
+    void* dds = V2ReadWholeFileBounded(path, &ddsSize, 64u * 1024u * 1024u);
+    if (dds && V2IsValidDdsBuffer(dds, ddsSize)) {
+        unsigned char tmpInfo[32] = {};
+        const HRESULT hr = g_d3dxCreateTexFromMemExTrampoline(
+            device, dds, static_cast<UINT>(ddsSize), width, height, mipLevels,
+            usage, format, pool, filter, mipFilter, colorKey,
+            srcInfo ? tmpInfo : nullptr, palette, texture);
+        free(dds);
+        if (SUCCEEDED(hr)) {
+            if (srcInfo) {
+                char infoPath[MAX_PATH * 2 + 176];
+                _snprintf_s(infoPath, sizeof(infoPath), _TRUNCATE, "%s.info", path);
+                size_t infoSize = 0;
+                void* info = V2ReadWholeFileBounded(infoPath, &infoSize, 28);
+                if (info && infoSize >= 28) {
+                    memcpy(srcInfo, info, 28);
+                } else {
+                    memcpy(srcInfo, tmpInfo, 28);
+                }
+                if (info) free(info);
+            }
+            if (isTga && format == 0x31545844u) V2VfsWriteAtlasAlias(path);
+            return hr;
+        }
+    } else {
+        free(dds);
+    }
+    const HRESULT hr = g_d3dxCreateTexFromMemExTrampoline(
+        device, data, size, width, height, mipLevels, usage, format, pool,
+        filter, mipFilter, colorKey, srcInfo, palette, texture);
+    if (SUCCEEDED(hr) && texture && *texture) {
+        const bool saved = V2SaveTextureDdsFull(*texture, path,
+                                                nullptr, nullptr, nullptr, nullptr);
+        if (saved) {
+            if (srcInfo) {
+                char infoPath[MAX_PATH * 2 + 176];
+                _snprintf_s(infoPath, sizeof(infoPath), _TRUNCATE, "%s.info", path);
+                FILE* f = nullptr;
+                if (fopen_s(&f, infoPath, "wb") == 0 && f) {
+                    fwrite(srcInfo, 1, 28, f);
+                    fclose(f);
+                }
+            }
+            if (isTga && format == 0x31545844u) V2VfsWriteAtlasAlias(path);
+        }
+    }
+    return hr;
+}
+
+static bool InstallFastTextureCache() {
+    if (g_d3dxCreateTexFromMemExTrampoline) return true;
+    char pluginDir[MAX_PATH] = {};
+    if (!GetPluginDirectory(pluginDir, sizeof(pluginDir))) return false;
+    _snprintf_s(g_textureCacheDir, sizeof(g_textureCacheDir), _TRUNCATE,
+                "%s\\v2dll_texture_cache", pluginDir);
+    if (!EnsureDirectoryExists(g_textureCacheDir)) {
+        g_textureCacheDir[0] = '\0';
+        return false;
+    }
+    HMODULE d3dx = GetModuleHandleA("d3dx9_41.dll");
+    if (!d3dx) d3dx = LoadLibraryA("d3dx9_41.dll");
+    if (!d3dx) return false;
+    FARPROC proc = GetProcAddress(d3dx, "D3DXCreateTextureFromFileInMemoryEx");
+    if (!proc) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(d3dx);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(proc);
+    if (addr < base || (addr - base) > 0xFFFFFFFFull) return false;
+    static const unsigned char prologue[5] = {0x8B, 0xFF, 0x55, 0x8B, 0xEC};
+    unsigned char* trampoline = nullptr;
+    if (!InstallEntryHook(base, static_cast<uint32_t>(addr - base), prologue,
+                          sizeof(prologue),
+                          reinterpret_cast<void*>(&V2FastTextureCreateFromMemoryEx),
+                          &trampoline)) {
+        return false;
+    }
+    g_d3dxCreateTexFromMemExTrampoline =
+        reinterpret_cast<V2D3dxCreateTexFromMemExFn>(trampoline);
+    return true;
+}
+
+// --- Fast startup tweaks ----------------------------------------------------
+// 1) FUN_009D80A0 benchmarks the CPU by busy-waiting for a full
+//    QueryPerformanceFrequency period (~1 second) just to print a "CPU speed: N
+//    MHz" line in the startup log; the result is only logged. Return a fixed
+//    value instantly.
+// 2) WinMain's initialization calls Sleep(1000) once after setting up the boot
+//    screen; shorten that fixed delay to 200 ms.
+static int __cdecl V2FastCpuSpeedBenchmark() {
+    return 2400;
+}
+
+static bool InstallFastStartup(uintptr_t imageBase) {
+    bool ok = false;
+    static const unsigned char benchPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8};
+    unsigned char* trampoline = nullptr;
+    if (InstallEntryHook(imageBase, 0x5D80A0u, benchPrologue, sizeof(benchPrologue),
+                         reinterpret_cast<void*>(&V2FastCpuSpeedBenchmark),
+                         &trampoline)) {
+        ok = true;
+    }
+    // Sleep(1000) call site: 68 E8 03 00 00 FF 15 <relocated IAT slot>.
+    unsigned char* site = reinterpret_cast<unsigned char*>(imageBase + 0x57CAB8u);
+    if (site[0] == 0x68 && site[1] == 0xE8 && site[2] == 0x03 && site[3] == 0x00 &&
+        site[4] == 0x00 && site[5] == 0xFF && site[6] == 0x15) {
+        DWORD old = 0;
+        if (VirtualProtect(site, 11, PAGE_EXECUTE_READWRITE, &old)) {
+            const uint32_t ms = 200u;
+            memcpy(site + 1, &ms, 4);
+            DWORD ign = 0;
+            VirtualProtect(site, 11, old, &ign);
+            FlushInstructionCache(GetCurrentProcess(), site, 11);
+            ok = true;
+        }
+    }
+    return ok;
+}
+
+// --- Fast virtual file I/O ---------------------------------------------------
+// The engine reads data files through the linked PHYSFS library. Every
+// PHYSFS_openRead resolves the virtual path against the mount points with
+// attribute lookups and then opens the file; the loading phases open thousands
+// of small history/common/gfx files, so those repeated PHYSFS lookups are most
+// of the startup time spent in kernel file queries. The hooks below resolve
+// clean relative paths directly against the engine's user folder (Documents\
+// Paradox Interactive\Victoria II[\<user_dir>]), then the active mod folder,
+// then the game folder (same overlay order as PHYSFS) and back read handles
+// with Win32 HANDLEs. The user folder must come first: runtime map cache files
+// live there and shadow the base game placeholders under map\cache. Any path
+// outside that simple overlay, any unexpected error, or more than one active
+// mod falls back to the native PHYSFS functions, so behavior is unchanged.
+struct V2VfsHandle {
+    uint32_t magic;
+    uint32_t kind;
+    HANDLE file;
+    int64_t size;
+    int64_t pos;
+    unsigned char* rbuf;
+    uint32_t rcap;
+    uint32_t rlen;
+    uint32_t roff;
+};
+static const uint32_t kV2VfsMagic = 0x56324648u;  // 'V2FH'
+typedef void* (__cdecl* V2PhysfsOpenReadFn)(const char* fname);
+typedef int64_t (__cdecl* V2PhysfsRead64Fn)(void* handle, void* buffer,
+                                            uint32_t objSize, uint32_t objCount);
+typedef int (__cdecl* V2PhysfsCloseFn)(void* handle);
+typedef int (__cdecl* V2PhysfsSeekFn)(void* handle, uint64_t offset);
+typedef int64_t (__cdecl* V2PhysfsFileLengthFn)(void* handle);
+typedef int (__cdecl* V2PhysfsFlushFn)(void* handle);
+typedef int (__cdecl* V2PhysfsSetBufferFn)(void* handle, uint64_t bufsize);
+typedef int64_t (__cdecl* V2PhysfsWrite64Fn)(void* handle, const void* buffer,
+                                             uint32_t objSize, uint32_t objCount);
+typedef const char* (__cdecl* V2PhysfsGetRealDirFn)(const char* path);
+typedef int (__cdecl* V2PhysfsIsDirectoryFn)(const char* path);
+
+static V2PhysfsGetRealDirFn g_physfsGetRealDirOrig = nullptr;
+static V2PhysfsIsDirectoryFn g_physfsIsDirectoryOrig = nullptr;
+static V2PhysfsOpenReadFn g_physfsOpenReadOrig = nullptr;
+static V2PhysfsRead64Fn g_physfsReadOrig = nullptr;
+static V2PhysfsCloseFn g_physfsCloseOrig = nullptr;
+static V2PhysfsSeekFn g_physfsSeekOrig = nullptr;
+static V2PhysfsFileLengthFn g_physfsFileLengthOrig = nullptr;
+static V2PhysfsFlushFn g_physfsFlushOrig = nullptr;
+static V2PhysfsSetBufferFn g_physfsSetBufferOrig = nullptr;
+static V2PhysfsWrite64Fn g_physfsWriteOrig = nullptr;
+static std::vector<std::string> g_vfsRoots;
+static volatile LONG g_vfsRootsState = 0;  // 0=uninit, 1=initializing, 2=done
+static volatile LONG g_vfsFastUsable = 0;
+static bool g_vfsUserRootFirst = false;
+
+// Negative-cache for top-level content directories that are absent from the
+// user folder (for example Documents\...\<mod>\history). The game only writes
+// map/cache, logs, music, save games and generated gfx there at runtime, so
+// those roots are always probed; the remaining content directories are
+// read-only during a run and can be skipped after the first miss. This keeps
+// the user folder first (matching PHYSFS) without paying a failed Win32 lookup
+// on every history/common/gfx file when the mod keeps them in its own folder.
+struct V2VfsTopDirEntry {
+    char top[48];
+    volatile LONG state;  // 0=empty, 1=directory exists, 2=absent
+};
+static V2VfsTopDirEntry g_vfsTopDirCache[64] = {};
+static SRWLOCK g_vfsTopDirLock = SRWLOCK_INIT;
+
+static bool V2VfsUserRootCouldHave(const char* rel) {
+    if (!g_vfsUserRootFirst || !rel || !rel[0]) return true;
+    const char* sep = strchr(rel, '\\');
+    if (!sep) return true;
+    const size_t topLen = static_cast<size_t>(sep - rel);
+    if (topLen == 0 || topLen >= sizeof(g_vfsTopDirCache[0].top)) return true;
+    char top[sizeof(g_vfsTopDirCache[0].top)];
+    for (size_t i = 0; i < topLen; ++i) {
+        char c = rel[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        top[i] = c;
+    }
+    top[topLen] = '\0';
+    static const char* runtimeDirs[] = {"gfx", "map", "logs", "music",
+                                        "save games", "screenshots"};
+    for (size_t i = 0; i < sizeof(runtimeDirs) / sizeof(runtimeDirs[0]); ++i) {
+        if (strcmp(top, runtimeDirs[i]) == 0) return true;
+    }
+    AcquireSRWLockExclusive(&g_vfsTopDirLock);
+    int slot = -1;
+    int empty = -1;
+    for (int i = 0; i < 64; ++i) {
+        if (g_vfsTopDirCache[i].state == 0) {
+            if (empty < 0) empty = i;
+            continue;
+        }
+        if (strcmp(g_vfsTopDirCache[i].top, top) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 0) {
+        const bool result = g_vfsTopDirCache[slot].state == 1;
+        ReleaseSRWLockExclusive(&g_vfsTopDirLock);
+        return result;
+    }
+    if (!g_vfsRoots.empty()) {
+        char probePath[MAX_PATH * 2 + 64];
+        if (_snprintf_s(probePath, sizeof(probePath), _TRUNCATE, "%s\\%s",
+                        g_vfsRoots[0].c_str(), top) >= 0) {
+            const DWORD attr = GetFileAttributesA(probePath);
+            const bool exists = attr != INVALID_FILE_ATTRIBUTES &&
+                                (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (empty >= 0) {
+                strncpy_s(g_vfsTopDirCache[empty].top,
+                          sizeof(g_vfsTopDirCache[empty].top), top, _TRUNCATE);
+                g_vfsTopDirCache[empty].state = exists ? 1 : 2;
+            }
+            ReleaseSRWLockExclusive(&g_vfsTopDirLock);
+            return exists;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_vfsTopDirLock);
+    return true;
+}
+// Native PHYSFS mounts the engine's user folder (Documents\Paradox Interactive\
+// Victoria II, plus the .mod user_dir subfolder when declared) as the first
+// search path entry, ahead of the mod folder and the game folder. Runtime
+// cache files (map\cache\*, save games, settings) live there, so the direct
+// overlay must probe that folder first to see the same files PHYSFS sees.
+static bool V2GetDocumentsDirectory(char* out, size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    typedef HRESULT (WINAPI* V2ShGetFolderPathAFn)(HWND, int, HANDLE, DWORD, LPSTR);
+    static V2ShGetFolderPathAFn getPath = nullptr;
+    static volatile LONG initState = 0;
+    if (InterlockedCompareExchange(&initState, 1, 0) == 0) {
+        HMODULE shell = GetModuleHandleA("shell32.dll");
+        if (shell) {
+            getPath = reinterpret_cast<V2ShGetFolderPathAFn>(
+                reinterpret_cast<void*>(GetProcAddress(shell, "SHGetFolderPathA")));
+        }
+        InterlockedExchange(&initState, 2);
+    } else {
+        while (InterlockedCompareExchange(&initState, 2, 2) != 2) Sleep(0);
+    }
+    if (!getPath) return false;
+    char docs[MAX_PATH] = {};
+    if (FAILED(getPath(nullptr, 0x0005 /* CSIDL_PERSONAL */, nullptr, 0, docs)) ||
+        !docs[0]) {
+        return false;
+    }
+    size_t n = strlen(docs);
+    while (n > 0 && (docs[n - 1] == '\\' || docs[n - 1] == '/')) docs[--n] = '\0';
+    if (!n || n + 1 > outSize) return false;
+    memcpy(out, docs, n + 1);
+    return true;
+}
+
+static bool V2BuildActiveUserRoot(const ActiveModFolderInfo* mod, char* out,
+                                  size_t outSize) {
+    if (!out || outSize == 0) return false;
+    out[0] = '\0';
+    char docs[MAX_PATH] = {};
+    if (!V2GetDocumentsDirectory(docs, sizeof(docs))) return false;
+    const char* userDir = (mod && mod->userDir[0]) ? mod->userDir : nullptr;
+    if (userDir) {
+        if (userDir[0] == '\\' || userDir[0] == '/' || strchr(userDir, ':') ||
+            strstr(userDir, "..")) {
+            return false;
+        }
+        if (_snprintf_s(out, outSize, _TRUNCATE,
+                        "%s\\Paradox Interactive\\Victoria II\\%s",
+                        docs, userDir) < 0) {
+            out[0] = '\0';
+            return false;
+        }
+    } else if (_snprintf_s(out, outSize, _TRUNCATE,
+                           "%s\\Paradox Interactive\\Victoria II", docs) < 0) {
+        out[0] = '\0';
+        return false;
+    }
+    NormalizePathSlashes(out);
+    return out[0] != '\0';
+}
+
+static bool V2VfsEnsureRoots() {
+    if (InterlockedCompareExchange(&g_vfsRootsState, 1, 0) == 0) {
+        char gameDir[MAX_PATH] = {};
+        GetGameDirectory(gameDir, sizeof(gameDir));
+        ActiveModFolderInfo mods[8];
+        const int count = CollectActiveModFolders(mods, 8);
+        if (count <= 1) {
+            char userRoot[MAX_PATH * 2] = {};
+            if (V2BuildActiveUserRoot(count == 1 ? &mods[0] : nullptr,
+                                      userRoot, sizeof(userRoot))) {
+                g_vfsRoots.push_back(userRoot);
+                g_vfsUserRootFirst = true;
+            }
+            if (count == 1) {
+                g_vfsRoots.push_back(mods[0].folder);
+            } else if (g_modFolderPath[0]) {
+                g_vfsRoots.push_back(g_modFolderPath);
+            }
+            if (gameDir[0]) g_vfsRoots.push_back(gameDir);
+        }
+        InterlockedExchange(&g_vfsFastUsable, g_vfsRoots.empty() ? 0 : 1);
+        InterlockedExchange(&g_vfsRootsState, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_vfsRootsState, 2, 2) != 2) Sleep(0);
+    }
+    return g_vfsFastUsable != 0;
+}
+
+static bool V2VfsMakeRel(const char* virtualPath, char* rel, size_t relCap) {
+    if (!virtualPath || !rel || relCap < 2) return false;
+    const char* p = virtualPath;
+    while (*p == '/' || *p == '\\') ++p;
+    if (!*p) return false;
+    size_t n = 0;
+    for (; *p; ++p) {
+        char c = *p;
+        if (c == '/') c = '\\';
+        if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
+            c == '>' || c == '|') {
+            return false;
+        }
+        if (n + 1 >= relCap) return false;
+        rel[n++] = c;
+    }
+    rel[n] = '\0';
+    if (rel[0] == '\\' || rel[n - 1] == '\\') return false;
+    if (rel[0] == '.' && (rel[1] == '\\' || rel[1] == '\0')) return false;
+    for (size_t i = 0; i + 1 < n; ++i) {
+        if (rel[i] == '.' && rel[i + 1] == '.' &&
+            (i == 0 || rel[i - 1] == '\\') &&
+            (i + 2 == n || rel[i + 2] == '\\')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 1 = regular file found in one of the overlay roots, 0 = not found there,
+// -1 = path not handled by the direct overlay (caller must use native PHYSFS).
+static int V2VfsProbeFile(const char* virtualPath, char* outPath, size_t outCap) {
+    if (!g_fastFileIo || !V2VfsEnsureRoots()) return -1;
+    char rel[MAX_PATH * 2];
+    if (!V2VfsMakeRel(virtualPath, rel, sizeof(rel))) return -1;
+    for (size_t i = 0; i < g_vfsRoots.size(); ++i) {
+        if (i == 0 && g_vfsUserRootFirst && !V2VfsUserRootCouldHave(rel)) continue;
+        char path[MAX_PATH * 2 + 8];
+        if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s",
+                        g_vfsRoots[i].c_str(), rel) < 0) {
+            return -1;
+        }
+        const DWORD attr = GetFileAttributesA(path);
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            if (attr & FILE_ATTRIBUTE_DIRECTORY) return -1;
+            if (outPath && outCap) strncpy_s(outPath, outCap, path, _TRUNCATE);
+            return 1;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return -1;
+    }
+    return 0;
+}
+
+static char g_vfsLastOpenRel[MAX_PATH * 2] = {};
+static volatile LONG g_vfsLastOpenRoot = -1;
+static SRWLOCK g_vfsLastOpenLock = SRWLOCK_INIT;
+
+static const char* __cdecl V2FastPhysfsGetRealDir(const char* path) {
+    if (!g_physfsGetRealDirOrig) return nullptr;
+    if (!g_fastFileIo || !path || !path[0] || !V2VfsEnsureRoots()) {
+        return g_physfsGetRealDirOrig(path);
+    }
+    char rel[MAX_PATH * 2];
+    if (!V2VfsMakeRel(path, rel, sizeof(rel))) return g_physfsGetRealDirOrig(path);
+    if (g_vfsLastOpenRoot >= 0) {
+        bool hit = false;
+        LONG idx = -1;
+        AcquireSRWLockExclusive(&g_vfsLastOpenLock);
+        idx = g_vfsLastOpenRoot;
+        if (idx >= 0 && idx < static_cast<LONG>(g_vfsRoots.size()) &&
+            strcmp(g_vfsLastOpenRel, rel) == 0) {
+            hit = true;
+        }
+        ReleaseSRWLockExclusive(&g_vfsLastOpenLock);
+        if (hit) return g_vfsRoots[idx].c_str();
+    }
+    for (size_t i = 0; i < g_vfsRoots.size(); ++i) {
+        if (i == 0 && g_vfsUserRootFirst && !V2VfsUserRootCouldHave(rel)) continue;
+        char candidate[MAX_PATH * 2 + 8];
+        if (_snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s",
+                        g_vfsRoots[i].c_str(), rel) < 0) {
+            return g_physfsGetRealDirOrig(path);
+        }
+        const DWORD attr = GetFileAttributesA(candidate);
+        if (attr != INVALID_FILE_ATTRIBUTES) return g_vfsRoots[i].c_str();
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            return g_physfsGetRealDirOrig(path);
+        }
+    }
+    return g_physfsGetRealDirOrig(path);
+}
+static int __cdecl V2FastPhysfsIsDirectory(const char* path) {
+    if (!g_physfsIsDirectoryOrig) return 0;
+    if (!g_fastFileIo || !path || !path[0] || !V2VfsEnsureRoots()) {
+        return g_physfsIsDirectoryOrig(path);
+    }
+    char rel[MAX_PATH * 2];
+    if (!V2VfsMakeRel(path, rel, sizeof(rel))) return g_physfsIsDirectoryOrig(path);
+    for (size_t i = 0; i < g_vfsRoots.size(); ++i) {
+        if (i == 0 && g_vfsUserRootFirst && !V2VfsUserRootCouldHave(rel)) continue;
+        char candidate[MAX_PATH * 2 + 8];
+        if (_snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s",
+                        g_vfsRoots[i].c_str(), rel) < 0) {
+            return g_physfsIsDirectoryOrig(path);
+        }
+        const DWORD attr = GetFileAttributesA(candidate);
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            return g_physfsIsDirectoryOrig(path);
+        }
+    }
+    return g_physfsIsDirectoryOrig(path);
+}
+static bool V2VfsIsOurs(const void* handle) {
+    return handle && *reinterpret_cast<const volatile uint32_t*>(handle) == kV2VfsMagic;
+}
+
+static void* __cdecl V2FastPhysfsOpenRead(const char* fname) {
+    if (!g_physfsOpenReadOrig) return nullptr;
+    if (!g_fastFileIo || !fname || !fname[0] || !g_physfsReadOrig ||
+        !g_physfsCloseOrig || !g_physfsSeekOrig || !g_physfsFileLengthOrig ||
+        !g_physfsFlushOrig || !g_physfsSetBufferOrig || !g_physfsWriteOrig) {
+        return g_physfsOpenReadOrig(fname);
+    }
+    if (!V2VfsEnsureRoots()) return g_physfsOpenReadOrig(fname);
+    char rel[MAX_PATH * 2];
+    if (!V2VfsMakeRel(fname, rel, sizeof(rel))) return g_physfsOpenReadOrig(fname);
+    const bool flagAtlasPath = g_fastTextureCache && g_textureCacheDir[0] &&
+                               V2VfsIsFlagAtlasVirtualPath(fname);
+
+    char aliasKeyHex[32] = {};
+    if (flagAtlasPath) {
+        for (size_t i = 0; i < g_vfsRoots.size(); ++i) {
+            if (i == 0 && g_vfsUserRootFirst && !V2VfsUserRootCouldHave(rel)) continue;
+            char path[MAX_PATH * 2 + 8];
+            if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s",
+                            g_vfsRoots[i].c_str(), rel) < 0) break;
+            WIN32_FILE_ATTRIBUTE_DATA fad;
+            if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) continue;
+                break;
+            }
+            if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) break;
+            ULARGE_INTEGER fsz, fmt;
+            fsz.LowPart = fad.nFileSizeLow;
+            fsz.HighPart = fad.nFileSizeHigh;
+            fmt.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+            fmt.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+            const uint64_t key = V2VfsAtlasAliasKey(fname, fsz.QuadPart, fmt.QuadPart);
+            _snprintf_s(aliasKeyHex, sizeof(aliasKeyHex), _TRUNCATE, "%016llx",
+                        static_cast<unsigned long long>(key));
+            char aliasPath[MAX_PATH * 2 + 96];
+            _snprintf_s(aliasPath, sizeof(aliasPath), _TRUNCATE, "%s\\alias_%s.txt",
+                        g_textureCacheDir, aliasKeyHex);
+            char baseName[128] = {};
+            FILE* af = nullptr;
+            if (fopen_s(&af, aliasPath, "rb") == 0 && af) {
+                const size_t rd = fread(baseName, 1, sizeof(baseName) - 1, af);
+                fclose(af);
+                baseName[rd] = '\0';
+                for (size_t k = 0; k < rd; ++k) {
+                    if (baseName[k] == '\r' || baseName[k] == '\n') {
+                        baseName[k] = '\0';
+                        break;
+                    }
+                }
+            }
+            if (V2VfsDdsBasenameValid(baseName)) {
+                char ddsPath[MAX_PATH * 2 + 160];
+                if (_snprintf_s(ddsPath, sizeof(ddsPath), _TRUNCATE, "%s\\%s",
+                                g_textureCacheDir, baseName) >= 0) {
+                    HANDLE dh = CreateFileA(ddsPath, GENERIC_READ,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,
+                                            nullptr);
+                    if (dh != INVALID_HANDLE_VALUE) {
+                        LARGE_INTEGER dsz;
+                        if (GetFileSizeEx(dh, &dsz) && dsz.QuadPart > 128) {
+                            V2VfsHandle* vf =
+                                static_cast<V2VfsHandle*>(malloc(sizeof(V2VfsHandle)));
+                            if (vf) {
+                                vf->magic = kV2VfsMagic;
+                                vf->kind = 1;
+                                vf->file = dh;
+                                vf->size = static_cast<int64_t>(dsz.QuadPart);
+                                vf->pos = 0;
+                                vf->rbuf = nullptr;
+                                vf->rcap = 0;
+                                vf->rlen = 0;
+                                vf->roff = 0;
+                                _snprintf_s(g_vfsServedDdsSidecar,
+                                            sizeof(g_vfsServedDdsSidecar), _TRUNCATE,
+                                            "%s.info", ddsPath);
+                                InterlockedExchange(&g_vfsServedDdsPending, 1);
+                                InterlockedExchange(&g_vfsAtlasPendingTga, 0);
+                                return vf;
+                            }
+                        }
+                        CloseHandle(dh);
+                    }
+                }
+            }
+            strncpy_s(g_vfsAtlasAliasKey, sizeof(g_vfsAtlasAliasKey),
+                      aliasKeyHex, _TRUNCATE);
+            break;
+        }
+    }
+    for (size_t i = 0; i < g_vfsRoots.size(); ++i) {
+        if (i == 0 && g_vfsUserRootFirst && !V2VfsUserRootCouldHave(rel)) continue;
+        char path[MAX_PATH * 2 + 8];
+        if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s",
+                        g_vfsRoots[i].c_str(), rel) < 0) {
+            return g_physfsOpenReadOrig(fname);
+        }
+        HANDLE h = CreateFileA(path, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,
+                               nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) continue;
+            return g_physfsOpenReadOrig(fname);
+        }
+        LARGE_INTEGER sz;
+        if (!GetFileSizeEx(h, &sz)) {
+            CloseHandle(h);
+            return g_physfsOpenReadOrig(fname);
+        }
+        V2VfsHandle* vf = static_cast<V2VfsHandle*>(malloc(sizeof(V2VfsHandle)));
+        if (!vf) {
+            CloseHandle(h);
+            return g_physfsOpenReadOrig(fname);
+        }
+        vf->magic = kV2VfsMagic;
+        vf->kind = 1;
+        vf->file = h;
+        vf->size = static_cast<int64_t>(sz.QuadPart);
+        vf->pos = 0;
+        vf->rbuf = nullptr;
+        vf->rcap = 0;
+        vf->rlen = 0;
+        vf->roff = 0;
+        if (flagAtlasPath && aliasKeyHex[0]) {
+            strncpy_s(g_vfsAtlasAliasKey, sizeof(g_vfsAtlasAliasKey),
+                      aliasKeyHex, _TRUNCATE);
+            InterlockedExchange(&g_vfsAtlasPendingTga, 1);
+            InterlockedExchange(&g_vfsServedDdsPending, 0);
+        }
+        AcquireSRWLockExclusive(&g_vfsLastOpenLock);
+        strncpy_s(g_vfsLastOpenRel, sizeof(g_vfsLastOpenRel), rel, _TRUNCATE);
+        InterlockedExchange(&g_vfsLastOpenRoot, static_cast<LONG>(i));
+        ReleaseSRWLockExclusive(&g_vfsLastOpenLock);
+        return vf;
+    }
+    return g_physfsOpenReadOrig(fname);
+}
+
+static int64_t __cdecl V2FastPhysfsRead(void* handle, void* buffer,
+                                        uint32_t objSize, uint32_t objCount) {
+    if (!g_physfsReadOrig) return -1;
+    if (!V2VfsIsOurs(handle)) return g_physfsReadOrig(handle, buffer, objSize, objCount);
+    if (objSize == 0 || objCount == 0) return 0;
+    if (!buffer) return -1;
+    const uint64_t total64 = static_cast<uint64_t>(objSize) * static_cast<uint64_t>(objCount);
+    if (total64 > 0x20000000ull) return -1;
+    V2VfsHandle* vf = static_cast<V2VfsHandle*>(handle);
+    unsigned char* out = static_cast<unsigned char*>(buffer);
+    size_t total = static_cast<size_t>(total64);
+    size_t done = 0;
+    if (vf->roff < vf->rlen) {
+        const size_t avail = static_cast<size_t>(vf->rlen - vf->roff);
+        const size_t take = avail < total ? avail : total;
+        memcpy(out, vf->rbuf + vf->roff, take);
+        vf->roff += static_cast<uint32_t>(take);
+        vf->pos += static_cast<int64_t>(take);
+        done += take;
+    }
+    if (done < total && (total - done) >= 0x10000u) {
+        size_t want = total - done;
+        if (want > 0x10000000u) want = 0x10000000u;
+        DWORD got = 0;
+        if (!ReadFile(vf->file, out + done, static_cast<DWORD>(want), &got, nullptr)) {
+            if (done == 0) return -1;
+            return static_cast<int64_t>(done / objSize);
+        }
+        vf->pos += static_cast<int64_t>(got);
+        done += got;
+        vf->rlen = 0;
+        vf->roff = 0;
+    }
+    while (done < total) {
+        if (!vf->rbuf) {
+            vf->rbuf = static_cast<unsigned char*>(malloc(0x10000));
+            if (!vf->rbuf) break;
+            vf->rcap = 0x10000;
+        }
+        DWORD got = 0;
+        if (!ReadFile(vf->file, vf->rbuf, vf->rcap, &got, nullptr)) {
+            if (done == 0) return -1;
+            break;
+        }
+        if (got == 0) break;
+        vf->rlen = got;
+        vf->roff = 0;
+        const size_t want = total - done;
+        const size_t take = static_cast<size_t>(got) < want ? static_cast<size_t>(got) : want;
+        memcpy(out + done, vf->rbuf, take);
+        vf->roff = static_cast<uint32_t>(take);
+        vf->pos += static_cast<int64_t>(take);
+        done += take;
+    }
+    return static_cast<int64_t>(done / objSize);
+}
+
+static int __cdecl V2FastPhysfsClose(void* handle) {
+    if (!g_physfsCloseOrig) return 0;
+    if (!V2VfsIsOurs(handle)) return g_physfsCloseOrig(handle);
+    V2VfsHandle* vf = static_cast<V2VfsHandle*>(handle);
+    if (vf->file && vf->file != INVALID_HANDLE_VALUE) CloseHandle(vf->file);
+    if (vf->rbuf) free(vf->rbuf);
+    vf->magic = 0;
+    free(vf);
+    return 1;
+}
+
+static int __cdecl V2FastPhysfsSeek(void* handle, uint64_t offset) {
+    if (!g_physfsSeekOrig) return 0;
+    if (!V2VfsIsOurs(handle)) return g_physfsSeekOrig(handle, offset);
+    V2VfsHandle* vf = static_cast<V2VfsHandle*>(handle);
+    LARGE_INTEGER li;
+    li.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(vf->file, li, nullptr, FILE_BEGIN)) return 0;
+    vf->pos = static_cast<int64_t>(offset);
+    vf->rlen = 0;
+    vf->roff = 0;
+    return 1;
+}
+
+static int64_t __cdecl V2FastPhysfsFileLength(void* handle) {
+    if (!g_physfsFileLengthOrig) return -1;
+    if (!V2VfsIsOurs(handle)) return g_physfsFileLengthOrig(handle);
+    return static_cast<V2VfsHandle*>(handle)->size;
+}
+
+static int __cdecl V2FastPhysfsFlush(void* handle) {
+    if (!g_physfsFlushOrig) return 0;
+    if (!V2VfsIsOurs(handle)) return g_physfsFlushOrig(handle);
+    return 1;
+}
+
+static int __cdecl V2FastPhysfsSetBuffer(void* handle, uint64_t bufsize) {
+    (void)bufsize;
+    if (!g_physfsSetBufferOrig) return 0;
+    if (!V2VfsIsOurs(handle)) return g_physfsSetBufferOrig(handle, bufsize);
+    return 1;
+}
+
+static int64_t __cdecl V2FastPhysfsWrite(void* handle, const void* buffer,
+                                         uint32_t objSize, uint32_t objCount) {
+    if (!g_physfsWriteOrig) return -1;
+    if (!V2VfsIsOurs(handle)) return g_physfsWriteOrig(handle, buffer, objSize, objCount);
+    return -1;  // our handles are read-only, like native read handles
+}
+
+static bool InstallFastFileIo(uintptr_t imageBase) {
+    if (g_physfsOpenReadOrig) return true;
+    static const unsigned char readPrologue[7] = {0x55, 0x8B, 0xEC, 0x57, 0x8B, 0x7D, 0x08};
+    static const unsigned char closePrologue[8] = {0x55, 0x8B, 0xEC, 0xA1, 0xA0, 0x0A, 0xF2, 0x00};
+    static const unsigned char seekPrologue[8] = {0x55, 0x8B, 0xEC, 0x53, 0x56, 0x8B, 0x75, 0x08};
+    static const unsigned char lenPrologue[6] = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08};
+    static const unsigned char flushPrologue[7] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08};
+    static const unsigned char setBufPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
+    static const unsigned char writePrologue[7] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08};
+    static const unsigned char openReadPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};
+    // CreatineCore's patch.dll hotpatches PHYSFS_openRead/read/close entries to
+    // its own logging wrappers before this plugin initializes. Hook those
+    // wrappers when present and validated, otherwise hook the PHYSFS entries.
+    static const unsigned char patchReadPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8};
+    static const unsigned char patchOpenReadPrologue[7] = {0x55, 0x8B, 0xEC, 0x57, 0x8B, 0x7D, 0x08};
+    const uintptr_t patchBase = reinterpret_cast<uintptr_t>(GetModuleHandleA("patch.dll"));
+    // cmp dword ptr [patchBase+0x31DB20], 0: the absolute address in the
+    // prologue is relocated at load time, so build the expected bytes.
+    unsigned char patchClosePrologue[10] = {0x55, 0x8B, 0xEC, 0x83, 0x3D, 0, 0, 0, 0, 0x00};
+    if (patchBase) {
+        const uint32_t relocAddr = static_cast<uint32_t>(patchBase + 0x31DB20u);
+        memcpy(&patchClosePrologue[5], &relocAddr, 4);
+    }
+    const auto install = [](uintptr_t base, uint32_t rva, const unsigned char* pro,
+                            size_t len, void* repl, void** out) -> bool {
+        unsigned char* t = nullptr;
+        if (!base) return false;
+        if (!InstallEntryHook(base, rva, pro, len, repl, &t)) return false;
+        *out = t;
+        return true;
+    };
+    if (!install(patchBase, 0x1E710u, patchReadPrologue, sizeof(patchReadPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsRead),
+                 reinterpret_cast<void**>(&g_physfsReadOrig)) &&
+        !install(imageBase, 0x7206E0u, readPrologue, sizeof(readPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsRead),
+                 reinterpret_cast<void**>(&g_physfsReadOrig))) {
+        return false;
+    }
+    if (!install(patchBase, 0x1E880u, patchClosePrologue, sizeof(patchClosePrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsClose),
+                 reinterpret_cast<void**>(&g_physfsCloseOrig)) &&
+        !install(imageBase, 0x7221E0u, closePrologue, sizeof(closePrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsClose),
+                 reinterpret_cast<void**>(&g_physfsCloseOrig))) {
+        return false;
+    }
+    if (!install(imageBase, 0x722360u, seekPrologue, sizeof(seekPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsSeek),
+                 reinterpret_cast<void**>(&g_physfsSeekOrig))) return false;
+    if (!install(imageBase, 0x7207C0u, lenPrologue, sizeof(lenPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsFileLength),
+                 reinterpret_cast<void**>(&g_physfsFileLengthOrig))) return false;
+    if (!install(imageBase, 0x7207E0u, flushPrologue, sizeof(flushPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsFlush),
+                 reinterpret_cast<void**>(&g_physfsFlushOrig))) return false;
+    if (!install(imageBase, 0x722430u, setBufPrologue, sizeof(setBufPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsSetBuffer),
+                 reinterpret_cast<void**>(&g_physfsSetBufferOrig))) return false;
+    if (!install(imageBase, 0x7222F0u, writePrologue, sizeof(writePrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsWrite),
+                 reinterpret_cast<void**>(&g_physfsWriteOrig))) return false;
+    static const unsigned char getRealDirPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C};
+    static const unsigned char isDirPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};
+    if (!install(imageBase, 0x721460u, getRealDirPrologue, sizeof(getRealDirPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsGetRealDir),
+                 reinterpret_cast<void**>(&g_physfsGetRealDirOrig))) return false;
+    if (!install(imageBase, 0x7219E0u, isDirPrologue, sizeof(isDirPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsIsDirectory),
+                 reinterpret_cast<void**>(&g_physfsIsDirectoryOrig))) return false;
+    if (!install(patchBase, 0x1E5C0u, patchOpenReadPrologue, sizeof(patchOpenReadPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsOpenRead),
+                 reinterpret_cast<void**>(&g_physfsOpenReadOrig)) &&
+        !install(imageBase, 0x721F40u, openReadPrologue, sizeof(openReadPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsOpenRead),
+                 reinterpret_cast<void**>(&g_physfsOpenReadOrig))) {
+        return false;
+    }
+    return true;
+}
+
+// --- Fast gfx/flags metadata cache ------------------------------------------
+// "Loading Flags" validates each flag atlas by walking the flag lists and
+// asking PHYSFS_exists / PHYSFS_getLastModTime for every flag texture. The
+// same ~hundreds of gfx/flags/*.tga paths are checked again for every flag
+// atlas/ideology, and each PHYSFS query re-resolves the mod/base overlay
+// through the virtual filesystem. Cache the first result per path for the
+// duration of the process; gfx/flags is read-only game content that the engine
+// never writes while running, so the answers are identical.
+typedef int (__cdecl* V2PhysfsExistsFn)(const char* path);
+typedef int64_t (__cdecl* V2PhysfsLastModTimeFn)(const char* path);
+
+struct V2FlagFsCacheSlot {
+    char path[96];
+    uint64_t hash;
+    int32_t exists;      // 0 = known false, 1 = known true
+    int32_t existsKnown;
+    int32_t mtimeKnown;
+    int64_t mtime;
+};
+
+static const uint32_t kFlagFsCacheSlots = 8192;
+static V2FlagFsCacheSlot g_flagFsCache[kFlagFsCacheSlots] = {};
+static SRWLOCK g_flagFsCacheLock = SRWLOCK_INIT;
+static V2PhysfsExistsFn g_physfsExistsOrig = nullptr;
+static V2PhysfsLastModTimeFn g_physfsLastModTimeOrig = nullptr;
+static volatile LONG g_flagFsCacheHits = 0;
+static volatile LONG g_flagFsCacheMisses = 0;
+
+static bool V2IsFlagsAssetPath(const char* p) {
+    if (!p) return false;
+    static const char prefix[] = "gfx/flags/";
+    for (int i = 0; prefix[i]; ++i) {
+        char c = p[i];
+        if (c == '\0') return false;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != prefix[i]) return false;
+    }
+    return true;
+}
+
+static uint64_t V2HashFlagPath(const char* s) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) {
+        h ^= static_cast<unsigned char>(*s++);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static V2FlagFsCacheSlot* V2FindFlagFsSlotLocked(const char* path, uint64_t hash,
+                                                 bool create) {
+    const size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(g_flagFsCache[0].path)) return nullptr;
+    uint32_t idx = static_cast<uint32_t>(hash) & (kFlagFsCacheSlots - 1);
+    for (uint32_t n = 0; n < 64; ++n) {
+        V2FlagFsCacheSlot& slot = g_flagFsCache[(idx + n) & (kFlagFsCacheSlots - 1)];
+        if (slot.path[0] == '\0') {
+            if (!create) return nullptr;
+            memcpy(slot.path, path, len + 1);
+            slot.hash = hash;
+            slot.exists = 0;
+            slot.existsKnown = 0;
+            slot.mtimeKnown = 0;
+            slot.mtime = 0;
+            return &slot;
+        }
+        if (slot.hash == hash && strcmp(slot.path, path) == 0) return &slot;
+    }
+    return nullptr;
+}
+
+static int V2PhysfsExistsResolved(const char* path) {
+    if (!g_fastFileIo) return g_physfsExistsOrig(path);
+    const int probe = V2VfsProbeFile(path, nullptr, 0);
+    if (probe == 1) return 1;
+    if (probe == 0 && g_fastFlagsCache && V2IsFlagsAssetPath(path)) return 0;
+    return g_physfsExistsOrig(path);
+}
+static int64_t V2PhysfsTimeFromFileTime(const FILETIME* ft) {
+    if (!ft) return -1;
+    SYSTEMTIME st, local;
+    if (!FileTimeToSystemTime(ft, &st)) return -1;
+    TIME_ZONE_INFORMATION tz;
+    const DWORD tzr = GetTimeZoneInformation(&tz);
+    if (tzr == TIME_ZONE_ID_INVALID) return -1;
+    if (!SystemTimeToTzSpecificLocalTime(&tz, &st, &local)) return -1;
+    struct tm t = {};
+    t.tm_sec = local.wSecond;
+    t.tm_min = local.wMinute;
+    t.tm_hour = local.wHour;
+    t.tm_mday = local.wDay;
+    t.tm_mon = local.wMonth - 1;
+    t.tm_year = local.wYear - 1900;
+    t.tm_wday = -1;
+    t.tm_yday = -1;
+    t.tm_isdst = -1;
+    const __time64_t tt = _mktime64(&t);
+    return (tt == static_cast<__time64_t>(-1)) ? -1 : static_cast<int64_t>(tt);
+}
+
+static int __cdecl V2FastPhysfsExists(const char* path) {
+    if (!g_physfsExistsOrig) return 0;
+    const bool cacheable = g_fastFlagsCache && V2IsFlagsAssetPath(path);
+    if (!cacheable) return V2PhysfsExistsResolved(path);
+    const uint64_t hash = V2HashFlagPath(path);
+    AcquireSRWLockExclusive(&g_flagFsCacheLock);
+    V2FlagFsCacheSlot* slot = V2FindFlagFsSlotLocked(path, hash, true);
+    if (slot && slot->existsKnown) {
+        const int value = slot->exists;
+        ReleaseSRWLockExclusive(&g_flagFsCacheLock);
+        InterlockedIncrement(&g_flagFsCacheHits);
+        return value;
+    }
+    ReleaseSRWLockExclusive(&g_flagFsCacheLock);
+    const int value = V2PhysfsExistsResolved(path);
+    AcquireSRWLockExclusive(&g_flagFsCacheLock);
+    slot = V2FindFlagFsSlotLocked(path, hash, true);
+    if (slot && !slot->existsKnown) {
+        slot->exists = value;
+        slot->existsKnown = 1;
+    }
+    ReleaseSRWLockExclusive(&g_flagFsCacheLock);
+    InterlockedIncrement(&g_flagFsCacheMisses);
+    return value;
+}
+
+static int64_t __cdecl V2FastPhysfsLastModTime(const char* path) {
+    if (!g_physfsLastModTimeOrig) return -1;
+    if (!g_fastFlagsCache || !V2IsFlagsAssetPath(path)) {
+        return g_physfsLastModTimeOrig(path);
+    }
+    const uint64_t hash = V2HashFlagPath(path);
+    AcquireSRWLockExclusive(&g_flagFsCacheLock);
+    V2FlagFsCacheSlot* slot = V2FindFlagFsSlotLocked(path, hash, true);
+    if (slot && slot->mtimeKnown) {
+        const int64_t value = slot->mtime;
+        ReleaseSRWLockExclusive(&g_flagFsCacheLock);
+        InterlockedIncrement(&g_flagFsCacheHits);
+        return value;
+    }
+    ReleaseSRWLockExclusive(&g_flagFsCacheLock);
+    int64_t value = -1;
+    if (g_fastFileIo) {
+        char physical[MAX_PATH * 2 + 8] = {};
+        const int probe = V2VfsProbeFile(path, physical, sizeof(physical));
+        if (probe == 1) {
+            WIN32_FILE_ATTRIBUTE_DATA data;
+            if (GetFileAttributesExA(physical, GetFileExInfoStandard, &data)) {
+                value = V2PhysfsTimeFromFileTime(&data.ftLastWriteTime);
+                if (value == -1) value = g_physfsLastModTimeOrig(path);
+            } else {
+                value = g_physfsLastModTimeOrig(path);
+            }
+        } else if (probe == 0) {
+            value = -1;  // missing in the mod/game overlay
+        } else {
+            value = g_physfsLastModTimeOrig(path);
+        }
+    } else {
+        value = g_physfsLastModTimeOrig(path);
+    }
+    AcquireSRWLockExclusive(&g_flagFsCacheLock);
+    slot = V2FindFlagFsSlotLocked(path, hash, true);
+    if (slot && !slot->mtimeKnown) {
+        slot->mtime = value;
+        slot->mtimeKnown = 1;
+    }
+    ReleaseSRWLockExclusive(&g_flagFsCacheLock);
+    InterlockedIncrement(&g_flagFsCacheMisses);
+    return value;
+}
+
+static bool InstallFastFlagsCache(uintptr_t imageBase) {
+    const bool needExists = g_fastFlagsCache || g_fastFileIo;
+    const bool needMtime = g_fastFlagsCache;
+    if ((!needExists || g_physfsExistsOrig) &&
+        (!needMtime || g_physfsLastModTimeOrig)) {
+        return true;
+    }
+    static const unsigned char existsPrologue[6] = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08};
+    static const unsigned char mtimePrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14};
+    if (needExists && !g_physfsExistsOrig) {
+        unsigned char* trampoline = nullptr;
+        if (!InstallEntryHook(imageBase, 0x721820u, existsPrologue,
+                              sizeof(existsPrologue),
+                              reinterpret_cast<void*>(&V2FastPhysfsExists),
+                              &trampoline)) {
+            return false;
+        }
+        g_physfsExistsOrig = reinterpret_cast<V2PhysfsExistsFn>(trampoline);
+    }
+    if (needMtime && !g_physfsLastModTimeOrig) {
+        unsigned char* trampoline = nullptr;
+        if (!InstallEntryHook(imageBase, 0x721840u, mtimePrologue,
+                              sizeof(mtimePrologue),
+                              reinterpret_cast<void*>(&V2FastPhysfsLastModTime),
+                              &trampoline)) {
+            return false;
+        }
+        g_physfsLastModTimeOrig = reinterpret_cast<V2PhysfsLastModTimeFn>(trampoline);
+    }
+    return true;
+}
+
+bool InstallFileChecksumCache(uintptr_t imageBase) {
+    static const unsigned char entryPrologue[9] = {
+        0x55, 0x8B, 0xEC, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00};
+    if (!InstallEntryHook(imageBase, kFileChecksumEntryRva, entryPrologue,
+                          sizeof(entryPrologue),
+                          reinterpret_cast<void*>(&v2dll_FileChecksumEntryThunk),
+                          &g_fileChecksumEntryTrampoline)) {
+        return false;
+    }
+    g_fileChecksumEntryOrig = reinterpret_cast<V2FileChecksumEntryFn>(
+        g_fileChecksumEntryTrampoline);
+    return true;
+}
+
+bool InstallFastDirChecksum(uintptr_t imageBase) {
+    static const unsigned char dirPrologue[5] = {0x55, 0x8B, 0xEC, 0x6A, 0xFF};
+    if (!InstallEntryHook(imageBase, kDirChecksumRva, dirPrologue,
+                          sizeof(dirPrologue),
+                          reinterpret_cast<void*>(&v2dll_FastDirChecksum),
+                          &g_dirChecksumTrampoline)) {
+        return false;
+    }
+    g_dirChecksumOrig = reinterpret_cast<V2DirChecksumFn>(g_dirChecksumTrampoline);
+    return true;
+}
+
+bool InstallFastFileChecksum(uintptr_t imageBase) {
+    static const unsigned char checksumPrologue[8] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x53, 0x56};
+    V2PhysfsEofFn eof = reinterpret_cast<V2PhysfsEofFn>(imageBase + kPhysfsEofRva);
+    V2PhysfsReadFn read = reinterpret_cast<V2PhysfsReadFn>(imageBase + kPhysfsReadRva);
+    g_v2dllPhysfsEof = eof;
+    g_v2dllPhysfsRead = read;
+    if (!InstallEntryHook(imageBase, kFileChecksumRva, checksumPrologue,
+                          sizeof(checksumPrologue),
+                          reinterpret_cast<void*>(&v2dll_FastFileChecksumThunk),
+                          &g_fileChecksumTrampoline)) {
+        g_v2dllPhysfsEof = nullptr;
+        g_v2dllPhysfsRead = nullptr;
+        return false;
+    }
+    return true;
+}
+
 // --- In-game Tab-panel kick -------------------------------------------------
 // The Tab player rows are rebuilt by FUN_0064F850. Each row window is built
 // from `player_entry` (few players) or `short_player_entry` (many players) and
@@ -10563,7 +12935,13 @@ static bool InstallDailyHotspotHooks(
         !g_lanScan &&
         g_greatNationsCountOverride <= 8 &&
         g_eventScanIntervalDays == 2 &&
-        !g_disableMap3DSceneRender) {
+        !g_disableMap3DSceneRender &&
+        !g_throttleLoadingScreen &&
+        !g_fastFileChecksum &&
+        !g_fastTextureCache &&
+        !g_fastFlagsCache &&
+        !g_fastFileIo &&
+        !g_fastStartup) {
         logFunction("v2dll_country_daily_optimizer: hooks disabled by config/environment");
         return true;
     }
@@ -10875,6 +13253,91 @@ static bool InstallDailyHotspotHooks(
                         kMapSceneCallRva);
         }
     }
+    if (g_throttleLoadingScreen) {
+        // CK2/EU4 3.5 loadscreen.cpp throttle: skip redraws for loading steps
+        // that finish within the interval unless the background picture changes.
+        static const unsigned char loadScreenPrologue[6] = {0x55,0x8B,0xEC,0x83,0xE4,0xF8};
+        if (InstallEntryHook(imageBase, kLoadScreenShowTextRva, loadScreenPrologue,
+                             sizeof(loadScreenPrologue),
+                             reinterpret_cast<void*>(&v2dll_LoadScreenThrottleThunk),
+                             &g_loadScreenTrampoline)) {
+            installed = true;
+            logFunction("Loading screen redraw throttle installed at VA 0x%08X (minimum interval %lu ms; background changes always redraw)",
+                        static_cast<unsigned>(imageBase + kLoadScreenShowTextRva),
+                        static_cast<unsigned long>(g_loadingScreenThrottleMs));
+            WriteSkipLogLine("--- Loading screen redraw throttle enabled; loading steps shorter than the interval skip the redraw unless the background changes ---\r\n");
+        } else {
+            logFunction("Loading screen redraw throttle rejected by guarded prologue check at VA 0x%08X; native redraws retained",
+                        static_cast<unsigned>(imageBase + kLoadScreenShowTextRva));
+        }
+    }
+    if (g_fastFileChecksum) {
+        if (InstallFastFileChecksum(imageBase)) {
+            installed = true;
+            logFunction("Fast file checksum active at VA 0x%08X (same checksum value, SIMD-accelerated; speeds up the loading checksum phase)",
+                        static_cast<unsigned>(imageBase + kFileChecksumRva));
+            if (InstallFileChecksumCache(imageBase)) {
+                logFunction("Cached direct file checksum active at VA 0x%08X (mod/game overlay resolution, exact cached results)",
+                            static_cast<unsigned>(imageBase + kFileChecksumEntryRva));
+                if (InstallFastDirChecksum(imageBase)) {
+                    logFunction("Fast directory checksum walk active at VA 0x%08X (direct overlay enumeration, native enumeration as fallback)",
+                                static_cast<unsigned>(imageBase + kDirChecksumRva));
+                    WriteSkipLogLine("--- Fast file checksum enabled; exact same checksum value computed with SSE2 + direct Win32 reads, fast directory walk and a per-file result cache ---\r\n");
+                } else {
+                    logFunction("fast directory checksum rejected by guarded prologue check at VA 0x%08X; native enumeration retained",
+                                static_cast<unsigned>(imageBase + kDirChecksumRva));
+                    WriteSkipLogLine("--- Fast file checksum enabled; exact same checksum value computed with SSE2 + direct Win32 reads and a per-file result cache ---\r\n");
+                }
+            } else {
+                logFunction("file checksum cache rejected by guarded prologue check at VA 0x%08X; stream checksum retained",
+                            static_cast<unsigned>(imageBase + kFileChecksumEntryRva));
+                WriteSkipLogLine("--- Fast file checksum enabled; exact same checksum value computed with SSE2, loading checksum phase accelerated ---\r\n");
+            }
+        } else {
+            logFunction("fast_file_checksum rejected by guarded prologue check at VA 0x%08X; native checksum retained",
+                        static_cast<unsigned>(imageBase + kFileChecksumRva));
+        }
+    }
+    if (g_fastTextureCache) {
+        if (InstallFastTextureCache()) {
+            installed = true;
+            logFunction("fast_texture_cache active: DDS copies of D3DX-created textures (managed pool, default size, >=256 KiB inputs) are cached in '%s' and reloaded directly; flag atlas TGAs are served from their cached DDS through path aliases",
+                        g_textureCacheDir);
+            WriteSkipLogLine("--- Fast texture cache enabled; D3DX-created textures are kept as DDS and reloaded directly (flag atlases via path aliases), keeping identical textures and image info ---\r\n");
+        } else {
+            logFunction("fast_texture_cache not installed (D3DXCreateTextureFromFileInMemoryEx hook or cache directory unavailable); native texture loading retained");
+        }
+    }
+    if (g_fastFlagsCache || g_fastFileIo) {
+        if (InstallFastFlagsCache(imageBase)) {
+            installed = true;
+            if (g_fastFlagsCache) {
+                logFunction("fast_flags_cache active: gfx/flags/* existence and modification-time results are cached per path; present flags are probed directly in the PHYSFS overlay (user folder, mod folder, game folder) and modification times come from Win32 file attributes (same values as PHYSFS)");
+                WriteSkipLogLine("--- Fast flags metadata cache enabled; gfx/flags existence and modification-time lookups are resolved directly from the user/mod/game overlay and cached per path ---\r\n");
+            }
+        } else {
+            logFunction("fast_flags_cache/fast_file_io exists hook not installed (guarded prologue check on PHYSFS_exists failed); native lookups retained");
+        }
+    }
+    if (g_fastFileIo) {
+        const bool ioOk = InstallFastFileIo(imageBase);
+        if (ioOk) {
+            installed = true;
+            logFunction("fast_file_io active: clean relative paths are opened/read/seeked/closed directly with Win32 handles and 64 KiB buffering in the user-then-mod-then-game overlay (same order as PHYSFS); PHYSFS_exists/getRealDir/isDirectory also probe the overlay directly; native PHYSFS remains the fallback");
+            WriteSkipLogLine("--- Fast virtual file I/O enabled; PHYSFS reads and metadata probes resolve directly against the user/mod/game overlay with Win32 handles and buffered I/O, keeping PHYSFS as fallback ---\r\n");
+        } else {
+            logFunction("fast_file_io not installed (guarded prologue check on PHYSFS wrappers failed); native PHYSFS I/O retained");
+        }
+    }
+    if (g_fastStartup) {
+        if (InstallFastStartup(imageBase)) {
+            installed = true;
+            logFunction("fast_startup active: skipped the 1 s CPU speed busy-benchmark (logged value fixed at 2400 MHz) and shortened the fixed 1000 ms boot delay to 200 ms");
+            WriteSkipLogLine("--- Fast startup enabled; the CPU speed benchmark busy-wait is skipped and the fixed boot-screen Sleep(1000) is 200 ms ---\r\n");
+        } else {
+            logFunction("fast_startup rejected by guarded checks; native startup timing retained");
+        }
+    }
 
     uintptr_t original = 0;
     if (prefetchEnabled || g_skipEmptyPrePass) {
@@ -10948,7 +13411,9 @@ static bool InstallDailyHotspotHooks(
            g_keepPuppetsWhenGreatPowers || g_blockPuppetsFromGreatPowers ||
            g_cancelWarsWithMissingCountries || g_aiThreadCore > 0 || g_dateTrigger ||
            g_fireOnTime || g_guardMissingModifiers || g_kickFeatureEnabled ||
-           g_stableChecksum || g_autoRehost || g_cleanStateOnMenu;
+           g_stableChecksum || g_autoRehost || g_cleanStateOnMenu ||
+           g_throttleLoadingScreen || g_fastFileChecksum || g_fastTextureCache ||
+           g_fastFlagsCache || g_fastFileIo || g_fastStartup;
 }
 
 extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {

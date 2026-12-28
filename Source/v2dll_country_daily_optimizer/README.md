@@ -31,6 +31,13 @@ block_puppets_from_great_powers=1
 prefetch_pop_reset_chain=0
 disable_log=0
 disable_map_3d_scene_render=0
+loading_screen_throttle=1
+loading_screen_throttle_ms=50
+fast_file_checksum=1
+fast_texture_cache=1
+fast_flags_cache=1
+fast_file_io=1
+fast_startup=1
 
 [Multiplayer]
 state_checksum=1
@@ -574,6 +581,145 @@ batches has not been fully identified. This is **not** camera culling and can
 hide content that is in view. Each activation is logged once, then the log
 records another summary every 5,000 skipped frames. Set it back to `0` and
 restart to restore the native pass.
+
+`loading_screen_throttle` (default `1`) ports the CK2/EU4 3.5 loading-screen
+fix to Victoria II. It hooks `CEU3Graphics::ShowBasicLoadText`
+(VA `0x007E1210`, `__thiscall` with `RET 0x0C`) and skips the full-screen
+clear, background and text redraw when a loading step passes
+`bChangePicture = false` and less than `loading_screen_throttle_ms` (default
+`50`, clamped to `1..1000`) has elapsed since the previous drawn frame. Steps
+that change the background picture always redraw, matching the source patch
+("the loading screen no longer redraws for every tiny step, which slowed down
+loading"). Set `loading_screen_throttle=0` and restart to retain the native
+redraw on every call. The hook validates the entry prologue bytes
+(`55 8B EC 83 E4 F8`); if they differ, native behavior is kept. It only affects
+the loading screen and does not change game state or multiplayer checksums.
+
+`fast_file_checksum` (default `1`) accelerates the startup "Creating checksum
+for all files" pass without changing its result. It installs three guarded
+hooks, each keyed to the analyzed Victoria II 3.04/3.05 bytes and falling back
+to the native routine when the layout is unexpected:
+
+- `FUN_009DA400` (VA `0x009DA400`, per-file checksum entry) resolves each
+  PHYSFS virtual path against the active mod overlay and the game folder, reads
+  the physical file directly with Win32, computes the same 16-bit-pair checksum
+  as `FUN_009939A0`, and caches the exact 32-bit result per physical path +
+  size + last-write-time in `v2dll_checksum_cache.bin` next to the plugin DLL.
+- `FUN_009939A0` (VA `0x009939A0`, stream checksum) uses an exact SSE2
+  reimplementation, including the `0xFFFF` special cases.
+- `FUN_009DA4B0` (VA `0x009DA4B0`, directory walk) enumerates the mod/game
+  overlay directly with `FindFirstFileA`, mirroring PHYSFS semantics: exact
+  `replace_path` directories are filtered to mod files only, subdirectories of
+  replaced paths still fall back to the base game, and case-variant names from
+  different mounts are both checksummed.
+
+The cache file is written whenever new entries are computed; delete it to force
+a cold pass. The logged checksum is identical to the vanilla calculation
+(`192421123` with the test mod), so it stays multiplayer compatible. Set
+`fast_file_checksum=0` and restart to retain the native path. On the test
+machine the checksum phase dropped from ~10.4 s to ~0.8 s cold and ~0.25 s warm.
+
+`fast_texture_cache` (default `1`) speeds up "Loading Flags", "Initialising
+Graphical Map" and "Initialise Graphics" by caching the textures created
+through `D3DXCreateTextureFromFileInMemoryEx` (the real export of
+`d3dx9_41.dll`, guarded by its `8B FF 55 8B EC` entry bytes). CreatineCore's
+`patch.dll` redirects the game's texture call sites to its own wrapper and
+forces DXT1 compression; each 2048×2048 `gfx/flags/flagfiles*.tga` atlas
+(16.7 MB, 32-bit uncompressed) is therefore re-decoded and re-compressed on
+every start, costing ~0.4–0.6 s per atlas. For every cacheable call (managed
+pool, no usage/color key/palette, default width/height, `MipLevels` =
+`D3DX_FROM_FILE (-3)` or `1`, `Format` = `UNKNOWN (0)` or `DXT1`, input of at
+least 256 KiB) the first run stores the exact texture D3DX produced as a `.dds`
+file in `v2dll_texture_cache\` next to the plugin DLL, keyed by a hash of the
+input bytes plus the call parameters, and keeps the returned `D3DXIMAGE_INFO`
+in a `.info` sidecar. Later starts feed that DDS to D3DX with the original
+parameters instead of decoding/compressing the source again; the texture
+format, pixels, mip chain, pool and the reported `D3DXIMAGE_INFO` (width,
+height, depth, mips, source format, resource type and image file format) are
+identical to the native path. For the flag atlases
+(`gfx/flags/flagfiles*.tga`) a small `alias_*.txt` file keyed by virtual path +
+size + mtime lets the file layer serve the cached DDS directly, skipping the
+16 MB TGA read and hash. The folder is safe to delete at any time (textures
+are re-created on the next start, which is slower once). Set
+`fast_texture_cache=0` and restart to retain the native compression path.
+
+`fast_flags_cache` (default `1`) answers `PHYSFS_exists` (RVA `0x721820`) and
+`PHYSFS_getLastModTime` (RVA `0x721840`) for paths under `gfx/flags/` without
+going through PHYSFS. "Loading Flags" validates every flag atlas by asking
+those functions for each flag texture, and the same hundreds of read-only
+`gfx/flags/*` paths are checked again for each flag atlas/ideology. Missing
+`gfx/flags/*` paths return `0` from `exists` immediately; existing files are
+probed directly in the PHYSFS overlay (user folder, mod folder, game folder),
+and `getLastModTime` computes the
+PHYSFS-compatible timestamp from `GetFileAttributesExA`
+(`FileTimeToSystemTime` → `SystemTimeToTzSpecificLocalTime` → `_mktime64`)
+with a per-path cache. The results are identical to PHYSFS; the cache is not
+used for any other path. Both hooks validate their entry prologues
+(`55 8B EC 8B 45 08` and `55 8B EC 83 EC 14`) and keep the native functions
+when the bytes differ. Set `fast_flags_cache=0` to disable it.
+
+`fast_file_io` (default `1`) replaces the PHYSFS calls used during loading with
+direct Win32 file I/O when the active mount layout is simple (zero or one
+active mod folder). It hooks the `patch.dll` PHYSFS wrappers used by the game
+(`openRead`, `read`, `close`) and the PHYSFS exports `seek`, `fileLength`,
+`flush`, `setBuffer`, `write`, `getRealDir`, `isDirectory`, `exists`, and
+`getLastModTime`. Clean relative paths are resolved directly against the
+engine's user folder (`Documents\Paradox Interactive\Victoria II`, plus the
+`.mod` `user_dir` subfolder when declared), then the active mod folder, then
+the game folder — the exact PHYSFS search-path order (`user`, `mod`, `game`).
+Each open returns a private handle with a 64 KiB read buffer backed by
+`CreateFileA`/`ReadFile`/`SetFilePointerEx`. `getRealDir` is answered from the
+most recent open (or a direct attribute probe), avoiding a second overlay scan
+per file. Paths that are not simple relative paths, unusual errors, or more
+than one active mod fall back to native PHYSFS, so behavior is unchanged. Each
+wrapper validates the analyzed bytes and is skipped if they differ. Set
+`fast_file_io=0` to disable it.
+
+Probing the user folder first is essential for mods whose map cache lives under
+`Documents\Paradox Interactive\Victoria II\<user_dir>\map\cache` (for example
+Divergences Expanded, Kaiserreich or TGW): the base game also contains a
+placeholder `map/cache/time` (1 byte). If the overlay skipped the user folder,
+that placeholder shadowed the real cache timestamp and Victoria II invalidated
+the mod's map cache on every start, showing "Calculating paths..." and
+"Creating texture for Quad N" and rebuilding `all_quads.bin`/`quad_textures`
+each time. With the user folder first, the cache is reused like the native
+game does: the first launch of a mod without a shipped `map/cache` builds it
+once, and every later launch skips `Quad creation`/path calculation and loads
+directly. All plugin caches (`v2dll_texture_cache`, `v2dll_checksum_cache.bin`)
+are shared across mods and keyed by content or physical path, so switching mods
+reuses them automatically.
+
+`fast_startup` (default `1`) removes two fixed startup delays: the CPU speed
+benchmark `FUN_009D80A0` (RVA `0x5D80A0`, a busy-wait of about one second whose
+only effect is the `CPU speed: N MHz` log line) is replaced by a stub returning
+`2400`, and the immediate of the `Sleep(1000)` call at RVA `0x57CAB8`
+(`68 E8 03 00 00 FF 15 ...`) is changed to `200` ms. Both changes are guarded
+(entry prologue `55 8B EC 83 E4 F8` and the call-site bytes; if they differ,
+the native code runs). Neither affects the game state or checksum. Set
+`fast_startup=0` to disable it.
+
+On the test machine (Victoria II 3.05 + `Trail of Khans papusversion`, same
+warm conditions), the boot phases dropped to: "before app init" ~0.95–1.05 s
+(was ~2.75 s), "Loading .gfx files" ~0.9–1.1 s, "Initialise Graphics" ~1.9 s,
+"Loading History Database" ~0.55–0.70 s (was ~2.3–4.2 s), "Loading Flags"
+~0.37–0.40 s (was ~6.7–8.7 s), "Initialising Graphical Map" ~2.8–3.0 s (was
+~5.2–7.7 s) and Total loadtime ~11.5–12.1 s (was 47–61 s unmodified, ~28 s
+with only `fast_file_checksum`). The checksum written to `setup.log` is still
+`V2 v3.04 + CreatineCore MTK v6.45 (LULV) 192421123`. The generated texture
+cache is ~180 files (~125–130 MB) and can be deleted at any time; the first
+start after deleting it takes ~18.7 s because the DDS files and aliases are
+rebuilt.
+
+Other mods tested with the same DLL (warm launches, cache generated once):
+Divergences Expanded 2.7 ~16.5–20.2 s (checksum `JPKQ 1822854835`, identical
+to native; first launch without map cache ~52.8 s, native ~72.9 s),
+Kaiserreich ~18.9–19.6 s (`EAJI 536243140`), TGW 1.6 MP ~16.2 s
+(`MGHO -424441562`; first launch ~65 s). In all of them the second and later
+launches skip `Quad creation`, `calculate paths` drops to ~0 and the map cache
+files are not rewritten (only `map/cache/map.bin` and `map/cache/time`, as in
+the native game). Timings vary with background load on the test machine; an
+interleaved A/B run of Trail with the previous and new builds showed no
+regression.
 
 Set `event_scan_interval_days=4` to test scanning country events every four
 days and province events every four days, instead of alternating branches every
