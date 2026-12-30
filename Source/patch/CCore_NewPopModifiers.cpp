@@ -415,7 +415,7 @@ static bool IsNonAcceptedCulture(void* province, void* culture, void** countryOu
     if (countryOut) *countryOut = country;
     if (primaryOut) *primaryOut = primary;
     if (knownOut) *knownOut = true;
-    if (primary == culture) return false;
+    if (primary == culture || IsAdditionalPrimaryCulture(country, culture)) return false;
     void* node = *(void**)((char*)country + OFF_COUNTRY_ACCEPTED_CULTURES);
     for (int guard = 0; node && guard < 256; ++guard)
     {
@@ -454,13 +454,14 @@ static void GetPopCultureClass(void* pop, bool* nonAcceptedOut,
     {
         void* province = *(void**)((char*)pop + OFF_POP_PROVINCE);
         void* culture = *(void**)((char*)pop + OFF_POP_CULTURE);
+        void* country = 0;
         void* primaryCulture = 0;
         bool accepted = false, known = false;
         if (!province || !culture) return;
-        bool nonAccepted = IsNonAcceptedCulture(province, culture, 0,
+        bool nonAccepted = IsNonAcceptedCulture(province, culture, &country,
             &primaryCulture, &accepted, &known);
         if (nonAcceptedOut) *nonAcceptedOut = nonAccepted;
-        if (primaryOut) *primaryOut = primaryCulture && culture == primaryCulture;
+        if (primaryOut) *primaryOut = country && IsPrimaryCultureForCountry(country, culture);
         if (acceptedOut) *acceptedOut = known && accepted;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)

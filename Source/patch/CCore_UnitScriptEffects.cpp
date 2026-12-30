@@ -77,6 +77,11 @@ __declspec(align(16)) static void* g_overflowVtable[EFFECT_VTABLE_SLOTS + 1];
 static bool g_overflowVtableReady = false;
 static bool g_unitScriptEffectsEnabled = false;
 static bool g_inventionScriptEffectsEnabled = false;
+static __declspec(thread) volatile LONG g_inventionStackProbeActive = 0;
+bool V2_IsExpectedInventionStackProbe()
+{
+    return g_inventionStackProbeActive != 0;
+}
 
 static void UnitEffectGameStringSet(UnitEffectGameString* value, const char* text)
 {
@@ -325,13 +330,25 @@ static void* FindCurrentInventionOnParserStack(unsigned* uniqueCount)
     for (uintptr_t slot = stackPointer; slot < scanEnd; slot += sizeof(void*))
     {
         void* object = 0;
+        InterlockedExchange(&g_inventionStackProbeActive, 1);
         __try { object = *(void**)slot; }
-        __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            InterlockedExchange(&g_inventionStackProbeActive, 0);
+            break;
+        }
+        InterlockedExchange(&g_inventionStackProbeActive, 0);
         if ((uintptr_t)object < 0x10000) continue;
 
         void** vtable = 0;
+        InterlockedExchange(&g_inventionStackProbeActive, 1);
         __try { vtable = *(void***)object; }
-        __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            InterlockedExchange(&g_inventionStackProbeActive, 0);
+            continue;
+        }
+        InterlockedExchange(&g_inventionStackProbeActive, 0);
         void* owner = 0;
         if (vtable == (void**)(g_base + RVA_UNIT_EFFECT_CINVENTION_VTABLE))
         {
@@ -342,8 +359,14 @@ static void* FindCurrentInventionOnParserStack(unsigned* uniqueCount)
         {
             void* embeddedOwner = (char*)object - 0x70;
             void** ownerVtable = 0;
+            InterlockedExchange(&g_inventionStackProbeActive, 1);
             __try { ownerVtable = *(void***)embeddedOwner; }
-            __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                InterlockedExchange(&g_inventionStackProbeActive, 0);
+                continue;
+            }
+            InterlockedExchange(&g_inventionStackProbeActive, 0);
             if (ownerVtable == (void**)(g_base + RVA_UNIT_EFFECT_CINVENTION_VTABLE))
                 owner = embeddedOwner;
         }
@@ -357,7 +380,6 @@ static void* FindCurrentInventionOnParserStack(unsigned* uniqueCount)
     if (uniqueCount) *uniqueCount = count;
     return count == 1 ? found[0] : 0;
 }
-
 bool UnitScriptEffectMatchesInvention(void* invention, const char* unitName, bool activate)
 {
     if (!invention || !unitName || !*unitName)

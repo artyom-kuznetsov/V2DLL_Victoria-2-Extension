@@ -448,3 +448,26 @@ Environment variable of `v2dll_country_daily_optimizer`, read when the plugin st
 Environment variable. Limits that prefetch to countries that have provinces.
 #### 10. V2DLL_PROFILE_COUNTRY_DAILY=1
 Environment variable. Logs timing windows of `Country_DailyUpdate`.
+
+### POPS
+
+#### MULTIPLE_PRIMARY_CULTURES
+Enables ordered multiple primary cultures and the corresponding culture checks and effects. The first displayed primary is the compatibility culture. Order is saved with the country. Defaults to 1.
+
+#### ASSIMILATION_MERGE_FIX
+Keeps source POP type and religion when assimilating, merging with a compatible target or creating one. Cash and savings follow the transferred share; consciousness, militancy and literacy are population-weighted on merge. Consolidation protects different religions and prevents merging above 2,000,000 people. Defaults to 1 and can operate independently of the other two switches.
+
+#### MULTIPLE_ASSIMILATION
+Enables multi-culture distribution when both MULTIPLE_PRIMARY_CULTURES and ASSIMILATION_MERGE_FIX are 1. Otherwise one culture is selected using vanilla rules. Defaults to 1. The source must have positive vanilla assimilation, and an eligible non-slave POP of a primary or accepted culture must exist in the same province and stratum. Already primary or accepted POPs do not assimilate.
+
+Set the following separate entries in `common/defines_ccore.txt`:
+
+- `assimilation_culture_policy = primary_accepted` selects both eligible categories; `exclusively_primary` targets primary cultures whenever either category enables assimilation; `only_primary` requires primary eligibility; `primary_priority` uses primary cultures when eligible and otherwise accepted cultures.
+- `assimilation_distribution = equal` distributes across all cultures of selected categories. `first` uses the first culture in each applicable list and checks that first culture for eligibility, except `exclusively_primary` can target the first primary when an accepted POP enables assimilation. `vanilla` uses the native single-target selector and ignores the policy. `proportional` uses the percentages below.
+- `propotional_assimilation_percentage = none` is used only with `proportional`. Provide five comma-separated nonnegative whole percentages such as `35,25,20,15,5`. The first four apply to the first four positions; the fifth is shared equally by the fifth and all later cultures. If both categories participate, half is allocated to each before applying the same percentages separately. Unused weights and any shortfall to 100 go to the first culture. Invalid values or a sum above 100 use the complete `equal` rules; `none` selects vanilla. Indivisible remainders go to the first culture.
+
+The population tooltip omits zero-person entries. If a target cannot be prepared safely, the unsuccessful share remains in the source with its share of cash and savings.
+
+The `first` scenario considers the first member of each category rather than skipping to a later member. `equal` and `proportional` can distribute within an eligible category to cultures that have no matching POP locally. At least one suitable POP is still required to enable assimilation.
+
+When `defines_ccore.txt` is created from scratch it includes these three entries and their descriptions. An existing file is not automatically extended with them. Missing policy and distribution values use `primary_accepted` and `equal`; missing percentage values use `none`.

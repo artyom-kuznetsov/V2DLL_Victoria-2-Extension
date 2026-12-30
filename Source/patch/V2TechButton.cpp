@@ -41,7 +41,7 @@
 // "у кого-то старая DLL" — сравнить эту строку в логах перед сетевой
 // игрой.
 // CLAUDE МЕНЯЙ ВЕРСИЮ ПРИ КАЖДОЙ ПРАВКЕ ФАЙЛА
-#define MOD_VERSION "6.45"
+#define MOD_VERSION "6.60"
 
 // Настройки ниже читаются из z_CreatineCore\creatinecore_settings.ini при
 // каждом запуске игры. Если файла ещё нет, он создаётся со
@@ -192,6 +192,7 @@ struct Settings
     // платит деньги, цены не двигаются).
     // assimilate = { culture = ... religion = ... amount = ... } (block form).
     bool assimilateBlock             = true;
+    bool assimilationMergeFix       = true;
     // Enable all custom culture and colonial-province unit recruitment rules.
     bool extendedUnitRecruitmentRules             = true;
     // All custom POP modifiers (province, culture, accepted culture, colonial); controlled by NEW_POP_MODIFIERS.
@@ -208,6 +209,8 @@ struct Settings
     bool activateDeactivateUnit                   = true;
     // Enables activate_invention and deactivate_invention script effects.
     bool activateInvention                        = true;
+    bool multiplePrimaryCultures                 = true;
+    bool multipleAssimilation                   = true;
     // CHANGE_COLOR_CONSOLE: enables the change_color console command and its save/load color persistence.
     bool changeColorConsole                       = true;
     // FIX_MEMORY_MISS_CRASHES: dangling scope pointer of delayed events (CCore_DelayedEventFrom.cpp).
@@ -586,6 +589,7 @@ void Log(const char* fmt, ...)
 // вычисляются.
 #define LogDbg(...) do { if (g_settings.debugLog) Log(__VA_ARGS__); } while (0)
 bool V2_DebugLogEnabled() { return g_settings.debugLog; }
+bool V2_MultiplePrimaryCulturesEnabled() { return g_settings.multiplePrimaryCultures; }
 
 
 // ---------------------------------------------------------------
@@ -4800,6 +4804,7 @@ static void ApplySetting(const char* key, const char* value)
     if (_stricmp(key, "POP_BUILD_INFRASTRUCTURE_RULE") == 0)    { g_settings.popBuildInfrastructureRule = v; return; }
     if (_stricmp(key, "BUILDING_GOODS_CONSUMPTION") == 0 || _stricmp(key, "ENABLE_GOODS_CONSUMPTION") == 0) { g_settings.goodsConsumption = v; return; }
     if (_stricmp(key, "ENABLE_ASSIMILATE_BLOCK") == 0)          { g_settings.assimilateBlock             = v; return; }
+    if (_stricmp(key, "ASSIMILATION_MERGE_FIX") == 0)          { g_settings.assimilationMergeFix        = v; return; }
     if (_stricmp(key, "ENABLE_EXTENDED_UNIT_RECRUITMENT_RULES") == 0) { g_settings.extendedUnitRecruitmentRules = v; return; }
     if (_stricmp(key, "NEW_POP_MODIFIERS") == 0) { g_settings.newPopModifiers = v; return; }
     if (_stricmp(key, "FIX_PROVINCE_FLAGS") == 0)           { g_settings.fixProvinceFlags = v; return; }
@@ -4808,6 +4813,8 @@ static void ApplySetting(const char* key, const char* value)
     if (_stricmp(key, "JOIN_WAR_EFFECT") == 0) { g_settings.joinWarEffect = v; return; }
     if (_stricmp(key, "ACTIVATE_DEACTIVATE_UNIT") == 0) { g_settings.activateDeactivateUnit = v; return; }
     if (_stricmp(key, "ACTIVATE_INVENTION") == 0) { g_settings.activateInvention = v; return; }
+    if (_stricmp(key, "MULTIPLE_PRIMARY_CULTURES") == 0) { g_settings.multiplePrimaryCultures = v; return; }
+    if (_stricmp(key, "MULTIPLE_ASSIMILATION") == 0) { g_settings.multipleAssimilation = v; return; }
     if (_stricmp(key, "CHANGE_COLOR_CONSOLE") == 0) { g_settings.changeColorConsole = v; return; }
     if (_stricmp(key, "ENABLE_MOVE_POP_BLOCK") == 0)            { g_settings.movePopBlock                = v; return; }
     if (_stricmp(key, "ENABLE_IF_ELSE_OPERATORS") == 0)       { g_settings.ifElseOperators          = v; return; }
@@ -4962,6 +4969,16 @@ static void WriteDefaultSettings(const char* path)
         (int)g_settings.factoryMaintenanceIgnoreThroughput,
         (int)g_settings.factorySubsidyCoversTariff,
         (int)g_settings.factoryDeleteClosed);
+
+    fprintf(f,
+        "; POPS\n"
+        "MULTIPLE_PRIMARY_CULTURES=%d\n"
+        "MULTIPLE_ASSIMILATION=%d\n"
+        "ASSIMILATION_MERGE_FIX=%d\n"
+        "\n",
+        (int)g_settings.multiplePrimaryCultures,
+        (int)g_settings.multipleAssimilation,
+        (int)g_settings.assimilationMergeFix);
 
     fprintf(f,
         "; UI\n"
@@ -8674,6 +8691,7 @@ static void ForEachDefinesLine(char* text, size_t len, void (*cb)(const char* ke
 
 static void DefinesApplyLine(const char* key, const char* value)
 {
+    if (ReadAssimilationDefine(key,value)) return;
     if (_stricmp(key, "factory_unprofitable_close_days") == 0)
     {
         int d = atoi(value);
@@ -8776,7 +8794,7 @@ static const char* const POP_SALARY_DEFINES_BLOCK =
     "# out of nothing: the employer, the factory and the treasury do not pay it, taxes are\n"
     "# not charged on it. A formula like minting_formula (same variables and operators), evaluated\n"
     "# per country once per game month, so it can differ by country and change during the game.\n"
-    "# The national modifier pop_income_modifier (technologies, inventions, events, ...; 0.1 = +10%)\n"
+    "# The national modifier pop_income_modifier (technologies, inventions, events, ...; 0.1 = +10)\n"
     "# is added to the result. Result in percent, 0..1000 (negative = 0). 0 = no formula bonus.\n"
     "pop_salary_additional_multiplier = %s\n";
 
@@ -8953,6 +8971,32 @@ static void EnsureCCoreDefines()
         fprintf(f, POP_SALARY_DEFINES_BLOCK, g_defPopSalaryFormula);
         fprintf(f, PRICE_EXEMPT_DEFINES_BLOCK, g_defPriceExempt);
     }
+    fputs("\n"
+        "# --- Multiple-culture assimilation (settings in z_CreatineCore/patch.ini) ---\n"
+        "# MULTIPLE_PRIMARY_CULTURES, MULTIPLE_ASSIMILATION and ASSIMILATION_MERGE_FIX must\n"
+        "# all be 1 for the policies and distributions below to apply. If any is disabled,\n"
+        "# the game selects one culture using vanilla rules. ASSIMILATION_MERGE_FIX still\n"
+        "# controls how that transfer is performed when it is enabled.\n"
+        "# Which cultures may receive assimilating POPs:\n"
+        "# exclusively_primary = primary cultures, even when only an accepted POP enables assimilation\n"
+        "# only_primary        = primary cultures, if a suitable primary POP is present\n"
+        "# primary_priority    = primary cultures if available, otherwise accepted cultures\n"
+        "# primary_accepted    = both categories that have a suitable POP (default)\n"
+        "assimilation_culture_policy = primary_accepted\n"
+        "\n"
+        "# How the assimilating population is distributed:\n"
+        "# vanilla      = choose one culture by the vanilla rules, ignoring the policy above\n"
+        "# first        = the first culture of each eligible category; see the policy above\n"
+        "# equal        = distribute evenly among the cultures in eligible categories (default)\n"
+        "# proportional = use propotional_assimilation_percentage for each eligible category.\n"
+        "#   Enter five nonnegative whole percentages separated by commas, for example 35,25,20,15,5\n"
+        "#   Their order follows each country's primary and accepted culture lists separately.\n"
+        "#   If both categories participate, half goes to each before applying the percentages.\n"
+        "#   The fifth value is shared equally by the fifth and all subsequent cultures.\n"
+        "#   Unused percentages and any shortfall to 100 are added to the first culture.\n"
+        "#   Invalid values or a total above 100 use equal distribution. none uses vanilla.\n"
+        "assimilation_distribution = equal\n"
+        "propotional_assimilation_percentage = none", f);
     fclose(f);
 
     Log("defines_ccore: создан '%s' (minting_formula %s)", g_defPath,
@@ -22057,7 +22101,7 @@ namespace CbCull
     static const DWORD kAndVtable = 0x9F9994;
     static const DWORD kOrVtable = 0xA2FB70;
     static const DWORD kNotVtable = 0xA2FBA8;
-    static const DWORD kAttackerClasses[] = { 0xA308C8, 0xA30B30, 0xA30B68, 0xA30C80, 0xA30CB8, 0xA30D28, 0xA30D60, 0xA30FC8, 0xA31070, 0xA310A8, 0xA310E0, 0xA31118, 0xA31380, 0xA313F0, 0xA31428, 0xA31460, 0xA31C78, 0xA32228, 0xA323E8, 0xA32420, 0xA32E68, 0xA32EA0, 0xA2FC18, 0xA2FC50, 0xA2FE48, 0xA2FE10, 0xA2FE80, 0xA30008, 0xA2FF98, 0xA2FFD0, 0xA2FC88, 0xA30040, 0xA30078, 0xA30158, 0xA30190, 0xA30200, 0xA30270, 0xA302E0, 0xA30318, 0xA30350, 0xA30388, 0xA30430, 0xA303F8, 0xA303C0, 0xA30468, 0xA30510, 0xA304A0, 0xA304D8, 0xA31AB8, 0xA30628, 0xA305B8, 0xA2FEB8, 0xA30580, 0xA30E78, 0xA2FDD8, 0xA2FCC0, 0xA2FCF8, 0xA2FD30, 0xA2FD68, 0xA2FDA0, 0xA307B0, 0xA307E8, 0xA30820, 0xA30858, 0xA30890, 0xA30938, 0xA309A8, 0xA30AF8, 0xA30BA0, 0xA30BD8, 0xA30C10, 0xA30C48, 0xA30D98, 0xA30DD0, 0xA30E08, 0xA30E40, 0xA30EB0, 0xA30EE8, 0xA30F58, 0xA30F20, 0xA30F90, 0xA31000, 0xA31038, 0xA31150, 0xA31230, 0xA31268, 0xA31188, 0xA312A0, 0xA312D8, 0xA31310, 0xA31348, 0xA31498, 0xA314D0, 0xA315B0, 0xA315E8, 0xA31690, 0xA316C8, 0xA317A8, 0xA317E0, 0xA31818, 0xA31850, 0xA318F8, 0xA31930, 0xA31968, 0xA319A0, 0xA319D8, 0xA31A10, 0xA31A48, 0xA31A80, 0xA31AF0, 0xA31BD0, 0xA31C40, 0xA31CB0, 0xA31D90, 0xA31CE8, 0xA31D20, 0xA31D58, 0xA31E70, 0xA31EA8, 0xA31EE0, 0xA31F50, 0xA31FC0, 0xA31F18, 0xA31F88, 0xA31FF8, 0xA32030, 0xA32068, 0xA320A0, 0xA320D8, 0xA32110, 0xA32148, 0xA32180, 0xA32A78, 0xA32AB0, 0xA32AE8, 0xA32B20, 0xA32B58, 0xA32B90, 0xA32BC8, 0xA32C00, 0xA322D0, 0xA32298, 0xA32308, 0xA31DC8, 0xA31E38, 0xA32340, 0xA32378, 0xA323B0, 0xA32490, 0xA32458, 0xA324C8, 0xA32538, 0xA32570, 0xA325A8, 0xA325E0, 0xA32618, 0xA32650, 0xA32730, 0xA32768, 0xA327A0, 0xA327D8, 0xA32688, 0xA326C0, 0xA326F8, 0xA32848, 0xA32880, 0xA328B8, 0xA2FEF0, 0xA2FF28, 0xA2FF60, 0xA300E8, 0xA30238, 0xA30120, 0xA32A08, 0xA32928, 0xA32998, 0xA32960, 0xA318C0, 0xA300B0, 0xA32D50, 0xA32D88, 0xA32DC0, 0xA32DF8, 0xA32E30, 0xA32ED8, 0xA32F10, 0xA32F48, 0xA32F80, 0xA33028, 0xA33060, 0xA33098, 0xA330D0, 0xA33108, 0xA33140, 0xA33178, 0xA331B0 };
+    static const DWORD kAttackerClasses[] = { 0xA308C8, 0xA30B30, 0xA30B68, 0xA30C80, 0xA30CB8, 0xA30D28, 0xA30D60, 0xA30FC8, 0xA31070, 0xA310A8, 0xA310E0, 0xA31118, 0xA31380, 0xA313F0, 0xA31428, 0xA31460, 0xA31C78, 0xA32228, 0xA323E8, 0xA32420, 0xA32E68, 0xA32EA0, 0xA2FC18, 0xA2FC50, 0xA2FE48, 0xA2FE10, 0xA2FE80, 0xA30008, 0xA2FF98, 0xA2FFD0, 0xA2FC88, 0xA30040, 0xA30078, 0xA30158, 0xA30190, 0xA30200, 0xA30270, 0xA302E0, 0xA30318, 0xA30350, 0xA30388, 0xA30430, 0xA303F8, 0xA303C0, 0xA30468, 0xA30510, 0xA304A0, 0xA304D8, 0xA31AB8, 0xA30628, 0xA305B8, 0xA2FEB8, 0xA30580, 0xA30E78, 0xA2FDD8, 0xA2FCC0, 0xA2FCF8, 0xA2FD30, 0xA2FD68, 0xA2FDA0, 0xA307B0, 0xA307E8, 0xA30820, 0xA30858, 0xA30890, 0xA30938, 0xA309A8, 0xA30AF8, 0xA30BA0, 0xA30BD8, 0xA30C10, 0xA30C48, 0xA30D98, 0xA30DD0, 0xA30E08, 0xA30E40, 0xA30EB0, 0xA30EE8, 0xA30F58, 0xA30F20, 0xA30F90, 0xA31000, 0xA31038, 0xA31150, 0xA31230, 0xA31268, 0xA31188, 0xA312A0, 0xA312D8, 0xA31310, 0xA31348, 0xA31498, 0xA314D0, 0xA315B0, 0xA31690, 0xA316C8, 0xA317A8, 0xA317E0, 0xA31818, 0xA31850, 0xA318F8, 0xA31930, 0xA31968, 0xA319A0, 0xA319D8, 0xA31A10, 0xA31A48, 0xA31A80, 0xA31AF0, 0xA31BD0, 0xA31C40, 0xA31CB0, 0xA31D90, 0xA31CE8, 0xA31D20, 0xA31D58, 0xA31E70, 0xA31EA8, 0xA31EE0, 0xA31F50, 0xA31FC0, 0xA31F18, 0xA31F88, 0xA31FF8, 0xA32030, 0xA32068, 0xA320A0, 0xA320D8, 0xA32110, 0xA32148, 0xA32180, 0xA32A78, 0xA32AB0, 0xA32AE8, 0xA32B20, 0xA32B58, 0xA32B90, 0xA32BC8, 0xA32C00, 0xA322D0, 0xA32298, 0xA32308, 0xA31DC8, 0xA31E38, 0xA32340, 0xA32378, 0xA323B0, 0xA32490, 0xA32458, 0xA324C8, 0xA32538, 0xA32570, 0xA325A8, 0xA325E0, 0xA32618, 0xA32650, 0xA32730, 0xA32768, 0xA327A0, 0xA327D8, 0xA32688, 0xA326C0, 0xA326F8, 0xA32848, 0xA32880, 0xA328B8, 0xA2FEF0, 0xA2FF28, 0xA2FF60, 0xA300E8, 0xA30238, 0xA30120, 0xA32A08, 0xA32928, 0xA32998, 0xA32960, 0xA318C0, 0xA300B0, 0xA32D50, 0xA32D88, 0xA32DC0, 0xA32DF8, 0xA32E30, 0xA32ED8, 0xA32F10, 0xA32F48, 0xA32F80, 0xA33028, 0xA33060, 0xA33098, 0xA330D0, 0xA33108, 0xA33140, 0xA33178, 0xA331B0 };
     static const DWORD kAttackerClassCount = sizeof(kAttackerClasses) / sizeof(kAttackerClasses[0]);
 
     typedef char (__stdcall *ScanFn)(void*, void*, void*);
@@ -22097,6 +22141,7 @@ namespace CbCull
     }
     static bool IsListedClass(DWORD vt)
     {
+        if (!g_settings.multiplePrimaryCultures && vt == g_base + 0xA315E8) return true;
         for (DWORD i = 0; i < kAttackerClassCount; ++i)
             if (vt == g_base + kAttackerClasses[i]) return true;
         return false;
@@ -22861,9 +22906,11 @@ static bool InstallPopBuildInfrastructureRule()
     return true;
 }
 
+static void InstallCrashWatch();
 static bool Install()
 {
     LoadSettings();
+    InstallCrashWatch();
     // Нужен всегда: PATCH_BUILD_FACTORY_*_UNCIVILIZED разрешают нецивилизованной стране
     // строить любые фабрики, а on_civilize (FUN_00542370, rva 14248B) падает на
     // постройке без слота (краш у тестера при цивилизации страны, 1842 г.).
@@ -22994,7 +23041,7 @@ static bool Install()
         // процесса) на MEM_IMAGE/MEM_MAPPED, где могли жить внутренние
         // данные видеодрайвера - в 2.60 это ограничение возвращено, снова
         // сканируем только MEM_PRIVATE, как в безотказных 2.55-2.57.
-        InstallFactoryDumpScan();
+        Log("FactoryScan: отключён в 6.45.42 для устранения фонового сканирования произвольной памяти");
     }
 
     if (g_settings.factoryAllowConstructionInColonial)
@@ -23173,6 +23220,13 @@ static bool Install()
     if (g_settings.extendedUnitRecruitmentRules)
         InstallExtendedUnitRecruitmentRules();
 
+    if (g_settings.multiplePrimaryCultures) {
+        InstallMultiPrimaryCulture();
+        InstallMultiPrimaryVoting();
+    } else {
+        Log("MultiPrimaryCulture: disabled by MULTIPLE_PRIMARY_CULTURES=0");
+    }
+
     if (g_settings.newPopModifiers)
     {
         ConfigureExtendedCountryPrimaryPopModifiers(g_settings.newPopModifiers);
@@ -23181,12 +23235,20 @@ static bool Install()
         InstallNewPopModifiers();
     }
 
-    if (g_settings.fixProvinceFlags || g_settings.countryReligionTrigger)
-        InstallProvinceTriggerExtensions(g_settings.fixProvinceFlags, g_settings.countryReligionTrigger, g_settings.countryReligionTrigger);
+    InstallProvinceTriggerExtensions(g_settings.fixProvinceFlags, g_settings.countryReligionTrigger, g_settings.countryReligionTrigger);
 
     // Installed with the fix off too when DEBUG_LOG=1: the diagnostics show the vanilla behaviour.
     if (g_settings.fixMemoryMissCrashes || V2_DebugLogEnabled())
         InstallDelayedEventFrom(g_settings.fixMemoryMissCrashes);
+
+    InstallCreatePopEffect();
+
+    if (g_settings.assimilationMergeFix) {
+        ConfigureMultipleAssimilation(g_settings.multiplePrimaryCultures && g_settings.multipleAssimilation && AssimilationOrderReady());
+        int naturalStatus = InstallNaturalAssimilationFix();
+        if (naturalStatus == 0) { InstallMonthlyPopMergeReligionGuard(); InstallQueuedPopReligionGuard(); }
+    } else
+        Log("MonthlyPopMergeReligion: disabled by ASSIMILATION_MERGE_FIX=0");
 
     if (g_settings.assimilateBlock)
         InstallAssimilateBlock();
@@ -24068,6 +24130,75 @@ static DWORD CrashWriteDump(PEXCEPTION_POINTERS ep)
     return used;
 }
 
+// Duplicate the fault address and a usable native frame chain into the main
+// v2dll.log. The full crash report remains in v2dll_crash.log.
+static void CrashAppendMainLog(PEXCEPTION_POINTERS ep)
+{
+    InitLogDir();
+    HANDLE h = CreateFileW(g_logFile, FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    EXCEPTION_RECORD* rec = ep ? ep->ExceptionRecord : 0;
+    CONTEXT* ctx = ep ? ep->ContextRecord : 0;
+    DWORD code = rec ? rec->ExceptionCode : 0;
+    DWORD addr = rec ? (DWORD)(DWORD_PTR)rec->ExceptionAddress : 0;
+    DWORD eip = ctx ? ctx->Eip : addr;
+    char line[1024];
+    int n = sprintf_s(line, sizeof(line),
+        "[%u] CrashWatch MAIN-LOG %04u-%02u-%02u %02u:%02u:%02u.%03u dll=%s tid=%u code=%08X fault=%08X eip=%08X eax=%08X ebx=%08X ecx=%08X edx=%08X esi=%08X edi=%08X ebp=%08X esp=%08X avOp=%08X avAddr=%08X\n",
+        (unsigned)GetCurrentProcessId(), (unsigned)st.wYear, (unsigned)st.wMonth,
+        (unsigned)st.wDay, (unsigned)st.wHour, (unsigned)st.wMinute,
+        (unsigned)st.wSecond, (unsigned)st.wMilliseconds, MOD_VERSION,
+        (unsigned)GetCurrentThreadId(), code, addr, eip,
+        ctx ? ctx->Eax : 0, ctx ? ctx->Ebx : 0, ctx ? ctx->Ecx : 0,
+        ctx ? ctx->Edx : 0, ctx ? ctx->Esi : 0, ctx ? ctx->Edi : 0,
+        ctx ? ctx->Ebp : 0, ctx ? ctx->Esp : 0,
+        rec && code == 0xC0000005 && rec->NumberParameters > 0
+            ? (DWORD)rec->ExceptionInformation[0] : 0,
+        rec && code == 0xC0000005 && rec->NumberParameters > 1
+            ? (DWORD)rec->ExceptionInformation[1] : 0);
+    if (n > 0)
+    {
+        DWORD written = 0;
+        WriteFile(h, line, (DWORD)n, &written, NULL);
+    }
+
+    if (ctx)
+    {
+        char stackLine[768];
+        size_t used = 0;
+        n = sprintf_s(stackLine, sizeof(stackLine),
+            "[%u] CrashWatch STACK eip=%08X", (unsigned)GetCurrentProcessId(), ctx->Eip);
+        if (n > 0) used = (size_t)n;
+        DWORD ebp = ctx->Ebp;
+        for (int i = 1; i <= 16 && used + 24 < sizeof(stackLine); ++i)
+        {
+            if (!ebp || SafeIsBadReadPtr((const void*)(DWORD_PTR)ebp, 8)) break;
+            DWORD next = *(DWORD*)(DWORD_PTR)ebp;
+            DWORD ret = *(DWORD*)(DWORD_PTR)(ebp + 4);
+            n = sprintf_s(stackLine + used, sizeof(stackLine) - used,
+                " [%d]=%08X", i, ret);
+            if (n <= 0) break;
+            used += (size_t)n;
+            if (!next || next <= ebp) break;
+            ebp = next;
+        }
+        if (used + 2 < sizeof(stackLine))
+        {
+            stackLine[used++] = '\r';
+            stackLine[used++] = '\n';
+            DWORD written = 0;
+            WriteFile(h, stackLine, (DWORD)used, &written, NULL);
+        }
+    }
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
 static void ReportCrash(PEXCEPTION_POINTERS ep)
 {
     if (!g_settings.enableCrashLog)
@@ -24082,6 +24213,8 @@ static void ReportCrash(PEXCEPTION_POINTERS ep)
 
     InitLogDir();
     CrashBreadcrumb(ep, "uef", true);
+    __try { CrashAppendMainLog(ep); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
 
     HANDLE h = CrashOpenLog();
     if (h == INVALID_HANDLE_VALUE)
@@ -24214,6 +24347,12 @@ static void ReportCrash(PEXCEPTION_POINTERS ep)
     CloseHandle(h);
 }
 
+static PVOID g_crashVehHandle = 0;
+static volatile LONG g_crashVehFatalCount = 0;
+static volatile LONG g_crashVehLimitLogged = 0;
+static volatile LONG g_crashVehExpectedProbeCount = 0;
+static const LONG kCrashVehDiagnosticLimit = 64;
+
 static LONG CALLBACK CrashVectored(EXCEPTION_POINTERS* ep)
 {
     if (!ep || !ep->ExceptionRecord)
@@ -24221,19 +24360,57 @@ static LONG CALLBACK CrashVectored(EXCEPTION_POINTERS* ep)
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (CrashCodeIsNoise(code) || !CrashCodeIsFatal(code))
         return EXCEPTION_CONTINUE_SEARCH;
-    DWORD addr = (DWORD)(DWORD_PTR)ep->ExceptionRecord->ExceptionAddress;
-    if (CrashIpInSelf(addr) || V2_AddrInPlugin(addr))
-        return EXCEPTION_CONTINUE_SEARCH;           // plugin code catches its own probe faults with __try
-    CrashBreadcrumb(ep, "veh", code == 0xC0000374);
-    // C0000374 часто FastFail: UEF не зовут, MiniDump по мёртвой куче
-    // виснет. Пишем crash.log из VEH, без дампа.
+
+    if (code == 0xC0000005 && V2_IsExpectedInventionStackProbe())
+    {
+        InterlockedIncrement(&g_crashVehExpectedProbeCount);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    LONG seq = InterlockedIncrement(&g_crashVehFatalCount);
+    if (seq <= kCrashVehDiagnosticLimit)
+    {
+        DWORD addr = (DWORD)(DWORD_PTR)ep->ExceptionRecord->ExceptionAddress;
+        const char* reason = "continue_search";
+        if (CrashIpInSelf(addr))
+            reason = "core_probe_filter";
+        else if (V2_AddrInPlugin(addr))
+            reason = "plugin_probe_filter";
+
+        // Capture first-chance fatal exceptions before ownership filters.
+        // Bound both outputs so caught probes cannot flood the log indefinitely.
+        CrashBreadcrumb(ep, reason, true);
+        CrashAppendMainLog(ep);
+        if (seq == 1 || seq == kCrashVehDiagnosticLimit)
+        {
+            char diag[256];
+            int n = sprintf_s(diag, sizeof(diag),
+                "CrashWatch: VEH-DIAG seq=%ld/%ld reason=%s registered=%d\r\n",
+                seq, kCrashVehDiagnosticLimit, reason, g_crashVehHandle != 0);
+            if (n > 0) CrashWriteRaw(g_logFile, OPEN_ALWAYS, diag, n);
+        }
+    }
+    else if (seq == kCrashVehDiagnosticLimit + 1 &&
+        InterlockedCompareExchange(&g_crashVehLimitLogged, 1, 0) == 0)
+    {
+        char diag[192];
+        int n = sprintf_s(diag, sizeof(diag),
+            "CrashWatch: VEH-DIAG cap=%ld reached; further fatal first-chance records suppressed\r\n",
+            kCrashVehDiagnosticLimit);
+        if (n > 0) CrashWriteRaw(g_logFile, OPEN_ALWAYS, diag, n);
+    }
+
+    // Heap corruption may terminate without calling the unhandled filter.
     if (code == 0xC0000374)
         ReportCrash(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-
 static LONG WINAPI CrashUnhandled(EXCEPTION_POINTERS* ep)
 {
+    char summary[160];
+    int summaryLen = sprintf_s(summary, sizeof(summary),
+        "CrashWatch: UEF expected_invention_stack_probes=%ld other_fatal_veh=%ld\r\n",
+        g_crashVehExpectedProbeCount, g_crashVehFatalCount);
+    if (summaryLen > 0) CrashWriteRaw(g_logFile, OPEN_ALWAYS, summary, summaryLen);
     ReportCrash(ep);
     if (g_prevUef)
         return g_prevUef(ep);
@@ -24285,7 +24462,8 @@ static void InstallCrashWatch()
     ULONG guarantee = 32768;
     SetThreadStackGuarantee(&guarantee);
 
-    AddVectoredExceptionHandler(1, CrashVectored);
+    g_crashVehHandle = AddVectoredExceptionHandler(1, CrashVectored);
+    Log("CrashWatch: VEH registration=%s handle=%p", g_crashVehHandle ? "ok" : "FAILED", g_crashVehHandle);
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     if (k32)
@@ -24338,7 +24516,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         InitLogDir();
         InitializeCriticalSection(&g_logCs);
         g_logCsInit = true;
-        InstallCrashWatch();
+        // InstallCrashWatch is called after LoadSettings in Install().
         // FPU control word pinning moved to ccore_performance_patch.dll (6.25)
         bool ok = false;
         __try

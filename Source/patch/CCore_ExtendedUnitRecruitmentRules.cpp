@@ -385,7 +385,7 @@ static bool GetPopCultureStatus(void* pop, bool* isPrimary, bool* isAccepted)
 
         void* culture = *(void**)((char*)pop + OFF_POP_CULTURE);
         void* primary = *(void**)(country + OFF_COUNTRY_PRIMARY_CULTURE);
-        *isPrimary = culture && culture == primary;
+        *isPrimary = culture && IsPrimaryCultureForCountry(country, culture);
         // Keep the three custom categories disjoint. The native
         // primary_culture = yes rule already means primary plus accepted;
         // accepted_culture_only here means accepted, non-primary cultures.

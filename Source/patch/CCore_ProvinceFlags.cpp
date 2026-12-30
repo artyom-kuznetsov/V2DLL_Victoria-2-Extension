@@ -82,6 +82,9 @@ static void* g_flagVtableBuf[17];      // [0] = RTTI pointer, [1..16] = trigger 
 static void** g_flagVtable = 0;
 static void* g_religionVtableBuf[17];
 static void** g_religionVtable = 0;
+static void* g_primaryCountVtableBuf[17];
+static void** g_primaryCountVtable = 0;
+static volatile LONG g_primaryCountCreated = 0;
 static void* g_unitEnabledVtableBuf[17];
 static void** g_unitEnabledVtable = 0;
 static bool g_enableProvinceFlags = false;
@@ -295,6 +298,62 @@ static BOOL __fastcall EvaluateCountryReligion(void* self, void* edx, void* ctx)
 }
 
 static void ConstructEngineString(void* dest, const char* text);
+static bool ParsePrimaryCount(void* self, unsigned* value)
+{
+    if (!self || !value) return false;
+    const char* text = EngineString((char*)self + 0x1C);
+    if (!text || !*text) return false;
+    unsigned n = 0;
+    for (const char* p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        unsigned digit = (unsigned)(*p - '0');
+        if (n > (2147483647u - digit) / 10u) return false;
+        n = n * 10u + digit;
+    }
+    *value = n;
+    return true;
+}
+
+static BOOL __fastcall EvaluatePrimaryCount(void* self, void*, void* ctx)
+{
+    __try {
+        unsigned threshold = 0;
+        if (!ctx || !ParsePrimaryCount(self, &threshold)) return FALSE;
+        void* country = CountryByIndex(*(unsigned*)((char*)ctx + OFF_CTX_COUNTRY));
+        int count = CountCountryPrimaryCultures(country);
+        return count >= 0 && (unsigned)count >= threshold;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
+}
+
+static void* __fastcall PrimaryCountTooltip(void* self, void*, void* dest,
+    void*, int negate, int)
+{
+    __try {
+        unsigned n = 0;
+        char value[32] = {}, text[768] = {};
+        if (!ParsePrimaryCount(self, &n)) {
+            ConstructEngineString(dest, "Invalid primary_cultures_number\n");
+            return dest;
+        }
+        _snprintf_s(value, sizeof(value), _TRUNCATE, "%u", n);
+        bool negative = (negate & 0xFF) != 0;
+        const char* key = negative ? "PRIMARY_CULTURES_LESS_THAN" : "PRIMARY_CULTURES_MORE_THAN";
+        if (!CoreFormatLocalizationToBuffer(key, "NUMBER", value, "UNUSED", "", text, sizeof(text)) ||
+            !text[0] || strcmp(text, key) == 0) {
+            _snprintf_s(text, sizeof(text), _TRUNCATE,
+                negative ? "Number of country primary cultures less than %s." :
+                           "Number of country primary culture at least %s or more.", value);
+        }
+        size_t len = strlen(text);
+        if (len + 1 < sizeof(text) && (!len || text[len-1] != '\n')) {
+            text[len] = '\n'; text[len+1] = 0;
+        }
+        if (dest) ConstructEngineString(dest, text);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (dest) ConstructEngineString(dest, "");
+    }
+    return dest;
+}
 static BOOL __fastcall EvaluateUnitEnabled(void* self, void* edx, void* ctx)
 {
     (void)edx;
@@ -580,6 +639,13 @@ static void __fastcall HookTriggerFactory(void* self, void* edx, void* ctx, int 
     }
 
     const char* key = ctx ? (const char*)((char*)ctx + OFF_PARSER_KEY_TEXT) : 0;
+    if (g_primaryCountVtable && key && _stricmp(key, "primary_cultures_number") == 0)
+    {
+        g_realFactory(self, edx, ctx, TOKEN_HAS_COUNTRY);
+        ReplaceLastTrigger(self, RVA_FLAG_TRIGGER_VT, g_primaryCountVtable,
+            &g_primaryCountCreated, "PrimaryCulturesNumber");
+        return;
+    }
     if (g_enableUnitEnabled && key && _stricmp(key, "unit_enabled") == 0)
     {
         g_realFactory(self, edx, ctx, TOKEN_HAS_COUNTRY);
@@ -648,8 +714,9 @@ static void __fastcall ExecuteClr(void* self, void* edx, void* ctx, int arg)
 bool InstallProvinceTriggerExtensions(bool enableProvinceFlags, bool enableCountryReligion, bool enableUnitEnabled)
 {
     static const unsigned char SIG[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
-    if (!enableProvinceFlags && !enableCountryReligion && !enableUnitEnabled)
-        return true;
+
+
+    if (!V2_MultiplePrimaryCulturesEnabled() && !enableProvinceFlags && !enableCountryReligion && !enableUnitEnabled) return true;
 
     g_enableProvinceFlags = enableProvinceFlags;
     g_enableCountryReligion = enableCountryReligion;
@@ -658,6 +725,20 @@ bool InstallProvinceTriggerExtensions(bool enableProvinceFlags, bool enableCount
     {
         g_enableUnitEnabled = false;
         Log("UnitEnabled: native unit lookup initialization failed; condition disabled");
+    }
+    if (V2_MultiplePrimaryCulturesEnabled()) {
+    // Use the native string-argument class as carrier, with independent vtable.
+    void** countSrc = (void**)(g_base + RVA_FLAG_TRIGGER_VT);
+    if ((DWORD)(DWORD_PTR)countSrc[6] != g_base + RVA_FLAG_EVALUATE ||
+        (DWORD)(DWORD_PTR)countSrc[10] != g_base + RVA_FLAG_TOOLTIP) {
+        Log("PrimaryCulturesNumber: carrier vtable mismatch; trigger disabled");
+        return false;
+    }
+    g_primaryCountVtableBuf[0] = countSrc[-1];
+    for (int i = 0; i < 16; ++i) g_primaryCountVtableBuf[1+i] = countSrc[i];
+    g_primaryCountVtable = &g_primaryCountVtableBuf[1];
+    g_primaryCountVtable[6] = (void*)&EvaluatePrimaryCount;
+    g_primaryCountVtable[10] = (void*)&PrimaryCountTooltip;
     }
     bool classesReady = true;
 

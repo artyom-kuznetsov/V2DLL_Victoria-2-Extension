@@ -1241,8 +1241,252 @@ static void ParseAssimilateBlock(void* effect, void* ctx)
         *((char*)effect + OFF_ASSIM_YES) = 1;
 }
 
+// Test-only province-scope create_pop. All fields are required for reproducible fixtures.
+struct CreatePopMeta {
+    void* effect; void* vtable[17];
+    char type[64], culture[64], religion[64], ideology[64], issue[64];
+    int size, literacy, money, savings; double militancy, consciousness;
+    unsigned seen; bool valid;
+};
+static CreatePopMeta g_createPop[512];
+static unsigned g_createPopCount = 0;
+static bool g_createPopEnabled = false;
+static void* g_createPopOverflowVtable[17];
+
+static const char* CreatePopString(void* obj, int offset)
+{
+    char* s = (char*)obj + offset;
+    unsigned len = *(unsigned*)(s + 16), cap = *(unsigned*)(s + 20);
+    if (len == 0 || len > 255 || cap < len) return 0;
+    return cap < 16 ? s : *(const char**)s;
+}
+static void* CreatePopFindVector(DWORD rva, int begin, int end, int nameOffset, const char* name, int* index)
+{
+    char* db = *(char**)(g_base + rva);
+    if (!db) return 0;
+    char** b = *(char***)(db + begin);
+    char** e = *(char***)(db + end);
+    if (!b || e < b || e - b > 4096) return 0;
+    for (int i = 0; i < e - b; ++i) {
+        if (!b[i]) continue;
+        const char* n = CreatePopString(b[i], nameOffset);
+        if (n && _stricmp(n, name) == 0) { if (index) *index = i; return b[i]; }
+    }
+    return 0;
+}
+static bool CreatePopInteger(const char* s, int low, int high, int* out)
+{
+    if (!s || !*s) return false;
+    char* end = 0; long v = strtol(s, &end, 10);
+    if (*end || v < low || v > high) return false;
+    *out = (int)v; return true;
+}
+static CreatePopMeta* CreatePopGet(void* self)
+{
+    for (unsigned i = 0; i < g_createPopCount; ++i)
+        if (g_createPop[i].effect == self) return &g_createPop[i];
+    return 0;
+}
+static void CreatePopDiscardEmpty(void* province, void* popPtr)
+{
+    DWORD fn = g_base + 0x0B9250;
+    __asm {
+        push edi
+        mov edi, popPtr
+        push province
+        call fn
+        pop edi
+    }
+}static void __fastcall CreatePopExecute(void* self, void*, void* context, int)
+{
+    CreatePopMeta* m = CreatePopGet(self);
+    if (!m || !m->valid || !context) {
+        ((void)0);
+        return;
+    }
+    __try {
+        // CEventScope supplies a non-null CNullPop even outside POP scope.
+        // Only a real POP indicates POP scope; a sentinel must not block a province.
+        if (AssimPopIsReal(*(void**)((char*)context + OFF_CTX_POP))) {
+            ((void)0);
+            return;
+        }
+        char* prov = AssimProvince(*(int*)((char*)context + OFF_CTX_PROVINCE));
+        int ii = -1, ji = -1;
+        void* popType = CreatePopFindVector(RVA_POPTYPE_DB, 0xC, 0x10, 8, m->type, 0);
+        void* culture = AssimLookupByName(RVA_CULTURE_MAP, RVA_NAME_MAP_LOOKUP, m->culture);
+        void* religion = AssimLookupByName(RVA_RELIGION_MGR, RVA_RELIGION_LOOKUP, m->religion);
+        void* ideology = CreatePopFindVector(0xE58A3C, 0xC, 0x10, 0xC, m->ideology, &ii);
+        void* issue = CreatePopFindVector(0xE58A48, 0x18, 0x1C, 0x34, m->issue, &ji);
+        if (!prov || !popType || !culture || !religion || !ideology || !issue || ii <= 0 || ji <= 0) {
+            ((void)0);
+            return;
+        }
+        // Validate that registry array indices agree with their object indices.
+        if (*(int*)((char*)ideology + 0x28) != ii || *(int*)((char*)issue + 0x50) != ji) {
+            ((void)0); return;
+        }
+        char* popPtr = (char*)((tPopCreate)(g_base + RVA_POP_CREATE))(prov, popType);
+        if (!popPtr) return;
+        if (*(void**)(popPtr + OFF_POP_TYPE) != popType) {
+            DWORD fn = g_base + 0x555D90;
+            __asm {
+                push edi
+                mov edi, popPtr
+                push popType
+                call fn
+                pop edi
+            }
+        }
+        if (*(void**)(popPtr + OFF_POP_TYPE) != popType) {
+            ((void)0); CreatePopDiscardEmpty(prov, popPtr); return;
+        }
+        *(void**)(popPtr + OFF_POP_CULTURE) = culture;
+        *(void**)(popPtr + OFF_POP_RELIGION) = religion;
+        *(long long*)(popPtr + 0x118) = (long long)(m->consciousness * 32768.0 + 0.5);
+        *(long long*)(popPtr + 0x120) = (long long)(m->militancy * 32768.0 + 0.5);
+        *(long long*)(popPtr + 0x128) = ((long long)m->literacy * 32768 + 50) / 100;
+        *(long long*)(popPtr + 0x180) = (long long)m->money * 32768000LL;
+        *(long long*)(popPtr + 0x250) = (long long)m->savings * 32768000LL;
+        long long* iv = *(long long**)(popPtr + 0x7C);
+        long long* ie = *(long long**)(popPtr + 0x80);
+        long long* jv = *(long long**)(popPtr + 0xA4);
+        long long* je = *(long long**)(popPtr + 0xA8);
+        if (!iv || !jv || ii >= ie - iv || ji >= je - jv) {
+            ((void)0); CreatePopDiscardEmpty(prov, popPtr); return;
+        }
+        for (long long* p = iv; p < ie; ++p) *p = 0;
+        for (long long* p = jv; p < je; ++p) *p = 0;
+        iv[ii] = 100LL * 32768;
+        jv[ji] = 100LL * 32768;
+        AssimSetPopSize(popPtr, m->size);
+        AssimRefreshAccepted(popPtr);
+        ((void)0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ((void)0); }
+}
+static void* __fastcall CreatePopTooltip(void*, void*, void* out,
+    uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+    if (out && !CoreLocalizeKeyToGameString("TEST_CREATE_POP", out))
+        AssimConstructEngineString(out, "A new POP will be created in province");
+    return out;
+}
+static bool CaptureCreatePop(void* self, void* edx, void* ctx, int keyId)
+{
+    (void)keyId;
+    if (!ctx || _stricmp((char*)ctx + OFF_PARSER_KEY_TEXT, "create_pop") != 0) return false;
+    if (!g_createPopEnabled || !g_origEffectFactory) return false;
+    const bool block = *(int*)((char*)ctx + OFF_PARSER_VALUE_TOKEN) == TOKEN_OPEN_BRACE;
+    g_origEffectFactory(self, edx, ctx, KW_ASSIMILATE);
+    char* node = *(char**)((char*)self + OFF_EFFECT_CHILD_TAIL);
+    void* effect = node ? *(void**)node : 0;
+    if (!effect) return true;
+    void** vt = *(void***)effect;
+    CreatePopMeta* m = CreatePopGet(effect);
+    if (!m && g_createPopCount < 512) m = &g_createPop[g_createPopCount++];
+    if (!m) {
+        ((void)0);
+        if (vt) {
+            g_createPopOverflowVtable[0] = vt[-1];
+            memcpy(g_createPopOverflowVtable + 1, vt, sizeof(void*) * 16);
+            g_createPopOverflowVtable[1 + ASSIM_EXECUTE_SLOT] = (void*)&CreatePopExecute;
+            g_createPopOverflowVtable[1 + ASSIM_TOOLTIP_SLOT] = (void*)&CreatePopTooltip;
+            *(void***)effect = g_createPopOverflowVtable + 1;
+        }
+        if (block) {
+            int* lexer = *(int**)((char*)ctx + OFF_PARSER_LEXER);
+            tLexNext next = (tLexNext)(*(void***)lexer)[1];
+            AssimSkipNestedBlock(lexer, next);
+        }
+        return true;
+    }
+    memset(m, 0, sizeof(*m)); m->effect = effect;
+    if (!vt) { ((void)0); return true; }
+    if ((vt[ASSIM_EXECUTE_SLOT] != (void*)(g_base + RVA_ASSIM_EXECUTE) &&
+         vt[ASSIM_EXECUTE_SLOT] != (void*)&AssimExecuteHook) ||
+        (vt[ASSIM_TOOLTIP_SLOT] != (void*)(g_base + RVA_ASSIM_TOOLTIP) &&
+         vt[ASSIM_TOOLTIP_SLOT] != (void*)&AssimTooltipHook)) {
+        ((void)0);
+        m->vtable[0] = vt[-1];
+        memcpy(m->vtable + 1, vt, sizeof(void*) * 16);
+        m->vtable[1 + ASSIM_EXECUTE_SLOT] = (void*)&CreatePopExecute;
+        m->vtable[1 + ASSIM_TOOLTIP_SLOT] = (void*)&CreatePopTooltip;
+        *(void***)effect = m->vtable + 1;
+        if (block) {
+            int* lexer = *(int**)((char*)ctx + OFF_PARSER_LEXER);
+            tLexNext next = (tLexNext)(*(void***)lexer)[1];
+            AssimSkipNestedBlock(lexer, next);
+        }
+        return true;
+    }
+    m->vtable[0] = vt[-1];
+    memcpy(m->vtable + 1, vt, sizeof(void*) * 16);
+    m->vtable[1 + ASSIM_EXECUTE_SLOT] = (void*)&CreatePopExecute;
+    m->vtable[1 + ASSIM_TOOLTIP_SLOT] = (void*)&CreatePopTooltip;
+    *(void***)effect = m->vtable + 1;
+    if (!block) { ((void)0); return true; }
+    int* lexer = *(int**)((char*)ctx + OFF_PARSER_LEXER);
+    tLexNext next = (tLexNext)(*(void***)lexer)[1];
+    tReadProperty readProp = (tReadProperty)(g_base + RVA_PARSER_READ_PROP);
+    bool ok = true, closed = false;
+    for (int guard = 0; guard < 256; ++guard) {
+        if (*((char*)lexer + OFF_LEXER_PEEK_FLAG) == 0) {
+            int r = next(lexer, 0); lexer[2] = r;
+            if (!r) lexer[3] = TOKEN_EOF;
+            *((char*)lexer + OFF_LEXER_PEEK_FLAG) = 1;
+        }
+        int tok = lexer[3];
+        if (tok == TOKEN_CLOSE_BRACE) { next(lexer, 0); closed = true; break; }
+        if (tok == TOKEN_EOF) break;
+        readProp(ctx);
+        const char* k = (char*)ctx + OFF_PARSER_KEY_TEXT;
+        const char* v = (char*)ctx + OFF_PARSER_VALUE_TEXT;
+        if (*(int*)((char*)ctx + OFF_PARSER_VALUE_TOKEN) == TOKEN_OPEN_BRACE) {
+            AssimSkipNestedBlock(lexer, next); ok = false; continue;
+        }
+        int bit = -1; char* dest = 0; int* num = 0; double* fraction = 0; int low = 0, high = 2147483647;
+        if (!_stricmp(k,"size")) { bit=0; num=&m->size; low=1; high=2000000; }
+        else if (!_stricmp(k,"type")) { bit=1; dest=m->type; }
+        else if (!_stricmp(k,"culture")) { bit=2; dest=m->culture; }
+        else if (!_stricmp(k,"religion")) { bit=3; dest=m->religion; }
+        else if (!_stricmp(k,"literacy")) { bit=4; num=&m->literacy; high=100; }
+        else if (!_stricmp(k,"militancy")) { bit=5; fraction=&m->militancy; }
+        else if (!_stricmp(k,"consciousness")) { bit=6; fraction=&m->consciousness; }
+        else if (!_stricmp(k,"money")) { bit=7; num=&m->money; }
+        else if (!_stricmp(k,"savings")) { bit=8; num=&m->savings; }
+        else if (!_stricmp(k,"ideology")) { bit=9; dest=m->ideology; }
+        else if (!_stricmp(k,"issue")) { bit=10; dest=m->issue; }
+        else { ok=false; continue; }
+        if (m->seen & (1u << bit)) ok=false;
+        m->seen |= 1u << bit;
+        if (dest) {
+            if (!*v || strlen(v) >= 64) ok=false;
+            else strcpy_s(dest, 64, v);
+        } else if (fraction) { char* end = 0; double val = strtod(v, &end); if (!*v || *end || !(val >= 0.0 && val <= 10.0)) ok=false; else *fraction = val; } else if (!CreatePopInteger(v,low,high,num)) ok=false;
+    }
+    m->valid = ok && closed && m->seen == 0x7FF;
+    if (!m->valid) ((void)0);
+    return true;
+}
+bool InstallCreatePopEffect()
+{
+    const unsigned char createSig[] = {0x55,0x8B,0xEC,0x83,0xE4,0xF8};
+    const unsigned char typeSig[] = {0x55,0x8B,0xEC,0x64,0xA1,0,0,0,0};
+    const unsigned char sizeSig[] = {0x55,0x8B,0xEC,0x83,0xEC,0x08};
+    const unsigned char deleteSig[] = {0x55,0x8B,0xEC,0x64,0xA1,0,0,0,0};
+    // The acceptance function can be hooked by MULTIPLE_PRIMARY_CULTURES.
+    if (memcmp((void*)(g_base + RVA_POP_CREATE), createSig, sizeof(createSig)) ||
+        memcmp((void*)(g_base + 0x555D90), typeSig, sizeof(typeSig)) ||
+        memcmp((void*)(g_base + RVA_POP_SET_SIZE), sizeSig, sizeof(sizeSig)) ||
+        memcmp((void*)(g_base + 0x0B9250), deleteSig, sizeof(deleteSig))) {
+        ((void)0); return false;
+    }
+    g_createPopEnabled = InstallEffectFactoryHook(false);
+    return g_createPopEnabled;
+}
 static void __fastcall EffectFactoryHook(void* self, void* edx, void* ctx, int keyId)
 {
+    if (CaptureCreatePop(self, edx, ctx, keyId)) return;
     if (CaptureIfElseOperator(self, edx, ctx, keyId, g_origEffectFactory))
         return;
     IfElseOperatorBeforeFactory(self);
@@ -1251,6 +1495,12 @@ static void __fastcall EffectFactoryHook(void* self, void* edx, void* ctx, int k
         return;
 
     if (CaptureUnitScriptEffect(self, edx, ctx, keyId, g_origEffectFactory))
+        return;
+
+    if (V2_MultiplePrimaryCulturesEnabled() && CaptureAcceptedPrimaryPreview(self, edx, ctx, keyId, g_origEffectFactory))
+        return;
+
+    if (V2_MultiplePrimaryCulturesEnabled() && CaptureMultiPrimaryCultureEffect(self, edx, ctx, keyId, g_origEffectFactory))
         return;
 
     g_origEffectFactory(self, edx, ctx, keyId);

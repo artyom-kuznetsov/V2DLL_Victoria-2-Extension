@@ -97,6 +97,16 @@ This fix makes subsidies cover tariff expenses (made by balticšprott).
 #### 21. FACTORY_DELETE_CLOSED
 Closed factories will be deleted in X days (set in `<mod>/common/defines_ccore.txt`) if country has `delete_factory_if_no_input = yes` in `issues.txt`. 
 Prevents AI from being stuck with closed factories filling their factory slots. Also allows AI to delete closed factories during war. Factories in occupied states won't get deleted.
+
+### POPs
+#### 1. MULTIPLE_PRIMARY_CULTURES
+`MULTIPLE_PRIMARY_CULTURES=1` enables multiple ordered primary cultures, including repeated `primary_culture` entries in country history, diplomacy display, save/load and the extended culture checks and effects. The first displayed primary culture is the compatibility culture used by vanilla single-culture paths. Script extensions include `add_primary_culture`, `remove_primary_culture`, `primary_cultures_number = N` (at least N, usable under `NOT`) and the existing `primary_culture` condition extended to the full primary list. (made by COUNTRY_ADJ)
+
+#### 2. MULTIPLE_ASSIMILATION
+`MULTIPLE_ASSIMILATION=1` Allows assimilation into multiple cultures at once through various scenarios defined in the `common/defines_ccore.txt` when the two other POPs options above and under are also enabled. Otherwise culture selection follows vanilla rules. For the distribution and policy values, see `settings_explanation.md` and the comments generated in `common/defines_ccore.txt`. The spelling `propotional_assimilation_percentage` is intentional. Multiplayer players should use matching settings and defines. (made by COUNTRY_ADJ)
+
+#### 3. ASSIMILATION_MERGE_FIX
+`ASSIMILATION_MERGE_FIX=1` keeps the assimilating POP's type and religion. It merges with a compatible POP or creates one, distributes money and bank savings in proportion to transferred population, and calculates weighted militancy, consciousness and literacy for existing targets. Consolidation is guarded against merging different religions and exceeding the 2,000,000 POP size limit. With the fix off the native merge is used. All three default to 1. (made by COUNTRY_ADJ)
   
 ### UI 
 #### 1. ENABLE_BUTTONS 

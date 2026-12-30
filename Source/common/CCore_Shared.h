@@ -7,6 +7,7 @@ typedef void(__fastcall* tCoreEffectFactory)(void* self, void* edx, void* ctx, i
 // --- defined in V2TechButton.cpp ---
 extern DWORD g_base;                                  // game image base
 void   Log(const char* fmt, ...);
+bool   V2_MultiplePrimaryCulturesEnabled();
 bool   V2_DebugLogEnabled();                          // DEBUG_LOG setting
 bool   PatchSlot(DWORD rvaVtable, int slotIndex, void* replacement, void** outOriginal);
 bool   StealToTrampoline(DWORD rva, unsigned steal, unsigned char* tramp, int trampSize,
@@ -18,6 +19,7 @@ const char* V2_OwnDir();                              // folder z_CreatineCore\ 
 bool InstallJoinWarScriptEffect();
 bool CaptureJoinWarScriptEffect(void* self, void* edx, void* ctx, int keyId, tCoreEffectFactory originalFactory);
 bool   InstallAssimilateBlock();
+bool   InstallCreatePopEffect();
 bool   CoreLocalizeKeyToGameString(const char* key, void* outputGameString);
 bool   CoreLocalizeKeyToBuffer(const char* key, char* output, unsigned outputCapacity);
 bool   CoreFormatLocalizationToBuffer(const char* key, const char* token1, const char* value1, const char* token2, const char* value2, char* output, unsigned outputCapacity);
@@ -28,11 +30,19 @@ bool   InstallEffectFactoryHook(bool quietFailure = false);       // shared rout
 bool   InstallExtendedUnitRecruitmentRules();
 
 bool   InitializeUnitLookup();
+bool   V2_IsExpectedInventionStackProbe();
 bool   InstallUnitDeactivationFix();
 
 // --- defined in CCore_ProvinceFlags.cpp ---
 bool   InstallProvinceTriggerExtensions(bool enableProvinceFlags, bool enableCountryReligion, bool enableUnitEnabled);
 bool   InstallNewPopModifiers();
+bool   InstallMultiPrimaryCulture();
+bool   CaptureAcceptedPrimaryPreview(void* self, void* edx, void* ctx, int keyId, tCoreEffectFactory originalFactory);
+bool   CaptureMultiPrimaryCultureEffect(void* self, void* edx, void* ctx, int keyId,
+                                        tCoreEffectFactory originalFactory);
+bool   IsAdditionalPrimaryCulture(void* country, void* culture);
+bool   IsPrimaryCultureForCountry(void* country, void* culture);
+int    CountCountryPrimaryCultures(void* country);
 
 // --- defined in CCore_DelayedEventFrom.cpp ---
 bool   InstallDelayedEventFrom(bool applyFix);
@@ -67,6 +77,9 @@ bool CaptureUnitScriptEffect(void* self, void* edx, void* ctx, int keyId,
 // --- defined in CCore_PopMergeIdentity.cpp ---
 bool   InstallMovePopBlock();
 bool   InstallPopMergeIdentity();
+bool   InstallMonthlyPopMergeReligionGuard();
+int    InstallNaturalAssimilationFix();
+bool   InstallQueuedPopReligionGuard();
 bool   MovePopBlockEnabled();
 void   CaptureMovePopBlock(void* effect, void* ctx, int keyId, int token);
 
@@ -86,3 +99,11 @@ void ConfigureExtendedCountryColonialPopModifiers(bool enabled);
 int GetTechPrimaryPopModifier(unsigned countryIndex, bool militancy);
 int GetTechAcceptedPopModifier(unsigned countryIndex, bool militancy);
 int GetTechColonialPopModifier(unsigned countryIndex, bool militancy);
+bool InstallMultiPrimaryVoting();
+
+bool ReadAssimilationDefine(const char*,const char*);
+void ConfigureMultipleAssimilation(bool);
+bool AssimilationOrderReady();
+bool ReadAssimilationCultures(char*,void**,int,int&,int&);
+
+bool IsOwnedPopMembershipRefresh();

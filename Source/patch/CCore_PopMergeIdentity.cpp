@@ -749,3 +749,124 @@ void CaptureMovePopBlock(void* effect, void* ctx, int keyId, int token)
     LogDbg("MovePopBlock: captured effect=%p key=%X token=%d destination=%d amount=%d",
         effect, keyId, token, b ? b->destination : 0, b ? b->amountFp : 0);
 }
+
+
+// Ordinary monthly province POP consolidation: protect distinct religions.
+// At 004B2240 ESI is the earlier receiver, EDI the later donor, and EAX
+// contains the receiver culture. This is the identity-mismatch branch.
+// Do not use the generated trampoline: it contains an unrelocated JNE.
+static const DWORD RVA_MONTHLY_POP_MERGE_GATE = 0x0B2240;
+static const unsigned char MONTHLY_POP_MERGE_SIG[9] =
+    {0x3B, 0x45, 0xD8, 0x0F, 0x85, 0x0A, 0x01, 0x00, 0x00};
+__declspec(align(16)) static unsigned char g_monthlyPopMergeTrampoline[32];
+static void* g_monthlyPopMergeOriginal = 0;
+static void* g_monthlyPopMergeSkip = 0;
+static void* g_monthlyPopMergeContinue = 0;
+
+__declspec(naked) static void MonthlyPopMergeReligionThunk()
+{
+    __asm {
+        push ecx
+        mov ecx, dword ptr [esi + 0x70]
+        cmp ecx, dword ptr [edi + 0x70]
+        pop ecx
+        jne skip_pair
+        cmp eax, dword ptr [ebp - 0x28]
+        jne skip_pair
+        jmp dword ptr [g_monthlyPopMergeContinue]
+    skip_pair:
+        jmp dword ptr [g_monthlyPopMergeSkip]
+    }
+}
+
+bool InstallMonthlyPopMergeReligionGuard()
+{
+    if (g_monthlyPopMergeOriginal) return true;
+    g_monthlyPopMergeContinue = (void*)(g_base + 0x0B2249);
+    g_monthlyPopMergeSkip = (void*)(g_base + 0x0B2353);
+    if (!StealToTrampoline(RVA_MONTHLY_POP_MERGE_GATE, sizeof(MONTHLY_POP_MERGE_SIG),
+        g_monthlyPopMergeTrampoline, sizeof(g_monthlyPopMergeTrampoline), MONTHLY_POP_MERGE_SIG,
+        (void*)&MonthlyPopMergeReligionThunk, &g_monthlyPopMergeOriginal,
+        "MonthlyPopMergeReligion")) {
+        Log("MonthlyPopMergeReligion: signature mismatch or installation failed; patch skipped");
+        return false;
+    }
+    Log("MonthlyPopMergeReligion: installed");
+    return true;
+}
+
+// FUN_004BA780 fallback searches for queued POP placement. EBX is the queued
+// POP, EAX the current candidate, ESI the next candidate. Both original
+// fallbacks omit religion. Continue the native list search on a mismatch.
+static const unsigned char QUEUED_RELIGION_SIG[] = {0x6A,0x01,0x53,0x8B,0xF8};
+static const unsigned char QUEUED_MATCH1_SIG[] = {0x8B,0x48,0x6C,0x3B,0x4B,0x6C,0x75,0xC3};
+static const unsigned char QUEUED_MATCH2_SIG[] = {0x8B,0x48,0x6C,0x8B,0x53,0x6C,0x8B,0x49,0x50,0x3B,0x4A,0x50,0x75,0xC3};
+static const unsigned char QUEUED_LOOP1_SIG[] = {0x85,0xF6,0x74,0x63};
+static const unsigned char QUEUED_LOOP2_SIG[] = {0x85,0xF6,0x74,0x6D};
+__declspec(align(16)) static unsigned char g_queueReligionCode1[32], g_queueReligionCode2[32];
+static void *g_queueReligionOriginal1=0, *g_queueReligionOriginal2=0;
+static void *g_queueReligionNext1=0, *g_queueReligionNext2=0;
+static void *g_queueReligionContinue1=0, *g_queueReligionContinue2=0;
+
+__declspec(naked) static void QueuedReligionThunk1() {
+    __asm {
+        push ecx
+        mov ecx, dword ptr [eax+0x70]
+        cmp ecx, dword ptr [ebx+0x70]
+        pop ecx
+        jne reject
+        push 1
+        push ebx
+        mov edi,eax
+        jmp dword ptr [g_queueReligionContinue1]
+    reject:
+        jmp dword ptr [g_queueReligionNext1]
+    }
+}
+__declspec(naked) static void QueuedReligionThunk2() {
+    __asm {
+        push ecx
+        mov ecx, dword ptr [eax+0x70]
+        cmp ecx, dword ptr [ebx+0x70]
+        pop ecx
+        jne reject
+        push 1
+        push ebx
+        mov edi,eax
+        jmp dword ptr [g_queueReligionContinue2]
+    reject:
+        jmp dword ptr [g_queueReligionNext2]
+    }
+}
+bool InstallQueuedPopReligionGuard() {
+    if (g_queueReligionOriginal1 || g_queueReligionOriginal2) return false;
+    if (memcmp((void*)(g_base+0x0BA996),QUEUED_RELIGION_SIG,sizeof(QUEUED_RELIGION_SIG)) ||
+        memcmp((void*)(g_base+0x0BA9FF),QUEUED_RELIGION_SIG,sizeof(QUEUED_RELIGION_SIG)) ||
+        memcmp((void*)(g_base+0x0BA98E),QUEUED_MATCH1_SIG,sizeof(QUEUED_MATCH1_SIG)) ||
+        memcmp((void*)(g_base+0x0BA9F1),QUEUED_MATCH2_SIG,sizeof(QUEUED_MATCH2_SIG)) ||
+        memcmp((void*)(g_base+0x0BA959),QUEUED_LOOP1_SIG,sizeof(QUEUED_LOOP1_SIG)) ||
+        memcmp((void*)(g_base+0x0BA9C2),QUEUED_LOOP2_SIG,sizeof(QUEUED_LOOP2_SIG))) {
+        Log("QueuedPopReligion: unexpected search signature; patch skipped"); return false;
+    }
+    g_queueReligionNext1=(void*)(g_base+0x0BA959);
+    g_queueReligionContinue1=(void*)(g_base+0x0BA99B);
+    g_queueReligionNext2=(void*)(g_base+0x0BA9C2);
+    g_queueReligionContinue2=(void*)(g_base+0x0BAA04);
+    if (!StealToTrampoline(0x0BA996,sizeof(QUEUED_RELIGION_SIG),g_queueReligionCode1,sizeof(g_queueReligionCode1),
+        QUEUED_RELIGION_SIG,(void*)&QueuedReligionThunk1,&g_queueReligionOriginal1,"QueuedPopReligion1")) {
+        Log("QueuedPopReligion: first hook failed"); return false;
+    }
+    if (!StealToTrampoline(0x0BA9FF,sizeof(QUEUED_RELIGION_SIG),g_queueReligionCode2,sizeof(g_queueReligionCode2),
+        QUEUED_RELIGION_SIG,(void*)&QueuedReligionThunk2,&g_queueReligionOriginal2,"QueuedPopReligion2")) {
+        DWORD old=0; void* site=(void*)(g_base+0x0BA996);
+        if (VirtualProtect(site,sizeof(QUEUED_RELIGION_SIG),PAGE_EXECUTE_READWRITE,&old)) {
+            memcpy(site,QUEUED_RELIGION_SIG,sizeof(QUEUED_RELIGION_SIG));
+            FlushInstructionCache(GetCurrentProcess(),site,sizeof(QUEUED_RELIGION_SIG));
+            DWORD ignored=0; VirtualProtect(site,sizeof(QUEUED_RELIGION_SIG),old,&ignored);
+            g_queueReligionOriginal1=0;
+            Log("QueuedPopReligion: second hook failed; first restored");
+        } else Log("QueuedPopReligion: second hook failed; first restore failed");
+        return false;
+    }
+    Log("QueuedPopReligion: both fallback guards installed"); return true;
+}
