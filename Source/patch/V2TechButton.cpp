@@ -41,7 +41,7 @@
 // "у кого-то старая DLL" — сравнить эту строку в логах перед сетевой
 // игрой.
 // CLAUDE МЕНЯЙ ВЕРСИЮ ПРИ КАЖДОЙ ПРАВКЕ ФАЙЛА
-#define MOD_VERSION "6.60"
+#define MOD_VERSION "6.61"
 
 // Настройки ниже читаются из z_CreatineCore\creatinecore_settings.ini при
 // каждом запуске игры. Если файла ещё нет, он создаётся со
@@ -67,6 +67,7 @@ struct Settings
     // управляются напрямую через BytePatch::enabled по ключам
     // PATCH_<ИМЯ> в ini - здесь только патчи exe, не входящие в эту
     // таблицу (каждый - отдельная функция со своим хуком).
+    bool aiNavalInvasionAdapting = true;
     bool armyBetterReinforceOnAlliedOwnedLand = true;
     // Посадка своей армии на флот постоянного союзника (не только свой
     // флот) - и в пути, и кликом на клетку, где армия уже стоит. Проверено
@@ -4724,6 +4725,7 @@ static void ApplySetting(const char* key, const char* value)
         SetExePatchEnabled("army_better_reinforce_on_allied_owned_land", v);
         return;
     }
+    if (_stricmp(key, "AI_NAVAL_INVASION_ADAPTING") == 0) { g_settings.aiNavalInvasionAdapting = v; return; }
     if (_stricmp(key, "NAVY_ALLOW_USE_ALLY_TRANSPORTS") == 0)                { g_settings.navyAllowUseAllyTransports             = v; return; }
     if (_stricmp(key, "PATCH_CIVILIZE_NULL_CHECK") == 0)       { g_settings.patchCivilizeNullCheck      = v; return; }
     if (_stricmp(key, "PATCH_SUPPLY_SOURCE_NULL_CHECK") == 0)  { g_settings.patchSupplySourceNullCheck  = v; return; }
@@ -4912,6 +4914,7 @@ static void WriteDefaultSettings(const char* path)
         "COMBAT_SECOND_LINE_SUPPORT_UNIT_PRIORITY=%d\n"
         "COMBAT_SECOND_LINE_DAMAGE_REDIRECT=%d\n"
         "ARMY_FIX_SATELLITE_COMMAND=%d\n"
+        "AI_NAVAL_INVASION_ADAPTING=%d\n"
         "\n",
         (int)FindExePatchEnabled("always_add_wargoals"),
         (int)FindExePatchEnabled("army_fix_bad_reinforcement"),
@@ -4924,7 +4927,8 @@ static void WriteDefaultSettings(const char* path)
         (int)FindExePatchEnabled("combat_losses_visible_to_everyone"),
         (int)g_settings.combatSecondLineSupportUnitPriority,
         (int)g_settings.combatSecondLineDamageRedirect,
-        (int)FindExePatchEnabled("satellite_command_validate"));
+        (int)FindExePatchEnabled("satellite_command_validate"),
+        (int)g_settings.aiNavalInvasionAdapting);
 
     fprintf(f,
         "; Economic\n"
@@ -8606,6 +8610,9 @@ static void* GetLocalPlayerCountry()
 // файл, а сам он переименовывается в minting.txt.moved (не удаляется).
 // ---------------------------------------------------------------
 
+static int g_defAiInvasionMinMen = 2250;
+static double g_aiInvasionFactor = 0.75;
+static bool g_defAiInvasionSeen = false;
 static int  g_defFactoryCloseDays = 60;
 // ai_factory_expand_min_staffing: % занятости, ниже которого ИИ не расширяет
 // фабрику (PATCH_AI_EXPAND_STAFFING), 0 = без ограничения.
@@ -8692,6 +8699,18 @@ static void ForEachDefinesLine(char* text, size_t len, void (*cb)(const char* ke
 static void DefinesApplyLine(const char* key, const char* value)
 {
     if (ReadAssimilationDefine(key,value)) return;
+    if (_stricmp(key, "ai_invasion_min_men_per_brigade") == 0)
+    {
+        if (!g_settings.aiNavalInvasionAdapting) { g_defAiInvasionSeen = true; return; }
+        char* end = 0;
+        long n = strtol(value, &end, 10);
+        if (end != value && *end == 0 && n >= 0 && n <= 100000)
+            g_defAiInvasionMinMen = (int)n;
+        else
+            Log("AiInvasion: invalid threshold '%s'; retaining %d", value, g_defAiInvasionMinMen);
+        g_defAiInvasionSeen = true;
+        return;
+    }
     if (_stricmp(key, "factory_unprofitable_close_days") == 0)
     {
         int d = atoi(value);
@@ -8853,6 +8872,14 @@ static void EnsureCCoreDefines()
         ForEachDefinesLine(buf, len, DefinesApplyLine);
         Log("defines_ccore: прочитан '%s' (factory_unprofitable_close_days=%d, ai_factory_expand_min_staffing=%d, minting_formula %s)",
             g_defPath, g_defFactoryCloseDays, g_defAiExpandMinStaffing, g_defMintingFormula[0] ? "задана" : "пуста");
+        if (g_settings.aiNavalInvasionAdapting && !g_defAiInvasionSeen)
+        {
+            FILE* nf = 0;
+            if (fopen_s(&nf, g_defPath, "a") == 0 && nf) {
+                fprintf(nf, "\n\n# A value defining the minimum number of soldiers in a brigade below which the AI stops performing naval invasions. Vanilla value - 2250.\nai_invasion_min_men_per_brigade = %d\n", g_defAiInvasionMinMen);
+                fclose(nf);
+            }
+        }
         if (!g_defAiExpandKeySeen)
         {
             // Файл создан более ранней версией: дописываем новый ключ с значением по умолчанию.
@@ -8997,6 +9024,7 @@ static void EnsureCCoreDefines()
         "#   Invalid values or a total above 100 use equal distribution. none uses vanilla.\n"
         "assimilation_distribution = equal\n"
         "propotional_assimilation_percentage = none", f);
+    fprintf(f, "\n\n# A value defining the minimum number of soldiers in a brigade below which the AI stops performing naval invasions. Vanilla value - 2250.\nai_invasion_min_men_per_brigade = %d\n", g_defAiInvasionMinMen);
     fclose(f);
 
     Log("defines_ccore: создан '%s' (minting_formula %s)", g_defPath,
@@ -22906,6 +22934,27 @@ static bool InstallPopBuildInfrastructureRule()
     return true;
 }
 
+static void InstallAiInvasionThreshold()
+{
+    EnsureCCoreDefines();
+    BYTE* site=(BYTE*)(g_base+0x44e3b3);
+    BYTE* branch=(BYTE*)(g_base+0x44e3cf);
+    const BYTE op[]={0xf2,0x0f,0x59,0x0d};
+    const BYTE originalBranch[]={0x0f,0x82,0x87,0x00,0x00,0x00};
+    if (memcmp(site,op,sizeof(op)) != 0 || *(DWORD*)(site+4) != g_base+0xa45aa8 || memcmp(branch,originalBranch,sizeof(originalBranch)) != 0) {
+        Log("AiInvasion: signature mismatch; vanilla comparison remains active (requested=%d)",g_defAiInvasionMinMen); return;
+    }
+    DWORD oldProtect;
+    if (!VirtualProtect(site,0x22,PAGE_EXECUTE_READWRITE,&oldProtect)) {
+        Log("AiInvasion: VirtualProtect failed; vanilla comparison remains active"); return;
+    }
+    g_aiInvasionFactor=(double)g_defAiInvasionMinMen/3000.0;
+    *(DWORD*)(site+4)=(DWORD)&g_aiInvasionFactor;
+    branch[1]=0x86; // JBE: equality passes the numeric comparison.
+    FlushInstructionCache(GetCurrentProcess(),site,0x22);
+    VirtualProtect(site,0x22,oldProtect,&oldProtect);
+    Log("AiInvasion: installed; threshold=%d men per brigade, numeric equality passes; defines=%s",g_defAiInvasionMinMen,g_defPath);
+}
 static void InstallCrashWatch();
 static bool Install()
 {
@@ -22940,6 +22989,8 @@ static bool Install()
     Log("---- Install ---- версия %s pid=%u tid=%u",
         MOD_VERSION, GetCurrentProcessId(), GetCurrentThreadId());
     Log("base = %08X", g_base);
+    if (g_settings.aiNavalInvasionAdapting)
+        InstallAiInvasionThreshold();
     Log("logs = Logs\\ (v2dll.log, v2dll_oos.log, v2dll_crash.log)");
     Log("localModConfig=%d enableCrashDump=%d",
         (int)g_settings.localModConfig, (int)g_settings.enableCrashDump);

@@ -44,7 +44,9 @@ If there are units with support stat in reserve during battle, they will be prio
 If enabled, units from second row will be able to damage enemy's second row units, 20% redirected from damage to the first row (made by balticšprott).
 #### 11. ARMY_FIX_SATELLITE_COMMAND
 The "Command army" button on a satellite is always available (vanilla: only while you fight a war together), and the command over the satellite's armies is kept after peace is made (made by balticšprott).
-  
+#### 12. AI_NAVAL_INVASION_ADAPTING
+Controls the AI's minimum average brigade strength when selecting certain hostile objectives, including overseas objectives. Set `ai_invasion_min_men_per_brigade` in the active mod's `common/defines_ccore.txt` (default 2250). With this option enabled, a group at the configured threshold passes the strength comparison. Other target, access and transport conditions still apply. Set this option to 0 to ignore the setting and retain the original game comparison. (made by COUNTRY_ADJ)
+
 ### Economic
 #### 1. TRADE_PRICE_DELTA_PERCENTUAL 
 Prices shift by 0.25% of the base price instead of flat 0.01 per day.
