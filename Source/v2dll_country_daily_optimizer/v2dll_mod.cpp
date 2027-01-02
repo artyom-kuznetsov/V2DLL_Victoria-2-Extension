@@ -5455,15 +5455,11 @@ void SetControlVisibleInternal(void* control, bool visible, bool notifyParent) {
     if (!control || !RehostReadableBytes(control, kControlVisibleOffset + 4)) return;
     void** vtable = *reinterpret_cast<void***>(control);
     if (!vtable || !LooksLikeGamePointer(vtable)) return;
-    const uintptr_t vtableValue = reinterpret_cast<uintptr_t>(vtable);
-    const bool knownButton = notifyParent &&
-        (vtableValue == g_gameImageBase + kButtonVtableRva ||
-         vtableValue == g_gameImageBase + kCheckBoxVtableRva);
     const uint32_t slot = visible ? kControlShowSlot : kControlHideSlot;
-    const ShowHideControlFn change = knownButton
-        ? reinterpret_cast<ShowHideControlFn>(vtable[slot / sizeof(void*)])
-        : nullptr;
     __try {
+        const ShowHideControlFn change = notifyParent
+            ? reinterpret_cast<ShowHideControlFn>(vtable[slot / sizeof(void*)])
+            : nullptr;
         if (change && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(change))) {
             change(control);
         }
@@ -8029,11 +8025,13 @@ void __fastcall v2dll_FrontendUpdateHook(void* self, void* edx, int arg) {
 // CStartAICommand.
 void InstallPlayerLostAiGuard(void* window);
 void HotjoinOnGameEntered(void* game);
+void HotjoinFlushPendingKickUnlink();
 
 void __fastcall v2dll_PlayerLostWindowHook(void* app) {
     if (g_originalPlayerLostWindow) g_originalPlayerLostWindow(app);
     if (!app || !g_gameImageBase) return;
     HotjoinOnGameEntered(app);
+    HotjoinFlushPendingKickUnlink();
     if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 1) return;
     void* window = *reinterpret_cast<void**>(static_cast<char*>(app) +
                                              kPlayerLostWindowObjectOffset);
@@ -8343,6 +8341,14 @@ bool g_hotjoinSeasonDayAdvanced = false;
 bool g_hotjoinGameSeasoned = false;
 bool g_hotjoinHostLobbyShown = false;
 DWORD g_hotjoinHostLobbyHiddenTick = 0;
+// Tab kick/ban: keep the player node linked until the native player-lost
+// window has been built (it resolves the player's country from the session
+// list), then unlink it so the dialog shows the right name/country.
+volatile LONG g_kickPendingUnlink = 0;
+uint32_t g_kickPendingId = 0;
+char g_kickPendingName[64] = {};
+void* g_kickPendingGameObject = nullptr;
+DWORD g_kickPendingTick = 0;
 
 void HotjoinWireLobbyRows(void* game);
 void HotjoinHostForgetGuestAfterKick(uint32_t playerId, const char* name);
@@ -10876,6 +10882,10 @@ void HotjoinHostWaitReadyTick(void* game) {
 
 void HotjoinHostTick(void* game) {
     const DWORD now = GetTickCount();
+    if (InterlockedCompareExchange(&g_kickPendingUnlink, 0, 0) != 0 &&
+        (now - g_kickPendingTick) > 2000) {
+        HotjoinFlushPendingKickUnlink();
+    }
     if (g_hotjoinHostStage != kHjHostIdle &&
         InterlockedExchange(&g_hotjoinNativeStartSeen, 0) != 0) {
         // The host pressed START in the native in-game lobby (the gate let the
@@ -11124,14 +11134,47 @@ extern "C" void __cdecl v2dll_HotjoinNewClientMark() {
         }
         if (!g_hotjoinGameSeasoned) {
             // A normal multiplayer start reconnects the already-present peers
-            // while the game is still loading. Only treat a connection as a
-            // late-join attempt after the host game has really been running.
-            static volatile LONG loggedNotSeasoned = 0;
-            if (InterlockedIncrement(&loggedNotSeasoned) == 1 && g_log) {
-                HostJoinLog("hotjoin: new connection during normal game startup; native "
-                            "handling kept");
+            // while the game is still loading; in that case the host already
+            // has other players in its player list. A host that started alone
+            // (list contains only itself) is a genuine late-join host even if
+            // it has not advanced a day yet (for example while paused right
+            // after START).
+            void* world = RehostAppObject();
+            int otherPlayers = 0;
+            if (world && RehostReadableBytes(static_cast<char*>(world) +
+                                                 kHotjoinPlayerListOffset + 4, 4)) {
+                void* node = *reinterpret_cast<void**>(static_cast<char*>(world) +
+                                                       kHotjoinPlayerListOffset);
+                for (int guard = 0; node && guard < 64; ++guard) {
+                    if (!RehostReadableBytes(static_cast<char*>(node) +
+                                                 kHotjoinPlayerNextOffset + 4, 4)) {
+                        break;
+                    }
+                    const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                        static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+                    if (id != 0 && id != 0xFFFFFFFFu) ++otherPlayers;
+                    node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                                     kHotjoinPlayerNextOffset);
+                }
             }
-            return;
+            const DWORD nowTick = GetTickCount();
+            const DWORD elapsed = g_hotjoinSeasonFirstTick
+                ? (nowTick - g_hotjoinSeasonFirstTick) : 0;
+            if (otherPlayers > 1 || elapsed < 1500) {
+                static volatile LONG loggedNotSeasoned = 0;
+                if (InterlockedIncrement(&loggedNotSeasoned) == 1 && g_log) {
+                    HostJoinLog("hotjoin: new connection during normal game startup "
+                                "(players=%d elapsed=%u ms); native handling kept",
+                                otherPlayers, static_cast<unsigned>(elapsed));
+                }
+                return;
+            }
+            g_hotjoinGameSeasoned = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: solo host accepts a late joiner before the first day "
+                            "advance (players=%d elapsed=%u ms)",
+                            otherPlayers, static_cast<unsigned>(elapsed));
+            }
         }
         // A new connection while the host is idle always starts a fresh
         // hotjoin flow (including a kicked/crashed player joining again). The
@@ -12014,8 +12057,20 @@ void HotjoinClientRemoveStalePlayerNodes(void* game) {
                 cur + kHotjoinPlayerCountryOffset);
             const char* curName = RehostLegacyStringText(
                 reinterpret_cast<const LegacyEngineString*>(cur));
-            if (curId != sessionLocalId && curId != 1 && curName && curName[0] &&
-                (curTag & 0x00FFFFFFu) == 0x2D2D2Du && curCountry == 0) {
+            const bool isHostNode =
+                (curId == 1) ||
+                (g_hotjoinClientHostId != 0 && curId == g_hotjoinClientHostId) ||
+                (g_hotjoinClientHostName[0] && curName && curName[0] &&
+                 _stricmp(curName, g_hotjoinClientHostName) == 0);
+            const bool isLocalNode = (curId == sessionLocalId);
+            const bool staleBlank =
+                curName && curName[0] && (curTag & 0x00FFFFFFu) == 0x2D2D2Du && curCountry == 0;
+            // The loaded save can still carry nodes for players kicked in the
+            // host's previous session (host no longer has them in its live
+            // player list). Keep only the host and the joining client so they
+            // do not show up in the client's Tab/diplomacy player list.
+            if (!isHostNode && !isLocalNode) {
+                (void)staleBlank;
                 *link = *reinterpret_cast<void**>(cur + kHotjoinPlayerNextOffset);
                 if (tail && *tail == cur) *tail = prev;
                 if (count && *count > 0) *count -= 1;
@@ -13199,6 +13254,20 @@ bool HotjoinUnlinkHostPlayerNode(uint32_t playerId, const char* name) {
     return false;
 }
 
+void HotjoinFlushPendingKickUnlink() {
+    if (InterlockedCompareExchange(&g_kickPendingUnlink, 0, 0) == 0) return;
+    InterlockedExchange(&g_kickPendingUnlink, 0);
+    HotjoinUnlinkHostPlayerNode(g_kickPendingId, g_kickPendingName);
+    void* gameObject = g_kickPendingGameObject;
+    g_kickPendingGameObject = nullptr;
+    if (g_originalTabPlayerList && gameObject) {
+        __try {
+            g_originalTabPlayerList(gameObject);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
 void HotjoinHostForgetGuestAfterKick(uint32_t playerId, const char* name) {
     if (g_hotjoinHostStage == kHjHostIdle) return;
     HotjoinHostRemoveGuestRow(name && name[0] ? name : g_hotjoinHostGuestName);
@@ -13279,6 +13348,25 @@ void HotjoinLobbyRemovePlayerRow(void* lobby, uint32_t playerId, const char* nam
                         g_hotjoinHostPendingNode = nullptr;
                         g_hotjoinHostGuestRowCountry = 0xFFFFFFFFu;
                     }
+                    // Hide the row window and each of its child controls: the
+                    // listbox remove only unlinks the item from its list and
+                    // child controls are drawn by their own visible byte, so
+                    // without this the row stays visible/clickable.
+                    if (RehostReadableBytes(static_cast<char*>(item) +
+                                                kHotjoinLobbyItemWrapperOffset + 4, 4)) {
+                        void* wrapper = *reinterpret_cast<void**>(
+                            static_cast<char*>(item) + kHotjoinLobbyItemWrapperOffset);
+                        if (wrapper) {
+                            SetControlVisibleInternal(wrapper, false, false);
+                            static const char* const kRowControls[] = {
+                                "name", "player_shield", "button_kick", "v2dll_ban"};
+                            for (size_t c = 0;
+                                 c < sizeof(kRowControls) / sizeof(kRowControls[0]); ++c) {
+                                void* control = FindRowControl(wrapper, kRowControls[c], nullptr);
+                                if (control) SetControlVisibleInternal(control, false, false);
+                            }
+                        }
+                    }
                     removeItem(listbox, item, 1);
                     removed = true;
                     break;
@@ -13356,10 +13444,38 @@ void HotjoinInGameLobbyKick(void* lobby, void* node, bool ban) {
                 static_cast<unsigned>(reinterpret_cast<uintptr_t>(session)),
                 static_cast<unsigned>(reinterpret_cast<uintptr_t>(net)));
         removePlayer(net, playerId);
+        // Let the native player-left lobby handler destroy the row window and
+        // clear its pending entry (the manual listbox removal alone unlinked the
+        // item from the list but could leave the row visible/clickable).
+        if (g_hotjoinLobbyLeaveTrampoline &&
+            LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(g_hotjoinLobbyLeaveTrampoline))) {
+            __try {
+                using NativeLeaveFn = void (__stdcall*)(void*, void*, uint32_t);
+                reinterpret_cast<NativeLeaveFn>(g_hotjoinLobbyLeaveTrampoline)(
+                    lobby, node, playerId);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
         // Remove the kicked/banned player from the room list and the local
         // player table right away so it does not stay as a grey row.
         HotjoinLobbyRemovePlayerRow(lobby, playerId, playerName);
         HotjoinUnlinkHostPlayerNode(playerId, playerName);
+        for (uint32_t i = 0; i < kMaxLobbyKickTargets; ++i) {
+            if (g_lobbyKickTargets[i].player == node ||
+                g_lobbyKickTargets[i].playerId == playerId) {
+                g_lobbyKickTargets[i].gameObject = nullptr;
+                g_lobbyKickTargets[i].player = nullptr;
+                g_lobbyKickControls[i] = nullptr;
+            }
+        }
+        for (uint32_t i = 0; i < kMaxLobbyBanTargets; ++i) {
+            if (g_lobbyBanTargets[i].player == node ||
+                g_lobbyBanTargets[i].playerId == playerId) {
+                g_lobbyBanTargets[i].gameObject = nullptr;
+                g_lobbyBanTargets[i].player = nullptr;
+                g_lobbyBanControls[i] = nullptr;
+            }
+        }
         KickLog("lobby %s done: '%s' (id %u, banned=%u)", ban ? "ban" : "kick",
                 playerName[0] ? playerName : "?", static_cast<unsigned>(playerId),
                 static_cast<unsigned>(banned ? 1u : 0u));
@@ -16565,16 +16681,11 @@ void SendRowKickEvent(RowKickTarget* target) {
     // dialog on the host. Ban only adds the player to the session ban list
     // (FUN_009B1100) before the same disconnect; Kick must NOT call it.
     using RemovePlayerFn = void (__thiscall*)(void* net, uint32_t playerId);
-    void** netVtable = *reinterpret_cast<void***>(networkObject);
-    RemovePlayerFn removePlayer = nullptr;
-    if (netVtable && LooksLikeGamePointer(netVtable)) {
-        removePlayer = reinterpret_cast<RemovePlayerFn>(
-            netVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
-    }
-    if (!removePlayer || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removePlayer))) {
-        removePlayer = reinterpret_cast<RemovePlayerFn>(
-            sessionVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
-    }
+    // The session vtable slot +0x40 is the disconnect routine used by the
+    // native kick (FUN_00A613A0); the network object vtable slot has a
+    // different function here and faults.
+    const RemovePlayerFn removePlayer = reinterpret_cast<RemovePlayerFn>(
+        sessionVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
     const bool canRemove =
         removePlayer && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removePlayer));
     const bool ban = target->action == 1;
@@ -16582,6 +16693,15 @@ void SendRowKickEvent(RowKickTarget* target) {
     if (ban) {
         banned = KickMarkPlayerForRemoval(networkObject, target->playerId);
     }
+    // Keep the player node linked until the native player-lost window is built
+    // so its name/country pair is resolved correctly (otherwise it falls back
+    // to the host's own name/country and CONT_AI targets the wrong country).
+    g_kickPendingId = target->playerId;
+    strncpy_s(g_kickPendingName, sizeof(g_kickPendingName),
+              playerName[0] ? playerName : "", _TRUNCATE);
+    g_kickPendingGameObject = target->gameObject;
+    g_kickPendingTick = GetTickCount();
+    InterlockedExchange(&g_kickPendingUnlink, 1);
     const int connectionId = SessionConnectionIdForPlayer(session, target->playerId);
     KickLog("action=%s player id %u (tag 0x%X, country %u, banned-list=%u, "
             "connection id=%d, net=0x%08X session=0x%08X slot=0x%08X)",
@@ -16595,7 +16715,7 @@ void SendRowKickEvent(RowKickTarget* target) {
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(networkObject)),
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(removePlayer)));
     if (canRemove) {
-        removePlayer(networkObject, target->playerId);
+        removePlayer(session, target->playerId);
         KickLog("after %s, player id %u still listed=%u",
                 ban ? "ban" : "kick",
                 static_cast<unsigned>(target->playerId),
@@ -16623,8 +16743,29 @@ void SendRowKickEvent(RowKickTarget* target) {
                                                       kAppIdlerOffset);
         if (activeGame) activeLobby = HotjoinLobbyFromGame(activeGame);
     }
-    if (activeLobby) HotjoinLobbyRemovePlayerRow(activeLobby, target->playerId, playerName);
-    HotjoinUnlinkHostPlayerNode(target->playerId, playerName);
+    void* kickedNode = target->player;
+    if (activeLobby) {
+        if (g_hotjoinLobbyLeaveTrampoline &&
+            LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(g_hotjoinLobbyLeaveTrampoline))) {
+            __try {
+                using NativeLeaveFn = void (__stdcall*)(void*, void*, uint32_t);
+                reinterpret_cast<NativeLeaveFn>(g_hotjoinLobbyLeaveTrampoline)(
+                    activeLobby, kickedNode, target->playerId);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        HotjoinLobbyRemovePlayerRow(activeLobby, target->playerId, playerName);
+    }
+    // If the player-lost window builder never runs, unlink after a short
+    // fallback delay (handled in HotjoinHostTick).
+    for (uint32_t i = 0; i < kMaxRowKickTargets; ++i) {
+        if (g_rowKickTargets[i].player == kickedNode ||
+            g_rowKickTargets[i].playerId == target->playerId) {
+            g_rowKickTargets[i].gameObject = nullptr;
+            g_rowKickTargets[i].player = nullptr;
+            g_rowKickControls[i] = nullptr;
+        }
+    }
     if (g_hotjoinHostStage != kHjHostIdle && playerName[0] && g_hotjoinHostGuestName[0] &&
         _stricmp(playerName, g_hotjoinHostGuestName) == 0) {
         HotjoinHostForgetGuestAfterKick(target->playerId, playerName);
