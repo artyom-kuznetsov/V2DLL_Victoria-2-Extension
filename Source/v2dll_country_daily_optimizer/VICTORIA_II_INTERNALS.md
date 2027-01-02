@@ -448,8 +448,8 @@ clic (la fila puede sobrevivir al jugador). Después:
      nativo siempre asigna una ventana nueva, y reutilizarla acumularía los
      nombres de kicks anteriores en la lista `+0x90`.
    - La ventana se crea llamando al slot `+0x108` de la vtable del idler
-     (`FUN_0064EF50`, RVA `0x0024EF50`). Si `auto_rehost=1` ese slot es el hook
-     del plugin, así que el botón Rehost se registra igual que en la ruta nativa.
+     (`FUN_0064EF50`, RVA `0x0024EF50`). El plugin engancha ese slot solo para
+     instalar la protección del botón `CONT_AI` (ver abajo).
    - Se rellena con `ventana->vtable[1](ventana, 5)` (`FUN_006491D0`, RVA
      `0x002491D0`, modo `5`): drena la cola `objetoRed+0x70`, copia cada jugador
      a la lista `ventana+0x90` (id en `+0x1C`, next en `+0x3C`), manda el
@@ -503,16 +503,6 @@ redirige `ventana+0x6C` a `v2dll_PlayerLostAiClicked`, que:
 5. Si algo no cuadra, libera la lista `+0xA0`, oculta la ventana y escribe
    `CONT_AI refused: ...` (o `CONT_AI pre-apply faulted ...`) sin enviar el
    `CStartAICommand`.
-
-**El delegado del botón Rehost es estático, no vive en la ventana.** El único
-hueco libre de `player_lost_window` es `+0x70 … +0x8C`, pero la vtable de
-callbacks lee el delegado hasta `+0x28` (`+0x08` clic, `+0x0C`, `+0x10`,
-`+0x14`, `+0x18`, `+0x1C`, `+0x20`, `+0x24`, `+0x28`). Un delegado en `+0x70`
-llegaba hasta `+0xA0` y machacaba la lista de perdidos (`+0x90`) y la de
-`{tag,país}` (`+0xA0`); en cuanto el modo 5 las rellenaba, cualquier evento
-despachado al slot 1/7/9 saltaba a la cabeza/cola/cuenta de la lista y
-crasheaba. Ahora `g_rehostDelegate` es global y solo se guarda el puntero a la
-ventana actual en `g_rehostDelegateWindow`.
 
 **Log del kick.** Todo el flujo escribe en `v2dll_country_daily_optimizer.log`
 (el mismo fichero del plugin, junto al INI) con el prefijo `kick:` y también se
@@ -842,7 +832,7 @@ checksum igual que el motor: `idler = [game+0xB24]`,
 `obj = idler->vtable[0x100]()`, `suma = [obj+0x2c] + [obj+0x30]` y cuatro letras
 `A`–`Z` con `suma % 26`, `(suma>>4) % 26`, `(suma>>8) % 26` y `(suma>>12) % 26`.
 Solo si tampoco se puede calcular usa `????` y escribe una sola línea en
-`hostjoin.log`; la partida se sigue listando y se puede entrar.
+el log del plugin; la partida se sigue listando y se puede entrar.
 El nombre del jugador y el nombre de la partida usan la misma copia protegida.
 La lista muestra `My game jugador checksum` (el nombre de la sala se fuerza a
 `My game`).
@@ -861,171 +851,6 @@ por DNS, envía una consulta `V2DLLSCAN Q` unicast y solo agrega la partida a la
 lista si el host contesta con su beacon, es decir, si está en el lobby y se
 puede unir.
 
-
-### Guardado y rehospedaje desde el diálogo (`auto_rehost`)
-
-Victoria II no tiene hotjoin: cuando se pierde un jugador humano, el motor abre
-la ventana `player_lost_window` (`FUN_0064EF50`, RVA `0x0024EF50`) y pausa la
-partida. La única continuación vanilla es guardar y volver a montar la sesión.
-`[Multiplayer] auto_rehost=1` (por defecto) añade un botón **Rehost** a ese
-diálogo; al pulsarlo el anfitrión guarda y **todo el grupo vuelve al frontend y
-se reúne solo**, sin clics adicionales. El anfitrión también puede lanzarlo en
-cualquier momento con **Ctrl+Alt+R** (sondeo `GetAsyncKeyState` una vez por
-frame de partida, con detección de flanco y 3 s de enfriamiento).
-
-La ventana se crea a través del slot `0x108` de la vtable del objeto de partida
-(base `0x00E0A34C`, slot en VA `0x00E0A454`, RVA `0x00A0A454`), que apunta a
-`FUN_0064EF50`. El plugin sustituye ese slot por un hook `__fastcall`
-(`ECX` = objeto de partida, sin argumentos en pila) que:
-
-1. Llama primero al constructor nativo de la ventana, para conservar la pausa y
-   el diálogo vanilla.
-2. Si `auto_rehost` está activo y el rol de sesión (`DAT_012589AC`, RVA
-   `0x00E589AC`; `1` = anfitrión, `2` = cliente, `0` = un jugador) es `1`,
-   busca `rehost_button` dentro de la ventana (`ventana[2]` es el control de
-   ventana) y le registra un delegado `{vtable 0x00E0A560, self = ventana,
-   handler}` en el hueco libre `ventana+0x70`. En clientes y partidas de un
-   jugador no se registra nada.
-
-El handler del botón (`v2dll_RehostClicked`) y el atajo **Ctrl+Alt+R** comparten
-la misma entrada (`RehostBeginHost`):
-
-1. Guarda la partida con la entrada nativa `FUN_00675A80` (RVA `0x00275A80`),
-   firma `__thiscall(std::string* ruta, app*)`: la ruta va en `ECX` y el objeto
-   de partida en la pila. El plugin construye un `std::string` legacy de 24
-   bytes (`char buffer[16]`, `size`, `capacity`) y le asigna la ruta con la
-   propia asignación del motor (`FUN_00408ED0`), porque con un mod activo la
-   ruta es `mod/<mod>/save games/r.v2` y ya no cabe en el buffer corto de 15
-   caracteres. La carpeta se resuelve en tiempo de ejecución igual que
-   `FUN_00675870` y `FillSaveList` (`0x76C0A0`): si `CSettings+0xA4` no está
-   vacío, `mod/<moddir>/save games/`; si no, `<api->modFolder>/save games/`; y
-   como último recurso `save games/`. El nombre es fijo y se sobrescribe en cada
-   rehospedaje.
-2. **No** llama a `FUN_0064A580` (el Quit nativo). Hacerlo construía un comando
-   de red `0x18D` (`FUN_009E80F0`) por cada jugador perdido y la partida
-   rompía dentro de ese constructor. El desmontaje multijugador nativo ya cierra
-   la sesión y avisa a los clientes.
-3. Arranca la máquina de estados (`g_rehostStage`) en `host:wait-frontend` y
-   deja que el tick por frame del objeto de partida ponga las banderas: primero
-   espera `rehost_flush_frames` fotogramas para que el socket pueda enviar la
-   desconexión y después deja `app+0x1D21 = 0` y pone `app+0x1D22 = 1`.
-   `FUN_00654D80` comprueba `0x1D21` primero; con `0x1D22` construye un
-   **gestor de frontend nuevo** (`0x754A00`) en lugar de la pantalla de menú
-   principal. Si la petición no surte efecto (el objeto de partida sigue
-   actualizándose) se reintenta cada 1,5 s hasta 6 veces.
-4. Mientras dura el flujo del anfitrión, el SM de `0x0065666F`
-   (`MOV BYTE [EBX+0x1D21],1`, RVA `0x0025666F`) se reescribe para almacenar 0
-   y se restaura al terminar: esa comprobación de país sin provincias se evalúa
-   antes que `0x1D22` y hacía aterrizar al anfitrión en el menú de un jugador.
-
-La automatización se ejecuta en los dos ticks por frame que el plugin engancha:
-
-* `VA 0x00E0A350` (vtable `0x00E0A34C + 4`, `FUN_00654D80`): mientras el
-  anfitrión está en `host:wait-frontend`, tras `rehost_flush_frames` fotogramas
-  fuerza `0x1D21 = 0` y `0x1D22 = 1` antes del tick nativo, y guarda el rol y
-  el instante del último frame de partida para armar a los clientes.
-* `VA 0x00E13DC0` (vtable `0x00E13DBC + 4`, `FUN_00754F90`): tras el tick
-  nativo del gestor de frontend, avanza la máquina de estados.
-* `VA 0x00E04D00` (vtable `0x00E04CFC + 4`, `FUN_005F8470`, menú principal de un
-  jugador): red de seguridad. Si el rehospedaje aterriza ahí en vez de en el
-  frontend multijugador, lo registra una vez, restaura el parche de `0x1D21` y
-  termina el flujo en vez de esperar para siempre.
-
-Flujo del anfitrión: espera a que el gestor nuevo tenga la tabla de pantallas
-(`+0x74C`), salta a la pantalla 4 (multijugador) con `FUN_007580E0` (que
-necesita EAX = gestor y EDI = índice; se llama con un thunk `naked`) y **pulsa
-el botón Host real**: `CMetaserverInterface::vtable[0]` (`FUN_007A6910`). Ese
-objeto lo guarda el constructor del frontend como `interfaz+8` en `pantalla+0x14`
-(`0x75A641`), así que su base es ese puntero menos 8 y se valida comparando la
-vtable con `0x00E179C4`. `FUN_007A6910` despacha según el modo del diálogo
-(`[metaserver+0x3A8]+0x4C`): el modo **4** es exactamente el OK del diálogo de
-host y hace todo lo que el rehost necesita: reserva la sesión de `0x260` bytes,
-la guarda en `metaserver+0x3A0` **y en `netmgr+0x130`**, pone la bandera de
-host `+0x3C4 = 1` y crea el `CEU3GameLauncher` en `+0x3C0`. El plugin fuerza el
-modo 4, llama a la vtable y restaura el modo. `FUN_00764B30` / `FUN_00767C30`
-son código muerto en 3.05 (no tienen ni una llamada) y solo se usan como
-respaldo.
-
-Ese campo `lobby+0x5C0` lo escribe la activación del lobby `FUN_0076B4B0`
-copiándolo de **`netmgr+0x130`**; con el botón nativo ya viene relleno, así que
-el plugin solo copia `netmgr+0x130 = netmgr+0x12C` si sigue nulo, escribe la
-ruta del guardado en `netmgr+0x150` y el nombre en `netmgr+0x134` (lo que la
-activación manda a los clientes), y si la cadena nativa (Host → launcher →
-`FUN_007A73B0`) no cambia de pantalla en 1,5 s abre el lobby él mismo con
-`FUN_007580E0`. Después marca el ítem de la lista `save_games_list` (ventana
-`save_games` de `interface/lobby.gui`), espera `host_lobby_wait_ms` y pulsa Play
-con `FUN_00772300`.
-
-Play **no comprueba nulos**: hace `[[lobby+0x5C0]+0x1B8]+0x68` y por eso un
-`session+0x1B8` nulo era el cuelgue al empezar. El comando `0x18D` de arranque
-lo construye `FUN_007A86E0` (solo si `metaserver+0x3C4 == 0`, así que el plugin
-limpia esa bandera durante la llamada y la restaura); antes de llamar a Play se
-verifica que `session+0x1B8` no sea nulo y, si lo es, el anfitrión se queda en
-el lobby y reintenta cada frame en vez de romper. Play no lee la lista: usa
-`netmgr+0x150` y `netmgr+0x134`, por eso la selección es solo cosmética y no
-aborta el rehost si no aparece.
-
-Flujo del cliente: la única instrucción que pone `0x1D22` en la partida es
-`0x006553BD` (RVA `0x002553BD`), la rama de "el anfitrión ha desaparecido". El
-plugin la sustituye por un thunk que, además de poner la bandera, avisa a
-`v2dll_MpSessionEndMark`; así el tick distingue "el anfitrión se fue" de "me fui
-yo a propósito" (esto último no pone `0x1D22`). Ese aviso es la orden del
-anfitrión que reciben **todos** los clientes. El marcador arma la salida y, tras
-`rehost_flush_frames` fotogramas, el hook del game-object pone `0x1D21=0` y
-`0x1D22=1` en cada cliente para devolverlo al frontend multijugador **sin
-guardar** (el cliente nunca llama a `FUN_00675A80`; el único que guarda es el
-anfitrión). Después, tras `client_join_delay_ms`, salta a la pantalla 4, llama a
-`FUN_00766B80` (abre el diálogo de unión directa) y `FUN_00767140` (confirma la
-unión), y espera a llegar al lobby. El diálogo usa como dirección por defecto el libro de
-direcciones `0x475500()+0x6C`; el plugin escribe en el log
-`rehost: auto-join address='…' last_entered='…'` para diagnosticar si esa
-dirección quedó vacía.
-
-La lista de partidas del lobby se rellena **una sola vez al arrancar** (el
-escaneo de `0x637540`), antes de que el plugin termine. Por eso `V2Mod_Init`
-copia la partida `.v2` más reciente a la misma ruta que usará el rehost
-(`mod/<mod>/save games/r.v2` con mod activo, `save games/r.v2` sin él) si aún no
-existe, para que la lista contenga un ítem seleccionable; el anfitrión la
-sobrescribe al pulsar Rehost.
-
-Diagnóstico del frontend: cada vez que cambia el gestor o el índice de pantalla,
-el tick escribe `rehost: frontend manager=… screens=… vector=… index=… active=…
-stage=…`. `screens` es la tabla `+0x74C` que consume `FUN_007580E0`, `vector` es
-el `std::vector<screen*>` de `+0x6C4` (mismos ocho punteros: 3 = lobby,
-4 = menú multijugador) y `active` es `+0x6D4`. El plugin **no** escribe nunca en
-`+0x74C`: apuntarlo al buffer de `+0x6C4` haría que `FUN_00757140` borrase las
-pantallas dos veces. La tabla `+0x74C` se valida entera (cada puntero y su
-vtable) antes de llamar a `FUN_007580E0`; el vector de `+0x6C4` solo se usa en
-modo lectura para localizar objetos de pantalla cuando `+0x74C` aún no está
-listo. Si no hay tabla válida, aborta el rehospedaje sin llamar a código nativo.
-
-Claves nuevas en `[Multiplayer]`: `host_lobby_wait_ms=20000` (espera del
-anfitrión en el lobby antes de Play, 3–600 s), `client_join_delay_ms=10000`
-(espera del cliente antes de abrir el diálogo de unión, 1–300 s),
-`auto_rehost_timeout_ms=120000` (límite de toda la secuencia, 10 s–30 min),
-`rehost_flush_frames=45` (fotogramas que se dejan pasar tras guardar antes de
-pedir el frontend; máximo 600) y `hostjoin_log=1` (log propio del flujo
-anfitrión/cliente).
-
-`hostjoin_log=1` abre `hostjoin.log` en `z_CreatineCore\Logs`, la misma carpeta
-que `v2dll_country_daily_optimizer.log`, y escribe ahí, con marca de tiempo, todo lo
-que decide el flujo anfitrión/cliente: rol de sesión, Rehost/Ctrl+Alt+R, cada
-transición de `g_rehostStage` (`host:*` / `client:*`), selección de `r.v2`,
-entrada en el lobby, dirección de auto-unión, diálogo de jugador perdido,
-`clean_state_on_menu` y los volcados `sync_realign:` / `sync_dump:` de la
-comparación con el anfitrión (`cp::hostjoin_logf` desde `sync_check.cpp`). Las
-mismas líneas se siguen enviando al log compartido del plugin (`HostJoinLog`
-reenvía a `g_log`), así que el archivo dedicado solo sirve para comparar
-anfitrión y cliente sin el ruido diario. Con `disable_log=1` no se abre.
-
-Todas las llamadas nativas del flujo (`FUN_007580E0`, los manejadores del menú
-multijugador, `FUN_00772800` y `FUN_00772300`) van envueltas en `__try/__except`
-y todos los punteros (tabla `+0x74C`, cada pantalla, los nodos de la lista de
-partidas) se validan antes de usarse, para que un fallo no tumbe la partida.
-
-El botón necesita el control `rehost_button` en `interface/ingamelobby.gui`
-(el repo lo coloca en `(178,240)`, debajo de `continue_button`). El motor
-transfiere `r.v2` del anfitrión a los clientes por la red; no hay copia manual.
 
 ### Descubrimiento de partidas por Radmin/Hamachi (`lan_scan`)
 
@@ -1092,6 +917,339 @@ El join es el nativo: el item copia su `CSessionConfiguration` a
 `FUN_009AE5F0` conecta con `+0x40` y `+0x68`. El nombre del mod queda en
 `+0x84`; el tooltip nativo de `local_game_entry` todavía no lo muestra (los
 tooltips son vectores de ids de la tabla de textos, no cadenas).
+
+### Hotjoin multijugador
+
+El hotjoin multijugador está implementado en el plugin (`[Multiplayer] hotjoin`,
+ver `README.md`) y se apoya en las piezas del motor que se describen aquí. El
+plugin usa un canal TCP propio en `hotjoin_port` para entregar el guardado al
+cliente que entra, porque el flujo nativo de `CStartFileTransfer`/`CStartCommand`
+solo se dispara desde el lobby pre-partida. El resto del flujo usa funciones
+nativas: pausa (`juego+0x1538`), ventana `ingame_lobby_window`, guardado
+(`FUN_00675A80`), carga (`FUN_0067F1D0`) y asignación de país
+(`CSetCountryControllerCommand`, `FUN_007297A0`). La implementación está al
+final de esta sección («Implementación del plugin»). Las piezas del motor:
+
+- La ventana `ingame_lobby_window` es `CIngameLobby` (vtable `0x00E3A544`,
+  constructor `FUN_00693DF0`, actualización `FUN_00697510` llamada desde
+  `CGame::Update` en `0x00655332`). `CGame` la crea al cargar una partida de
+  multijugador en `FUN_00662010` (`0x00667E14`, objeto en `juego+0x1D18`) si
+  `juego+0x5C` no es cero. Sus callbacks son `FUN_00694E20` (jugador llega),
+  `FUN_00695950`/`FUN_00696360` (jugador se va) y `FUN_00696B10`/`FUN_00697290`
+  (chat); los botones del `.gui` son `start_button` y `back_button`
+  (`ABANDON_GAME`).
+- `CIngameLobby` crea su propia sesión de juego (`FUN_009AE5F0`, objeto de
+  `0x260` bytes, vtable `0x00E390D0`, guardada en `CIngameLobby+0xDC`) a partir
+  de la configuración de sesión; el campo `config+0x6C` elige el papel: 1 crea
+  servidor (`FUN_00A60A10`/`FUN_00A60BD0`), 0 crea cliente
+  (`FUN_00A635C0`/`FUN_00A63830`), 2 y 3 son otros modos.
+- El protocolo de bajo nivel (`server.cpp`, despachador `FUN_00A61780`) sí
+  acepta conexiones nuevas en caliente: el caso 8 ("Connection request
+  received") llama a `FUN_00A60F40` ("New Client Connected"), que da de alta al
+  cliente y le envía el mensaje 0x12 que el código llama "gamestate". Ese
+  "gamestate" mide 0x3C bytes (se guarda en cliente+0x110 y pone la sesión en
+  estado 6) y es estado de sesión/red, **no** el guardado de la partida. El
+  guardado real viaja por el comando de inicio del lobby pre-partida
+  (`session+0x1B8`, `CStartCommand`).
+- La capa de sesión (`FUN_009B07A0` y `FUN_009AF9F0`) es una máquina de estados
+  (`session+0x2C`: 4, 6, 7, 9, 0xE...) con órdenes numeradas (0..0x19) y
+  mensajes como "REQUESTING SYNCHED" o "Connected with previously empty
+  gamestate"; no hay un camino de entrada tardía que añada el país ni cargue el
+  mundo en un cliente nuevo.
+
+#### Órdenes de red y transferencia de ficheros grandes (`largefile.cpp`)
+
+- **Factoría de órdenes.** `FUN_0081B290` registra todas las órdenes de red en
+  una tabla hash (`DAT_0131C960`, número de cubos `DAT_0131C95C`, contador
+  `_DAT_0131C958`). Cada nodo es `{objeto, siguiente}` y la clave es el id de
+  tipo que devuelve la orden en `+0x30`. Las órdenes comparten el prefijo
+  `kind = 0x18D` en `+0x04`, vtable en `+0x00`, id de tipo en `+0x2C`/`+0x30`
+  y ranuras virtuales `+0x18` (Execute), `+0x1C` (GetType), `+0x20..+0x2C`
+  (serialización), `+0x30` (validez), `+0x34` (clon) y `+0x38`.
+- **`CStartFileTransfer` (tipo `0x158`).** Objeto de `0x90` bytes, vtable
+  `0x00E3EF00`. Execute = `FUN_00A12F70` (ranura `+0x18`), clon =
+  `FUN_00A13320`/`FUN_00A13390`, constructor del anfitrión =
+  `FUN_00A12E70(objeto, ?, sesión, nombre, ?, ?, idMáquina)` y constructor
+  vacío/deserialización = `FUN_00A12CB0` (registrado en la factoría). Campos
+  observados: `+0x3C` (si es 0 crea el extremo base con `FUN_00A140E0`; si no,
+  el derivado con `FUN_00A14A70`), `+0x40..+0x4C`
+  (tamaño/bloques/contadores), `+0x50` cadena `Name` (ruta del fichero),
+  `+0x6C`, `+0x70`, `+0x74` (segunda cadena). Al ejecutarse imprime
+  `CStartFileTransfer Name: `, crea el extremo de transferencia (vtables
+  `0x00E3EEC8` base y `0x00E3EFB4` derivada; `0x00A140E0`/`0x00A14A70`),
+  inicializa el gestor global `DAT_01258B30` (`FUN_00A14BE0`) y llama a
+  `FUN_00A14720`. El extremo base mide `0x90` bytes y el derivado añade
+  `0x58` más; ambos usan TCP propio (`TCP: Accepting connection.`,
+  `TCP: Sending datasize `, `TCP: Received datasize `, `TCP: Saving socket`,
+  cadenas en `0xE43200-0xE434EC`).
+- **Orden de progreso (tipo `0x15A`).** Objeto de `0x48` bytes, vtable
+  `0x00E3EF78`, constructores `FUN_00A13D50` (progreso en milésimas),
+  `FUN_00A14950` y `FUN_00A14770`. Execute = `FUN_00A13E20`, que llama a la
+  ranura `+0x20` de la vtable del juego con `(idMáquina, progreso, indicador)`.
+  `FUN_00A14340` (bucle del servidor de ficheros) llama a `FUN_009AF9F0`,
+  trocea el fichero en bloques del tamaño de `param+0x84`, encola una orden de
+  progreso por bloque y al terminar construye la orden `0x158` con
+  `FUN_00A12E70` y la envía con `[net+0x38 vtable+0x18]`.
+- **Recepción.** `FUN_00A15270` ensambla los bloques recibidos en el extremo
+  cliente y `FUN_00A14860`/`FUN_00A13810` crean el objeto que escribe el
+  fichero; `FUN_00A14F90`/`FUN_00A150E4` cierran y liberan el gestor global.
+  Las cadenas `Blobing files` (`0xE36D3C`) y `Loading blob took ` (`0xE36E04`)
+  están dentro de `FUN_009796B0` (pantalla de carga / arranque de partida,
+  ~4487 instrucciones; el decompilador agota el tiempo, hay que leerla por
+  desensamblado). `SAVE_TRANSFER_DONE` (`0xE14BBC`) se referencia desde
+  `FUN_0076D660` y `FUN_00770216` (UI de transferencia/espera).
+- **Lobby en partida (`FUN_00697510`).** Si la sesión del lobby
+  (`CIngameLobby+0xDC`) está muerta (`session+0x2C == 9`) o su capa de red no
+  está activa (vtable `+8`), el lobby **crea una sesión nueva** de `0x260`
+  bytes con `FUN_009AE5F0` copiando la configuración de `lobby+0x30`, la
+  asigna a `+0xDC`, llama a `[sesión vtable+4]`, a la ranura `+0x100` del
+  objeto `lobby+0xC0` y a `FUN_009B0ED0`. Si la sesión sigue viva, llama a
+  `FUN_009B07A0(sesión)`, construye un `CPlayerConnected` con
+  `FUN_0072C420(1, lobby, idMáquina = sesión+0x6C, lobby+0x188)` y lo envía
+  con `[sesión+0x38 vtable+0x18]`.
+
+#### Implementación del plugin (`v2dll_mod.cpp`)
+
+Opciones en `[Multiplayer]`: `hotjoin`, `hotjoin_country` (obsoleta/ignorada;
+por defecto `auto`), `hotjoin_port` (`1640`), `hotjoin_timeout_ms` (`120000`),
+`hotjoin_auto_resume` (`1`) y `hotjoin_advertise_in_game` (`1`). Documentadas en
+`README.md`.
+
+- **Lobby de selección de país (`CGameSetup`).** La pantalla de selección de
+  país del frontend (lista de partidas/escenarios, mapa, «Number of Players»)
+  es un `CGameSetup` (vtable primaria RVA `0xA14ED0`; GUI en `+0x278`; objeto
+  buscado entre las 8 pantallas del frontend). Los manejadores nativos que
+  envían `CSetCountryControllerCommand` con el país elegido son
+  `FUN_00770560` (lista de países, RVA `0x370560`, `__thiscall`, `ret 4`) y
+  `FUN_007733A0` (mapa/atajo, RVA `0x3733A0`, `ret 4`); el botón Play es
+  `FUN_00772300` (RVA `0x372300`, `ret 0`). El plugin engancha las tres
+  entradas (prólogos SEH validados) y las bloquea mientras el flujo cliente de
+  hotjoin está en `Connecting/Receiving/Load`: el jugador no puede elegir país
+  hasta que el save del anfitrión está cargado. Después del bloqueo, la
+  selección es la nativa: el cliente pulsa un país y el comando nativo actualiza
+  su ficha (`game+0x18`, `+0x20` tag, `+0x24` país) y el flag humano
+  (`game+0xAEC[país] = 1` local, `= 2` en los demás peers).
+- **Progreso de carga en el lobby del cliente.** La fila del jugador local en
+  `multiplayer_list` tiene el texto `save_progress` (plantillas
+  `multiplayer_entry` de `temp_frontend.gui`); el plugin lo actualiza con
+  «Save progress: NN %» mientras recibe el save y «Loading savegame...» antes
+  de `FUN_0067F1D0`, y lo vacía al terminar. Recorrido: `CGameSetup+0x278` ->
+  `multiplayer_list` (`vtable+0x7C`/`+0x6C`) -> cabeza de lista (`+0x2C`,
+  nodos `{fila, ?, siguiente}`) -> fila `+0x44` id de máquina y `+0x20`
+  ventana de la fila -> `save_progress` (getter `+0x3C`) -> `SetControlText`.
+- **Progreso en el lobby del anfitrión.** El chat del lobby en partida
+  (`ingame_lobby_window`, panel derecho) usa filas `ingame_lobby_chat_text`;
+  el observador nativo `FUN_00696B10` (RVA `0x296B10`, `__thiscall`, `ret 4`)
+  crea la fila y hace scroll. El plugin construye un mensaje de texto 0x18D
+  (vtable RVA `0xA3D020`, `std::string` del texto en `+8`) y llama a
+  `FUN_00696B10(lobby, msg)` con líneas «Save progress: NN %», «Savegame
+  transfer done…», «Waiting for the player to choose a country…», etc.
+- **Espera del país y arranque.** Al recibir `RDY` el anfitrión pasa a
+  `WaitCountry`: ya no reserva ningún país. Sondea la lista de jugadores
+  (`game+0x18`, nodos con id distinto del local y ausentes de la foto tomada
+  mientras el flujo estaba idle, para no confundir jugadores viejos del save
+  con el recién llegado) hasta que el nodo del invitado tiene tag distinto de
+  `---` y país válido. Entonces llama al manejador nativo de llegada
+  `FUN_00694E20` (RVA `0x294E20`, 3 argumentos en pila y `ret 0xC`) con
+  `(lobby, nodoInvitado, idInvitado)` para descontar `lobby+0xCC`, publicar
+  `ALL_PLAYERS_HERE` y habilitar START; con `hotjoin_auto_resume=1` llama a
+  `FUN_00697F20` (START nativo) y termina el flujo. El manejador START está
+  enganchado (RVA `0x297F20`, prólogo de 10 bytes): mientras el flujo siga
+  activo y el invitado no tenga país, el clic en START se ignora (el chat del
+  lobby explica por qué); con país, deja pasar el START nativo y el tick
+  cierra el flujo. Si el cliente se reconecta tras cargar (nueva conexión con
+  otro id), el flujo no se reinicia: se mantiene a la espera del país.
+- **Pausa sólo durante el hotjoin.** `HotjoinHostBegin` fija la palabra
+  `0x0101` en `juego+0x1538` (pausa de la barra de fecha + bloqueo: el
+  desbloqueo `0x1539=1` impide que un `CPauseGame` normal quite la pausa).
+  El hook de `CGame::Update` la vuelve a fijar antes de la actualización
+  nativa sólo mientras `g_hotjoinHostStage != Idle`; al terminar (START,
+  timeout o fallo) se pone a `0` en anfitrión y se oculta la ventana del
+  lobby. En el cliente, tras cargar el save se limpia la pausa heredada del
+  save (que el anfitrión guardó pausado) y se limpia otra vez cuando llega
+  START (`FUN_0064EF50`, slot `CGame+0x108`, ya enganchado para la guarda
+  CONT_AI): así no queda el mensaje «Paused by <host>» ni la simulación
+  detenida. Fuera de un flujo hotjoin el plugin no toca la pausa.
+
+- **Anuncio en partida.** El beacon `lan_scan` añade dos campos opcionales al
+  final (`\037H\037<puerto>`). Mientras el anfitrión está en una partida MP
+  (`DAT_012589AC == 1`), el hook de `CGame::Update` llama a `LanScanReceive` y
+  `LanScanSendBeacon` cada `lan_scan_interval_ms`, de modo que la partida sigue
+  apareciendo en el menú multijugador y el cliente puede pulsar Join. Los
+  clientes leen `hotjoin`/`hotjoinPort` en `LanScanHandleBeacon` y los guardan
+  en `LanScanEntry`. El campo de puerto del beacon (el que usa el join nativo
+  para conectar) publica el puerto de la sesión en partida: `FUN_00693DF0`
+  escribe `0x661` (1633) en la configuración de sesión del juego
+  (`juego+0xA90`, `CSessionConfiguration` en `+0x1C`, puerto en `+0x68` →
+  `juego+0xB14`) antes de crear y arrancar su servidor; la sesión del lobby
+  previo usa `0x666` (1638). Publicar 1638 en partida hacía que el join nativo
+  respondiera «Game not found» (`GAME_NOT_FOUND`, bloque alcanzado en
+  `FUN_00765870` cuando `FUN_00a639f0`/`FUN_00a64130` no encuentran el
+  servidor en ese puerto). El plugin lee `juego+0xB14` con SEH y cae a `0x661`
+  si no es legible.
+- **Detección en el anfitrión.** Hook de entrada en `FUN_00A60F40` (RVA
+  `0x660F40`, prólogo de 13 bytes validado, thunk `naked` que preserva registro
+  y pila y salta al trampolín) mediante el cual el plugin se entera de que el
+  servidor ha aceptado una conexión nueva en caliente (caso 8 del despachador
+  `FUN_00A61780`). Sólo actúa con `juego+0xD10` (mundo cargado) distinto de 0.
+- **Anfitrión.** En el tick de `CGame::Update`: pausa (`juego+0x1538 = 1`),
+  muestra `ingame_lobby_window` (`CIngameLobby+0x34` es el gestor GUI; el
+  control se busca con `FindNamedControl(..., 0x34, "ingame_lobby_window")` y se
+  enseña con la ranura `+0x34` de su vtable), guarda con `FUN_00675A80` en
+  `mod/<mod>/save games/v2dll_hotjoin.v2` (o `save games/...` sin mod), abre un
+  socket TCP en `hotjoin_port`, sirve el fichero (cabecera `V2HJ` + tag + tamaño)
+  y espera `RDY` del cliente. Cuando llega, marca el país por defecto como
+  humano remoto en `juego+0xAEC`, quita la pausa y, con
+  `hotjoin_auto_resume=1`, llama a `FUN_0072A840` (`CStartGame::Execute`, que
+  invoca `[idler+0x108]`) y oculta la ventana del lobby. `hotjoin_auto_resume=0`
+  deja la pausa liberada y la ventana abierta para que el anfitrión pulse START.
+  Un timeout libera la pausa y cierra los sockets.
+- **Cliente.** El hook del join nativo (`v2dll_JoinGate` / `v2dll_JoinPasswordConfirm`
+  / `InvokeDirectJoin`) detecta que la fila elegida tiene `hotjoin` y anota IP y
+  puerto. En el tick del frontend (o del juego) el cliente se conecta al puerto
+  del anfitrión, recibe el guardado, lo escribe como `v2dll_hotjoin_rx.v2`, lo
+  carga con `FUN_0067F1D0(juego, ruta)` (poniendo `DAT_01258a66` a 0 durante la
+  carga, como hace `FUN_0076D660`) y envía `RDY`. Después aplica el país por
+  defecto en local: copia la rama local de `FUN_00729850` (tag en `juego+0xB5C`,
+  índice en `juego+0xB60`, `juego+0xAEC[país] = 1`, `juego+0x60 = 1`, y la ficha
+  del jugador local en `juego+0x18`) y construye/envía el comando nativo
+  `CSetCountryControllerCommand` (`FUN_007297A0`, `0x18D`) por la sesión
+  (`[sesión+0x38 vtable+0x18]`) con el id de máquina local, para que el
+  anfitrión y los clientes existentes lo marquen como humano remoto. Si la
+  sesión no está viva o el comando falla, la asignación local se mantiene.
+- **Guarda contra lobby nulo.** `CPlayerConnected::Execute` (`FUN_0072C770`)
+  busca el lobby en el registro con `FUN_009C1D40` y, si devuelve 0 (por
+  ejemplo en el cliente que acaba de cargar el save y todavía no tiene
+  `CIngameLobby`), llama igualmente a `FUN_00694E20` (jugador llega) o
+  `FUN_00695950` (jugador se va), que desreferencian `lobby+0xDC` /
+  `lobby+0x34`. El primer intento real de hotjoin chocó exactamente ahí:
+  violación de acceso en `0x00694F95` (`[lobby+0xDC]` con `lobby=0`, volcado
+  `v2game.exe.3180.dmp`) justo después de cargarse el mundo en el cliente. El
+  plugin engancha la entrada de ambas funciones (RVA `0x294E20` y `0x295950`,
+  prólogo SEH de 13 bytes validado + trampolín). Son funciones con tres
+  argumentos en pila (`[esp+4]` = lobby, `[esp+8]` = nombre, `[esp+0xC]` = id)
+  y `ret 0xC`; el thunk reemplaza `[esp+4]` por el lobby local cuando es 0 y
+  si no hay lobby local devuelve 0 con `ret 0xC`.
+- **Lista de espera del lobby en partida.** El `CIngameLobby` guarda en
+  `lobby+0xC4` la lista de jugadores pendientes y en `lobby+0xCC` su número;
+  el constructor lo llena con los jugadores de `juego+0x18`. Cada
+  `CPlayerConnected` ("arrived", el que envían los peers cada tick desde
+  `FUN_00697510` con `FUN_0072C420(1, lobby, id, lobby+0x188)`) se procesa en
+  `FUN_00694E20`, que quita al jugador de la lista pendiente y, cuando
+  `lobby+0xCC` llega a 0, publica `ALL_PLAYERS_HERE` en el chat y el tick
+  `FUN_00697510` pasa la ventana `ingame_lobby_window` al estado listo
+  (`[win+0xB0]`/`[win+0xB4]`). Si el registro `FUN_009C1D40` devuelve 0 (clave
+  de la orden distinta de la clave local) y el thunk se limita a saltar, el
+  contador nunca baja y el anfitrión se queda en «Waiting for players...»
+  (`WAITING_FOR_PLAYERS`, mensaje que el constructor añade al chat) con el
+  START deshabilitado. Por eso el thunk ahora, si `[esp+4]==0`, llama a
+  `v2dll_HotjoinResolveLobby()`: toma el lobby local activo
+  (`DAT_012588e8 -> +0xB24` = objeto de juego con vtable `0xE0A34C`; su
+  `+0x1D18` con vtable de `CIngameLobby` RVA `0xA0B310`), escribe el puntero en
+  el hueco del argumento lobby (`[esp+8]` del thunk) conservando
+  `EAX/ECX/EDX`, y salta al trampolín; si no hay lobby local, devuelve 0 con
+  `ret 0xC`. (Un intento previo comprobaba `ECX`, que en estas funciones es
+  basura, y el cliente volvió a crashear en `0x00694F95` con `lobby=0`.)
+- **Reanudación.** Con `hotjoin_auto_resume=1`, al recibir `RDY` el anfitrión
+  llama al manejador nativo del botón START del lobby en partida
+  (`FUN_00697F20`, RVA `0x297F20`): construye y envía `CStartGame` por la
+  sesión (`CStartGame::Execute` → `CGame vtable+0x108` = `FUN_0064EF50` en
+  cada peer) y quita el observador de la sesión, además de liberar la pausa
+  (`juego+0x1538`). Si la llamada falla, cae a `FUN_0072A840`.
+- **Puerto del beacon.** El puerto de sesión en partida se lee del objeto de
+  juego activo (`DAT_012588e8+0xB24`, campo `+0xB14` = `0x661`), no del objeto
+  de aplicación; si no es legible se usa `0x661`.
+- **Guardado real y ruta completa.** `FUN_00675A80` escribe la ruta relativa
+  (`save games/v2dll_hotjoin.v2` o `mod/<mod>/save games/...`) a través de la
+  capa de guardado del motor, que la resuelve en
+  `%USERPROFILE%\Documents\Paradox Interactive\Victoria II\<user_dir>\save games\`
+  (vanilla: `...\Victoria II\save games\`). El primer hotjoin real guardó bien
+  (18 MB) pero el plugin comprobaba la existencia en la carpeta del juego y
+  daba el flujo por fallido (`exists=0`). Ahora se calcula también la ruta
+  Windows completa con `SHGetFolderPathA(CSIDL_PERSONAL)` y se usa para
+  comprobar el fichero, servirlo por TCP y escribir la copia del cliente; las
+  funciones nativas siguen recibiendo la ruta relativa del motor.
+- **Ventana del lobby en partida.** `CIngameLobby+0x34` no es un manager
+  genérico sino el objeto GUI del propio lobby (`CLobbyInterface`, obtenido por
+  el constructor del gestor UI con `GetWindow("ingame_lobby_window",
+  juego+0x17EC)`). Sus slots `+0x34/+0x40/+0x44` buscan controles hijos por
+  nombre (`start_button`, `lobby_chat_edit`, `background`), por eso buscar
+  `ingame_lobby_window` con el getter de controles devolvía 0. El constructor
+  (`FUN_00694CA0`) enseña la ventana con el slot `+0x2c` de ese objeto
+  (`__thiscall`, sin argumentos); el plugin usa `+0x2c` para mostrarla en el
+  host y `+0x30` para ocultarla.
+- **Envío del save desde memoria.** Tras el accept el host lee el fichero
+  completo (17–18 MB) a un búfer de `VirtualAlloc`, cierra el fichero y lo
+  envía por bloques de 64 KB desde memoria. El esquema anterior con `ReadFile`
+  + `SetFilePointerEx` fallaba con `save read failed` justo tras la cabecera
+  (y una escritura parcial con `WSAEWOULDBLOCK` dejaba el puntero del fichero
+  adelantado). Si llega otra conexión mientras un flujo sigue esperando, el
+  tick reinicia el flujo (nuevo guardado y nuevo listener) para servir el
+  estado actual.
+- **Detección de partida en curso.** El hook de conexión nueva
+  (`FUN_00A60F40`) ya no usa el flag `app+0xD10` (vale 0 también con la
+  partida cargada en el lobby en partida): considera que el anfitrión está en
+  partida cuando el objeto activo `DAT_012588e8+0xB24` tiene la vtable del
+  juego (`0xE0A34C`) y `+0x1D18` (CIngameLobby) no es nulo. Las conexiones del
+  lobby previo (objeto activo = manager del frontend) se dejan al flujo
+  nativo. `HotjoinApplyLocalCountryTick` usa la misma comprobación.
+- **Join nativo sin etiqueta legible.** En las instalaciones probadas el
+  listbox del menú MP no siempre permite leer la etiqueta/config de la fila
+  seleccionada (`password-ui-v3: selected row label unavailable; using native
+  password flow`). En esa rama `v2dll_JoinGate` llama igualmente a
+  `HotjoinNoteJoinFromView`: si no hay config legible y la lista tiene
+  exactamente un anfitrión en partida (entrada con `hotjoin`), arranca el
+  cliente de hotjoin con su IP y `hotjoinPort`.
+- **Conexiones de arranque normal y diálogos nativos.** Una conexión nueva sólo se considera hotjoin cuando la partida del anfitrión lleva realmente un día avanzado y unos segundos desde que apareció el objeto de juego; las reconexiones de los pares durante el START multijugador normal siguen el camino nativo. Mientras el flujo hotjoin está activo o hay una conexión pendiente, la puerta de `FUN_006491D0` suprime cualquier diálogo nativo de estado distinto de 0 (el estado 5 de jugador perdido y el estado 6 de permiso de entrada).
+- **GO y realineado al reanudar.** Cuando el invitado ya está en el lobby (bandera clara) se quita el bloqueo de pausa (`0x0101 -> 0x0001`) para que el anfitrión pueda reanudar con pausa/Espacio o START. Al terminar el flujo el anfitrión reinicia el RNG y envía `GO` por el socket de control (que se mantiene abierto tras `RDY`); el cliente sólo entonces reinicia el RNG y limpia la pausa heredada, y ambos llaman a `cp::features::request_sync_realign()` para que la primera comparación diaria realinee RNG/eventos sin disparar el diálogo de OOS. (Las diferencias de estado que el parche de sincronización detecte después se siguen registrando como divergencia silenciosa.)
+- **Kick/Ban en la lista.** Además de desconectar, `HotjoinInGameLobbyKick` y `SendRowKickEvent` eliminan de inmediato la fila del listbox (`HotjoinLobbyRemovePlayerRow`), su entrada pendiente y el nodo de jugador (`HotjoinUnlinkHostPlayerNode`), y el cliente expulsado sale por el flujo Abandon Game nativo (estado de sesión 9) en lugar de quedar en gris.
+- **Pausa nativa retenida.** El flujo del anfitrión mantiene `juego+0x1538`
+  (el byte de pausa que lee `CGame::Update` en `0x654f19` y que pinta la barra
+  de fecha en pausa; no es el menú ESC) forzado a 1 **antes** de la
+  actualización nativa en cada frame mientras `g_hotjoinHostStage != Idle`
+  (`v2dll_HotjoinGameUpdateHook`), así el anfitrión no puede reanudar con
+  espacio/botón de pausa hasta que el cliente carga el save y manda `RDY`.
+  `HotjoinHostResetFlow` lo libera; en un reinicio de flujo (otra conexión)
+  `HotjoinHostBegin` lo vuelve a fijar en el mismo tick.
+- **Índice de país.** `HotjoinFindCountryByTag` usaba un supuesto `count` en la
+  cabecera del gestor de países y llegó a devolver un valor enorme; con ese
+  índice `HotjoinApplyLocalCountry` y el `CSetCountryControllerCommand`
+  escribían fuera de `app+0xAEC` (corrupción que acabó en un `__fastfail`
+  dentro de `_except_handler4`, volcados `v2game.exe.8944.dmp`). Ahora usa el
+  mismo recorrido validado que la guarda CONT_AI: número de países
+  `(app+0xAF0 - app+0xAEC)/4` (272 en vanilla), array en
+  `(*(DAT_012587e4)+4)`, y comprueba `countryIndex < 683` y que el índice cae
+  dentro del array de flags humanos antes de escribir.
+- **Convenciones de llamada nativas.** `FUN_007297A0` (constructor de
+  `CSetCountryControllerCommand`) termina en `ret 0x18`: limpia sus 6 argumentos
+  de pila (this + tag + país + tag local + país local + id de máquina destino;
+  los campos quedan en `+0x3C/+0x40/+0x44/+0x48/+0x4C`). `FUN_0067F1D0` (carga
+  de save) termina en `ret 8`. Llamarlos a través de un puntero `__cdecl` hacía
+  que el llamante añadiera `add esp, 0x18` / `add esp, 8` encima del `ret N`:
+  ESP quedaba desviado dentro del marco, las llamadas siguientes (el
+  `HostJoinLog` variádico, por ejemplo) pisaban los registros guardados
+  (`ebx/esi/edi`) y el registro SEH, y al volver los registros del llamante
+  salían con basura. En `HotjoinApplyLocalCountryTick` eso se vio como
+  `country FRA (index 5496388)` (el índice real era 4) y acabó en
+  `0xC0000409` con `p0=0x15` (`FAST_FAIL_INVALID_EXCEPTION_CHAIN`) dentro de
+  `_except_handler4` al fallar la siguiente excepción. Ambos punteros son ahora
+  `__stdcall` (limpieza por el destinatario), igual que el resto de nativos
+  llamados por el plugin (`SaveGameFn` `__thiscall` con `ret 4`,
+  `FUN_00697F20` `ret`, `FUN_0064EF50` `ret`, `SendNetworkEventFn` `ret 4`).
+- **Seguridad.** Todos los slots de vtable y prólogos se validan antes de
+  parchear; las llamadas nativas y los recorridos de punteros van en SEH y las
+  lecturas pasan por `RehostReadableBytes`. El estado se registra con líneas
+  `hostjoin: hotjoin:` en el log del plugin (`disable_log=0`).
+
+El flujo completo ya se ejecutó con dos instancias en la instalación de prueba
+(log del plugin, 05:00–05:01): conexión → pausa y lobby visible en el
+anfitrión (`paused=1 lobby_window=...`) → guardado nativo (`exists=1`) →
+descarga de 17,6 MB por TCP → carga nativa en el cliente (`ok=1`) → `READY` →
+START nativo (`native in-game lobby START sent`) → reanudación con avance de
+días (`sync_world_rng`). El cliente moría justo después al aplicar el país
+(convención `__cdecl` del constructor, corregida arriba); queda validar en
+ejecución que ya no muere y que el cliente controla Francia mientras el
+anfitrión sigue la partida.
 
 ### OOS instantáneo tras el rehospedaje
 
@@ -1168,7 +1326,7 @@ Además, si en plena partida difiere cualquier hash de estado, el plugin arma el
 mismo volcado para ese día y los dos siguientes (como mucho tres veces por
 sesión), aunque no haya habido rehospedaje.
 
-Cada día, `before_compare` escribe en `hostjoin.log` una línea por máquina:
+Cada día, `before_compare` escribe en el log del plugin una línea por máquina:
 `sync_world_rng: day … rng=… seed=… in-command draws=… private draws=… event_mt=… <sitios>`.
 `draws` es el número de sorteos que hizo cada sitio redirigido del RNG del
 mundo durante el día anterior; si el anfitrión y un cliente difieren en un
@@ -1200,33 +1358,6 @@ reparto y vuelve al comportamiento anterior. Todos los jugadores deben usar la
 misma lista. El resto de sitios conserva la regla de siempre (dentro de un
 comando van al generador global contado; fuera, al privado por reloj) y
 `sync_realign` sigue realineando el generador compartido al empezar cada día.
-
-### Memoria que sobrevive al menú principal (`clean_state_on_menu`)
-
-El motor construye `CWorld` una sola vez, en el arranque: `FUN_0067D940`
-destruye el mundo anterior (destructor virtual con `arg=1`) y crea uno nuevo de
-`0xD28` bytes con `FUN_0067D9C0`. Esa función solo se llama desde el arranque
-(`0x0043C789`), nunca al volver al menú. El mundo, y con él países, provincias,
-pops, ejércitos y mercados de la partida terminada, sigue en memoria hasta que
-el proceso sale, donde el destructor global `FUN_00633C60` lo libera. El gestor
-de eventos (`DAT_01319B80`) está igual: solo lo libera ese destructor de salida
-o la carga de un guardado, que lo sustituye por uno nuevo.
-
-Con `clean_state_on_menu=1`, cuando el frontend o el menú principal vuelven a
-actualizarse después de una partida (el hook de actualización del juego arma la
-bandera), el plugin ejecuta una vez:
-
-- el reset de mundo del propio motor (`FUN_0067D940`), que libera el mundo
-  viejo y deja uno nuevo y vacío, el mismo estado que al arrancar;
-- la liberación del gestor de eventos igual que una carga: `FUN_008A6680`
-  (libera sus vectores) y `free` (`0x00AAE91B`), poniendo antes
-  `DAT_01319B80` a nulo para que una carga posterior cree uno nuevo.
-
-Se ejecuta antes de la máquina de estados del rehospedaje, para que si esta
-pulsa Play en ese mismo fotograma la partida se cargue ya en el mundo limpio.
-El log deja `clean_state_on_menu: <dónde>: the world was rebuilt and the event
-manager released`. Si un menú usara punteros al mundo viejo, la opción se puede
-apagar.
 
 ### Muchas culturas y coste de pops
 
@@ -1589,3 +1720,33 @@ consumidores binarios. Eso explica por qué el override de datos no basta para
 soportar más de ocho; sin un crash dump no es posible atribuir el cierre a una
 instrucción única. Por seguridad el plugin ya no escribe valores mayores a 8.
 
+
+## Hotjoin (late-join) - estado actual
+- Host: al detectar una conexion entrante en partida, pausa, guarda, sirve el save por TCP y muestra en el lobby la fila del invitado (bandera rebelde gris). Cuando el cliente elige pais la bandera se actualiza a ese pais en gris; solo cuando el cliente entra de verdad al lobby (CPlayerConnected nativo, conexion nueva real) la bandera pasa a clara y se habilita START.
+- hotjoin_auto_resume=0 por defecto: el host pulsa START manualmente. El gate START bloquea hasta que el invitado tiene pais y ha llegado al lobby (bandera clara).
+- Cliente: carga el save en la pantalla de seleccion, elige pais, entra automaticamente al lobby de la partida creando su propia sesion nativa (conexion real al host, sin simular la conexion), marca sus filas como arrived (banderas claras) y envia CPlayerConnected. El host conserva la fila/nodo del invitado durante la transicion (se ignora el leave transitorio del lobby frontend).
+- Se sincronizan las banderas humanas (app+0xAEC: pais del host=1, pais del invitado=2) y se elimina el nodo de jugador obsoleto del frontend en el cliente.
+- Header de transferencia de save (64 bytes, V2HJ) con identidad del host (id, pais, tag, nombre) para anadir al host al player list del cliente.
+
+## Hotjoin - iteracion final (kick/ban, OOS, IA, lobby)
+- Tab: dos botones por fila solo en el host y solo en filas ajenas: v2dll_kick (desconecta sin banear; llama a net vtable+0x40) y v2dll_ban (anade a la lista de baneados con FUN_009B1100 y luego desconecta). Las filas se emparejan con su jugador por el nombre mostrado (name/name_label), no por orden.
+- El contador y cola de la lista de jugadores (app+0x1C/+0x20) se mantienen al anadir el nodo del host en el cliente y al borrar el nodo obsoleto del frontend.
+- OOS: se descarta el aviso falso "(not checked)" cuando un vector solo tiene los 2 elementos del juego; al pulsar START y al entrar el cliente al lobby se reinicia el RNG global de forma determinista (semilla derivada de la fecha del mundo) en ambos lados.
+- Control humano: ademas de marcar human[country], se elimina el objeto IA del pais controlado por humano usando la misma secuencia nativa (erase del vector world+0xA4, destructor y free, +0x208=0).
+- El lobby del host se vuelve a mostrar periodicamente mientras el flujo hotjoin esta activo.
+
+## Hotjoin - reapertura real del lobby y chat
+- El lobby del host en partida se reabre con la misma rutina nativa que usa el juego al abrir el lobby: FUN_00694CA0 (RVA 0x294CA0) sobre el CIngameLobby (habilita background, muestra el lobby por CLobbyInterface +0x2C y enfoca lobby_chat_edit), ademas del show periodico mientras el flujo esta activo.
+- Se dejo de forzar app+0x60 cada frame: ese byte es el flag de refresco de UI que CGame::Update consume cerrando/reconstruyendo la ventana de chat (FUN_00651300/FUN_0064F850). Forzarlo impedia cerrar el chat con Tab en partidas hotjoin; ahora el toggle nativo de Tab (abrir/cerrar) funciona.
+- Si CStartGame::Execute falla momentaneamente en el cliente, se reintenta la entrada al lobby; y el host ya no cancela el flujo por la desaparicion breve del nodo del invitado despues de elegir pais.
+
+## Hotjoin - kick/ban en lobby y reingreso
+- ingamelobby.gui anade v2dll_ban junto a button_kick. El button_kick nativo del lobby ahora ejecuta KICK sin banear (interceptado en FUN_007746F0), el nuevo v2dll_ban banea (lista FUN_009B1100 + desconexion). En Tab siguen los dos botones.
+- El host puede pulsar START aunque el invitado ya no este (tras kick/desconexion) si ya habia llegado al lobby (bandera clara); el flujo solo se cancela automaticamente si el invitado aun estaba en gris/sin llegar.
+- El lobby del host se reabre con FUN_00694CA0 tambien periodicamente durante el flujo activo.
+
+## Hotjoin - kick/ban nativo del lobby de partida
+- El boton nativo button_kick del lobby de partida (FUN_00698660 -> FUN_00696360) ahora ejecuta KICK: se engancha FUN_00696360 (RVA 0x296360) y se salta solo la llamada a FUN_009B1100 (lista de baneados) mediante el hook de RVA 0x5B1100; el resto (quitar fila, desconectar con net vtable+0x40, avisos de salida) sigue siendo nativo.
+- El boton nuevo v2dll_ban de ingamelobby.gui ejecuta la misma rutina nativa con el baneo activado.
+- Si se expulsa a un invitado antes de que llegue (bandera gris), el flujo hotjoin se cancela y el host puede continuar/START; si ya habia llegado, el gate de START permite iniciar aunque el invitado ya no este.
+- Se quito la reapertura periodica de FUN_00694CA0 para no interferir con los clics del lobby; se llama una sola vez al iniciar el flujo.

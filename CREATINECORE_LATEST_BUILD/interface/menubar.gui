@@ -1636,6 +1636,17 @@ guiTypes = {
 			buttonFont = "vic_18_black"
 			Orientation = "UPPER_LEFT"
 		}
+		guiButtonType = {
+			name = "v2dll_ban"
+			position = { x = 31 y = -13 }
+			quadTextureSprite = "GFX_button_ban_small"
+			tooltip = ""
+			tooltipText = ""
+			delayedTooltipText = ""
+			buttonText = ""
+			buttonFont = "vic_18_black"
+			Orientation = "UPPER_LEFT"
+		}
 	}
 	## chat player entry	
 	windowType = {
@@ -1703,6 +1714,17 @@ guiTypes = {
 			name = "v2dll_kick"
 			position = { x = 22 y = -13 }
 			quadTextureSprite = "GFX_button_kick_small"
+			tooltip = ""
+			tooltipText = ""
+			delayedTooltipText = ""
+			buttonText = ""
+			buttonFont = "vic_18_black"
+			Orientation = "UPPER_LEFT"
+		}
+		guiButtonType = {
+			name = "v2dll_ban"
+			position = { x = 46 y = -13 }
+			quadTextureSprite = "GFX_button_ban_small"
 			tooltip = ""
 			tooltipText = ""
 			delayedTooltipText = ""

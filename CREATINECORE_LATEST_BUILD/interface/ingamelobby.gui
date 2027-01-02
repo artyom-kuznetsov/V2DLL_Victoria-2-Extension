@@ -89,7 +89,7 @@ guiTypes = {
 		name = "ingame_multiplayer_entry"
 		backGround=""
 		position = { x=0 y=0 }	
-		size = { x=150 y= 32 }
+		size = { x=260 y= 32 }
 		moveable = 0
 		dontRender = ""
 		horizontalBorder= ""
@@ -128,6 +128,14 @@ guiTypes = {
 			tooltipText =""	
 			delayedTooltipText = ""
 			position = { x=205 y =2}
+		}
+		guiButtonType = {
+			name = "v2dll_ban"
+			quadTextureSprite = "GFX_button_ban_small"
+			tooltip = ""
+			tooltipText =""
+			delayedTooltipText = ""
+			position = { x=225 y =2}
 		}
 
 		
@@ -241,20 +249,6 @@ guiTypes = {
 			tooltipText =""
 			delayedTooltipText = ""
 			buttonText = "QUIT"
-			buttonFont = "vic_18_black"
-		}
-
-		# Rehost button ([Multiplayer] auto_rehost=1). The plugin registers its
-		# handler when player_lost_window is built; only the host can use it.
-		# It saves to save games/r.v2 and sends everyone back to the lobby.
-		guiButtonType = {
-			name = "rehost_button"
-			position = { x=999 y =999}
-			quadTextureSprite ="GFX_button_standard_144"
-			tooltip = ""
-			tooltipText =""
-			delayedTooltipText = ""
-			buttonText = "REHOST"
 			buttonFont = "vic_18_black"
 		}
 		

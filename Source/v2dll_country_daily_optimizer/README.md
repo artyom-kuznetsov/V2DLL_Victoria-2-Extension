@@ -49,17 +49,16 @@ world_rng_private_sites=00820D18 00821F32 008387C2 00838955 0083DE11 00846408 00
 oos_test_button=1
 host_only_kick=1
 stable_checksum=1
-auto_rehost=1
-clean_state_on_menu=1
-hostjoin_log=1
-rehost_flush_frames=45
-host_lobby_wait_ms=20000
-client_join_delay_ms=10000
-auto_rehost_timeout_ms=120000
 lan_scan=1
 lan_scan_port=1639
 lan_scan_interval_ms=2000
 lan_scan_timeout_ms=6000
+hotjoin=1
+hotjoin_country=auto
+hotjoin_port=1640
+hotjoin_timeout_ms=120000
+hotjoin_auto_resume=1
+hotjoin_advertise_in_game=1
 
 [Puppets]
 allow_justify_puppets=1
@@ -106,7 +105,7 @@ provinces and AI object, and its pop count/size; diff the host's and a client's 
 differing country. A difference in the appended state hashes during normal play also arms the same
 dump for that day and the next two (up to three times per session).
 
-Every day, `hostjoin.log` also gets one `sync_world_rng: day … rng=… seed=… in-command draws=…
+Every day, the shared plugin log also gets one `sync_world_rng: day … rng=… seed=… in-command draws=…
 private draws=… event_mt=… <sites>` line per machine. The `draws` part lists, per redirected
 world-RNG site, how many times it drew during the previous day; comparing the host's line with a
 client's shows whether some code path advances the shared generator on one machine and not on the
@@ -125,17 +124,6 @@ is the set the 2026-11-13 log showed drawing only on the host (`00820D18 00821F3
 machine, add its address to the list on every machine. Set it to `0`, `none` or empty to go back to
 counting every in-command draw (the old behaviour). Every player must use the same list.
 
-`clean_state_on_menu` covers what the engine leaves behind: Victoria II builds `CWorld` once, from
-the startup path (`FUN_0067D940` destroys the previous world and creates a new one), and never
-destroys it when the player goes back to the main menu. The world, its countries, provinces, pops and
-armies therefore stay in memory until the process exits, and the event manager singleton
-(`DAT_01319B80`) is only released at shutdown or replaced when a save is loaded. When a menu frame
-runs after a game, the plugin calls the engine's own world reset (the same function the startup path
-uses) and releases the event manager exactly like a save load does, so the finished game does not
-stay in memory and the next game starts from a fresh state. It logs
-`clean_state_on_menu: <where>: the world was rebuilt and the event manager released`. Disable it if
-a menu screen ever holds a pointer into the old world.
-
 The kick options are host-side only and do not change the simulation. Victoria II already ships a
 `button_kick` control in the pre-start lobby entry; the plugin hides it on non-host clients. In the
 in-game Tab panel the plugin adds a separate `v2dll_kick` button to every player row (`player_entry`
@@ -147,16 +135,48 @@ and `short_player_entry` in `interface/menubar.gui`), one per other player, show
 | `kick_button_x` | Ignored (kept for old INI files). The pre-start kick button uses the position from `interface/ingamelobby.gui` (`205,2`); the in-game per-row buttons use the `v2dll_kick` positions in `interface/menubar.gui` (`22,-13` in `player_entry`, `7,-13` in `short_player_entry`). Edit the `.gui` files to move them. |
 | `kick_button_y` | Ignored (kept for old INI files). See `kick_button_x`. |
 | `stable_checksum` | Makes the lobby checksum stable across rehosts. The plugin replaces the `CALL 0x009DA400` that contributes `map/cache/time` (`VA 0x00638441`) with `xor eax,eax; nop; nop; nop`, and replaces the encoder's `MOV EDI,[EAX+0x10] / ADD EDI,[EAX+0xc]` at `VA 0x009DA9C9` with `xor edi,edi; nop*4`, so the four-letter lobby string is always `AAAA`. The real file checksum (`common`, `events`, `history`, `map/default.map`, `v2game.exe`, …) is still computed and logged. Every player must use the same value. With `stable_checksum=0` the LAN beacon reports the real four-letter checksum instead; that read is guarded (SEH plus pointer validation) and falls back to `????` if the engine string is not available, so hosting with the patch disabled no longer crashes. |
-| `auto_rehost` | Host only. Adds a **Rehost** button to the vanilla `player_lost_window` (`FUN_0064EF50`) and binds **Ctrl+Alt+R** to the same action while a game is running. Pressing it saves the game to `r.v2` inside the active mod's save folder (`mod/<mod>/save games/r.v2` when a mod is loaded, `save games/r.v2` otherwise) and raises the native **multiplayer** return flag (`app+0x1D22`, not the single-player main menu `0x1D21`). It deliberately does **not** replay the vanilla Quit handler: that one builds a `0x18D` network command (`FUN_009E80F0`) per lost player and crashed. The native teardown closes the session and notifies the clients. The plugin then drives the normal frontend automatically: opens the multiplayer menu (screen 4) and presses the **real Host button**, `CMetaserverInterface::vtable[0]` (`FUN_007A6910`), after forcing its dialog mode (`[metaserver+0x3A8]+0x4C`) to `4`. That is exactly what the dialog's OK does: the engine allocates its own `0x260` session, stores it at `metaserver+0x3A0` and `netmgr+0x130`, sets the hosting flag `+0x3C4` and builds the game launcher at `+0x3C0`, so the lobby is populated by the engine instead of by the plugin. `FUN_00764B30` / `FUN_00767C30` are dead code in 3.05 and are only a fallback. The lobby activation (`FUN_0076B4B0`) copies `netmgr+0x130` into `lobby+0x5C0`; the plugin only bridges `netmgr+0x130 = netmgr+0x12C` when the native path left it null, writes the save path/name into `netmgr+0x150`/`netmgr+0x134`, and if the engine chain does not switch screens by itself it opens the lobby directly (`FUN_007580E0`), so the flow no longer stalls at `host:wait-lobby`. Before pressing Play (`FUN_00772300`, which dereferences `[[lobby+0x5C0]+0x1B8]+0x68` without a null check) the plugin makes sure the `0x18D` start command exists in `session+0x1B8` (`FUN_007A86E0`); if it is still null it stays in the lobby and retries instead of crashing. The `save_games_list` item is only marked for the UI. Clients are armed automatically when the host leaves (the `0x1D22` store at `VA 0x006553BD` is hooked, so a voluntary quit never triggers it); the same hook makes each client raise `0x1D22` and leave the game for the multiplayer frontend **without saving**, then, after `client_join_delay_ms`, open the join dialog and connect (`FUN_00766B80` / `FUN_00767140`). The plugin replaces the game-object vtable slot `VA 0x00E0A454` (base `0x00E0A34C + 0x108`) and the three per-frame update slots `VA 0x00E13DC0` / `VA 0x00E0A350` / `VA 0x00E04D00`. While the host flow runs, the `0x1D21` store at `VA 0x0065666F` is neutralised and restored afterwards; every native call is wrapped in SEH and every screen/list pointer is validated. The session role is read from `DAT_012589AC`, so singleplayer is never affected. The button needs the `rehost_button` control in `interface/ingamelobby.gui`. |
-| `rehost_flush_frames` | Frames the host waits after writing `r.v2` before requesting the frontend, so the socket can send the disconnect to the clients. Default `45`, clamped to 0–600. |
-| `host_lobby_wait_ms` | How long the host waits in the reloaded lobby before pressing Play, so the clients have time to reconnect. Default `20000` (20 s), clamped to 3–600 s. |
-| `client_join_delay_ms` | How long a client waits after the host leaves before opening the join dialog. Default `10000` (10 s), clamped to 1–300 s. |
-| `auto_rehost_timeout_ms` | Safety timeout for the whole automatic host/join sequence. Default `120000` (2 min), clamped to 10 s–30 min. On timeout the stage machine stops and writes the current stage to the log. |
 | `lan_scan` | Lists direct-play lobbies on the multiplayer frontend without a metaserver, so games hosted over **Radmin VPN** or **Hamachi** show up. The host in the pre-start lobby broadcasts a UDP beacon (`V2DLLSCAN`, port `lan_scan_port`) on every local subnet; clients on screen 4 send a query and insert each answer as a native `CSessionConfiguration` into `CMultiplayerMenuView+0x374` right after the engine's own merge (`FUN_007688F0`, hooked at `VA 0x0076437D`). The engine then builds the normal listbox items, so the vanilla **Join** button connects to the discovered address/port. The visible text is `My game <player> <checksum>` (the room name is forced to `My game`); the mod name is stored in the entry's version string. A thunk at the native `JE` (`VA 0x0076434C`) keeps the vanilla Scan button working, forces the merge while discovered entries exist, and clears the cached sessions when the engine reports a scan, so pressing **Scan** re-queries and drops hosts that stopped hosting. Entries that stop receiving beacons expire after `lan_scan_timeout_ms` and the list is rebuilt without them even without pressing Scan. Requires UDP `lan_scan_port` to be allowed through the firewall. Default `1`. |
 | `lan_scan_port` | UDP discovery port. Default `1639` (the game itself still connects on `1638`), clamped to 1024–65535. Every player must use the same value. |
 | `lan_scan_interval_ms` | How often a host beacons and a client queries. Default `2000`, clamped to 250–60000 ms. |
 | `lan_scan_timeout_ms` | How long a discovered game stays in the list without a new beacon. Default `6000`, clamped to at least `lan_scan_interval_ms` and at most 300000 ms. |
-| `hostjoin_log` | Writes every host/join decision to a separate `hostjoin.log` next to the plugin log: session role checks, Rehost/Ctrl+Alt+R, the stage machine (`host:*`/`client:*`), save selection, lobby transitions, join address, player-lost handling, `clean_state_on_menu`, and the `sync_realign:` / `sync_dump:` host-comparison dumps. Default `1`. The lines are still forwarded to the shared plugin log, so nothing disappears; the dedicated file simply lets you compare a host and a client without the daily simulation noise. `disable_log=1` also silences this file. |
+| `hotjoin` | Enables late join for running LAN/MP games (requires `lan_scan=1`; both players need this DLL and the same mod/checksum). While an MP game is running the host keeps answering the LAN discovery beacon with an `H` token and its plugin TCP port, so the hosted game stays listed on the multiplayer frontend. **Only when a new client connects** the host pauses the simulation (date-bar pause, locked so it cannot be unpaused), reopens the in-game lobby window (`ingame_lobby_window`), saves with the native save function to `mod/<mod>/save games/v2dll_hotjoin.v2` (or `save games/v2dll_hotjoin.v2`) and serves that save on `hotjoin_port`; the host's lobby chat shows the transfer progress (`Save progress: NN %`). On the client, joining a row whose beacon advertises hotjoin opens the native country-select lobby, fetches the save, writes it as `v2dll_hotjoin_rx.v2` and loads it with the native save loader (`FUN_0067F1D0`). Until the save is loaded the lobby row shows `Save progress: NN %` and country selection (list, map, Play) is blocked. After loading, the client picks **any country** in the lobby (native `CSetCountryControllerCommand`); the host sees the joiner's country, marks the player as arrived and (with `hotjoin_auto_resume=1`) sends the native START, resuming the game. The host cannot press START before the joiner has a country. Everything is logged with a `hotjoin:` prefix in the plugin log. Default `1`. |
+| `hotjoin_country` | Deprecated/ignored since the joiner chooses its country in the lobby. Kept only so old INI files still parse (`auto`). |
+| `hotjoin_port` | TCP port the host uses to deliver the hotjoin save to the late joiner. Default `1640`; clamped to 1024..65535 and kept different from `lan_scan_port`. Allow it through the host firewall. Every player must use the same value. |
+| `hotjoin_timeout_ms` | How long the host waits at each step (client fetching the save, sending it, the client loading it and the joiner choosing a country) before aborting the flow and releasing the pause; also the client-side limit for fetching/loading the host's save. Default `120000`, clamped to 5000..600000 ms. |
+| `hotjoin_auto_resume` | `1` (default): the host sends the native START as soon as the joiner has loaded the save and chosen a country in the lobby. `0`: the host keeps the paused in-game lobby open after the joiner picks a country and resumes only when the host presses START (START stays blocked while the joiner has no country). |
+| `hotjoin_advertise_in_game` | `1` (default): the host keeps broadcasting the LAN beacon (with the hotjoin token and port) while the game is running. Set `0` to stop advertising the running game (late joiners no longer see it). |
+
+`hotjoin` reuses the existing `lan_scan` discovery: the beacon format gains two optional fields at
+the end (`H` and the TCP port), which older beacons simply omit. The host save written by the native
+save routine lands in `Documents\Paradox Interactive\Victoria II\<user dir>\save games\` (vanilla:
+`...\Victoria II\save games\`); the plugin resolves that full Windows path for the existence check,
+the TCP transfer and the client copy, and still passes the engine-relative path to the save/load
+routines. The in-game lobby window is looked up with the GUI getter's real `__thiscall` convention
+so it can be shown on the host when a late joiner connects. While the host is in a running
+game the beacon publishes the in-game session port (`0x661` = 1633, the port `CIngameLobby` writes
+into the game session configuration) instead of the frontend lobby port (1638), so the native
+**Join** reaches the running game instead of reporting "Game not found". The host hooks `CGame::Update`
+(vtable slot RVA `0xA0A350`) for the in-game beacon and the hotjoin state machine, and
+`FUN_00A60F40` ("New Client Connected", RVA `0x660F40`, entry hook with byte validation) to detect
+the late joiner. The native save is written with `FUN_00675A80` and the native loader on the client
+is `FUN_0067F1D0`; the joining client is still connected through the normal native multiplayer
+join (`FUN_007651F0`) and the normal pre-start lobby path. The host aborts cleanly on timeout,
+releasing the pause, and no native call is made without a readability check and SEH. A hotjoin
+session changes the saved game state and the human-country table, so every participant must run the
+same plugin and mod, and the host should keep a backup save before relying on it in a long game.
+A new connection is only treated as a late join once the host game has actually been running (at least one day advanced and a few seconds elapsed since the game object appeared). During a normal multiplayer start the peers reconnect while the game is still loading; those connections stay on the native path, so the hotjoin lobby/pause flow is no longer triggered by a normal game. While the host flow is active (or a late connection is pending) the native multiplayer dialogs (player-lost state 5 and the "allow player to join" state 6) are suppressed. Once the joiner is really in the lobby (`flag bright`), the forced pause lock is lifted so the host can resume with the normal pause button/Space or with START; the host sends `GO` over the control connection when it resumes, and the joiner resets the RNG and clears the inherited pause only then, followed by the existing `request_sync_realign()` first-comparison realign so both peers enter the resumed day from the same RNG/event state. Kick/Ban in the in-game room list now also remove the target row, its pending entry and its player node immediately, and a kicked/banned client leaves through the native Abandon Game flow instead of staying as a grey row.
+
+The plugin also guards `FUN_00694E20` and `FUN_00695950` (the in-game lobby player-arrived/left
+handlers called by `CPlayerConnected::Execute`) against a null lobby: the registry lookup returns
+null when the command key does not match the local key, and the native handlers would otherwise
+crash on `[lobby+0xDC]`. The lobby argument is the first stack argument (`[esp+4]`, both handlers
+are `ret 0xC` functions); the thunk replaces it with the local in-game lobby when it is zero, so the
+native `CPlayerConnected` bookkeeping still clears the in-game lobby's pending-player counter
+(`lobby+0xCC`) and the window leaves the "Waiting for players..." state; without a local lobby the
+command is skipped. On auto-resume the host triggers the native in-game lobby START handler
+(`FUN_00697F20`) so every peer receives `CStartGame` and leaves the paused lobby. With
+`disable_log=1` the `hostjoin:` lines are not written; set `disable_log=0` to collect the hotjoin
+diagnostics in the plugin log.
 
 The `stable_checksum` option is what makes the save-and-rehost flow reliable: the host and every
 client exchange the same lobby checksum (`AAAA`) even if one of them regenerated the map cache more
@@ -199,9 +219,9 @@ plugin shows a Windows `Room password (empty = none)` prompt when the Host dialo
 The native `CreateMetaGameWindow` `HostPassEditBox` and `UsePasswordCheckBox` remain the game's own
 password controls; the plugin still reads them as a fallback when `password.gui` is not installed.
 The host hashes the plugin password with FNV-1a and sends only the hash in the discovery beacon,
-never the password itself. If no password field was ever read (for example an automatic rehost that
-creates the room without opening the dialog), the beacon advertises no plugin password so the room
-is still listed; the game's own native password, if any, is still enforced by the engine.
+never the password itself. If no password field was ever read, the beacon advertises no plugin
+password so the room is still listed; the game's own native password, if any, is still enforced by
+the engine.
 A client running this plugin that selects a beacon carrying a hash gets the plugin's independent
 Windows password dialog before the LAN join runs. The correct password joins; a wrong one keeps the
 dialog open with an error. The same gate compares the local player name with the selected host
@@ -215,26 +235,7 @@ beacon for the password prompt. If multiple protected beacons make the row ambig
 blocked rather than silently skipping verification. Identifiable native Internet Game rows still
 use the game's native join/password flow.
 
-`auto_rehost` adds the save half of that flow to the player-lost dialog. Victoria 2 has no hotjoin,
-so when a player is lost the session cannot continue: the host gets the vanilla "player lost" dialog
-with an extra **Rehost** button. Pressing it (or **Ctrl+Alt+R** at any time during the game) writes
-`r.v2` and returns the host to the multiplayer
-frontend (after `rehost_flush_frames` frames so the disconnect reaches the clients). The host then
-hosts again and loads `r.v2` **without any manual clicks**; every client
-also returns to the frontend, waits `client_join_delay_ms` and rejoins automatically. The host waits
-`host_lobby_wait_ms` in the lobby before pressing Play, so the clients have time to connect. The
-engine transfers the save from the host (there is no manual file copy). The save name is fixed and
-15 characters long so it fits the legacy short-string layout without heap allocation. The button is
-only active on the host; the clients are armed by the session role and the frontend tick. The
-startup save scan is seeded with the newest existing save copied to the same path the rehost will use
-(`mod/<mod>/save games/r.v2` when a mod is active, `save games/r.v2` otherwise) if the file is missing,
-because the lobby save list is built once at game startup. If the direct-join default
-address (`0x475500()+0x6C`) is empty after the session ends, the log line
-`rehost: auto-join address='…' last_entered='…'` shows it and the client cannot reconnect
-automatically; in that case the host and clients must join manually once so the address book is
-filled.
-
-The rehosted game starts in sync because the plugin rebuilds the global RNG on every machine before
+The reloaded game starts in sync because the plugin rebuilds the global RNG on every machine before
 the first daily comparison. The generator position (`g_rngCalls`) and the MT state are runtime
 globals, not part of the save: the host draws a few hundred times while it reloads and hosts again,
 so on day two the game compared 11992 against 12175 draws and showed the out-of-sync dialog. The
@@ -451,12 +452,10 @@ Set `disable_log=1` to silence this plugin's file log and plugin logger messages
 The existing `.log` file is left in place but is not appended while logging is
 disabled. Set it back to `0` to resume logging on the next launch.
 
-The host/join flow writes its own `hostjoin.log` in `z_CreatineCore\Logs`, the
-same folder as `v2dll_country_daily_optimizer.log`. It contains only the
-Rehost/Ctrl+Alt+R, stage-machine, lobby, join-address and player-lost lines,
-plus the `sync_realign:` / `sync_dump:` host-comparison dumps, so the host and
-each client can be compared directly. The same lines are also sent to the
-shared plugin log; set `hostjoin_log=0` to stop writing the dedicated file.
+Host/join diagnostics (LAN discovery, password UI, lobby and the
+`sync_realign:` / `sync_dump:` host-comparison dumps) are written to the shared
+plugin log `v2dll_country_daily_optimizer.log` in `z_CreatineCore\Logs`. The
+old dedicated `hostjoin.log` file and its option were removed.
 
 The plugin resolves every active game mod from `-mod=` / `-mod ` on the
 command line (values may contain spaces without quotes; each `.mod` file's
@@ -470,7 +469,7 @@ plugin DLL; `local_config=0` uses/creates the INI inside the active mod folder. 
 read from the local INI when the mod has none, or from the mod INI when it
 exists. The selected INI's folder also holds `v2dll_direct.ini`, and
 `great_nations_count_override` writes the active mod's `common/defines.lua`.
-Both logs always go to `z_CreatineCore\Logs`.
+The plugin log always goes to `z_CreatineCore\Logs`.
 
 Set `great_nations_count_override` to `1` through `32` to replace the active
 mod's `common/defines.lua` value for `GREAT_NATIONS_COUNT`. `0` disables the
@@ -769,3 +768,33 @@ prefetch as usual.
 
 These switches are experimental performance options. Compare daily tick times
 with the same save and speed setting before and after enabling them.
+
+## Hotjoin (late-join) - estado actual
+- Host: al detectar una conexion entrante en partida, pausa, guarda, sirve el save por TCP y muestra en el lobby la fila del invitado (bandera rebelde gris). Cuando el cliente elige pais la bandera se actualiza a ese pais en gris; solo cuando el cliente entra de verdad al lobby (CPlayerConnected nativo, conexion nueva real) la bandera pasa a clara y se habilita START.
+- hotjoin_auto_resume=0 por defecto: el host pulsa START manualmente. El gate START bloquea hasta que el invitado tiene pais y ha llegado al lobby (bandera clara).
+- Cliente: carga el save en la pantalla de seleccion, elige pais, entra automaticamente al lobby de la partida creando su propia sesion nativa (conexion real al host, sin simular la conexion), marca sus filas como arrived (banderas claras) y envia CPlayerConnected. El host conserva la fila/nodo del invitado durante la transicion (se ignora el leave transitorio del lobby frontend).
+- Se sincronizan las banderas humanas (app+0xAEC: pais del host=1, pais del invitado=2) y se elimina el nodo de jugador obsoleto del frontend en el cliente.
+- Header de transferencia de save (64 bytes, V2HJ) con identidad del host (id, pais, tag, nombre) para anadir al host al player list del cliente.
+
+## Hotjoin - iteracion final (kick/ban, OOS, IA, lobby)
+- Tab: dos botones por fila solo en el host y solo en filas ajenas: v2dll_kick (desconecta sin banear; llama a net vtable+0x40) y v2dll_ban (anade a la lista de baneados con FUN_009B1100 y luego desconecta). Las filas se emparejan con su jugador por el nombre mostrado (name/name_label), no por orden.
+- El contador y cola de la lista de jugadores (app+0x1C/+0x20) se mantienen al anadir el nodo del host en el cliente y al borrar el nodo obsoleto del frontend.
+- OOS: se descarta el aviso falso "(not checked)" cuando un vector solo tiene los 2 elementos del juego; al pulsar START y al entrar el cliente al lobby se reinicia el RNG global de forma determinista (semilla derivada de la fecha del mundo) en ambos lados.
+- Control humano: ademas de marcar human[country], se elimina el objeto IA del pais controlado por humano usando la misma secuencia nativa (erase del vector world+0xA4, destructor y free, +0x208=0).
+- El lobby del host se vuelve a mostrar periodicamente mientras el flujo hotjoin esta activo.
+
+## Hotjoin - reapertura real del lobby y chat
+- El lobby del host en partida se reabre con la misma rutina nativa que usa el juego al abrir el lobby: FUN_00694CA0 (RVA 0x294CA0) sobre el CIngameLobby (habilita background, muestra el lobby por CLobbyInterface +0x2C y enfoca lobby_chat_edit), ademas del show periodico mientras el flujo esta activo.
+- Se dejo de forzar app+0x60 cada frame: ese byte es el flag de refresco de UI que CGame::Update consume cerrando/reconstruyendo la ventana de chat (FUN_00651300/FUN_0064F850). Forzarlo impedia cerrar el chat con Tab en partidas hotjoin; ahora el toggle nativo de Tab (abrir/cerrar) funciona.
+- Si CStartGame::Execute falla momentaneamente en el cliente, se reintenta la entrada al lobby; y el host ya no cancela el flujo por la desaparicion breve del nodo del invitado despues de elegir pais.
+
+## Hotjoin - kick/ban en lobby y reingreso
+- ingamelobby.gui anade v2dll_ban junto a button_kick. El button_kick nativo del lobby ahora ejecuta KICK sin banear (interceptado en FUN_007746F0), el nuevo v2dll_ban banea (lista FUN_009B1100 + desconexion). En Tab siguen los dos botones.
+- El host puede pulsar START aunque el invitado ya no este (tras kick/desconexion) si ya habia llegado al lobby (bandera clara); el flujo solo se cancela automaticamente si el invitado aun estaba en gris/sin llegar.
+- El lobby del host se reabre con FUN_00694CA0 tambien periodicamente durante el flujo activo.
+
+## Hotjoin - kick/ban nativo del lobby de partida
+- El boton nativo button_kick del lobby de partida (FUN_00698660 -> FUN_00696360) ahora ejecuta KICK: se engancha FUN_00696360 (RVA 0x296360) y se salta solo la llamada a FUN_009B1100 (lista de baneados) mediante el hook de RVA 0x5B1100; el resto (quitar fila, desconectar con net vtable+0x40, avisos de salida) sigue siendo nativo.
+- El boton nuevo v2dll_ban de ingamelobby.gui ejecuta la misma rutina nativa con el baneo activado.
+- Si se expulsa a un invitado antes de que llegue (bandera gris), el flujo hotjoin se cancela y el host puede continuar/START; si ya habia llegado, el gate de START permite iniciar aunque el invitado ya no este.
+- Se quito la reapertura periodica de FUN_00694CA0 para no interferir con los clics del lobby; se llama una sola vez al iniciar el flujo.

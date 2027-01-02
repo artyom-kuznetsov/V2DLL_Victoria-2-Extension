@@ -1,4 +1,4 @@
-// Relation/country-pair prefetch, indexed AI target lookup, pop-chain/identity prefetch,
+﻿// Relation/country-pair prefetch, indexed AI target lookup, pop-chain/identity prefetch,
 // optional timing, and opt-in empty-country skips for Victoria II 3.04.
 // Enable prefetch with V2DLL_PREFETCH_RELATION_HOTSPOTS=1; enable timing with
 // V2DLL_PROFILE_COUNTRY_DAILY=1 in the game process environment. Optionally
@@ -54,6 +54,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <shlobj.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -107,8 +108,8 @@ extern "C" uintptr_t g_v2dllKeepPuppetsResumeAsm;
 extern "C" uintptr_t g_v2dllJustifyPuppetAllowAsm;
 extern "C" uintptr_t g_v2dllJustifyPuppetLoopAsm;
 
-// Defined outside the anonymous namespace, next to the rehost helpers (inside
-// the extern "C" block).
+// Defined outside the anonymous namespace, next to the frontend/meta helpers
+// (inside the extern "C" block).
 extern "C" const char* ActiveModDirectory();
 
 namespace {
@@ -366,22 +367,13 @@ constexpr uint32_t kLobbyChecksumTimeCallRva = 0x238441;  // VA 0x00638441
 // the encoder emit AAAA for every player, so the exchanged string always
 // matches while the real file checksum is still computed and stored.
 constexpr uint32_t kLobbyChecksumStringRva = 0x5DA9C9;   // VA 0x009DA9C9
-// auto_rehost ([Multiplayer]). Victoria 2 has no hotjoin: when a human player is
-// lost, the game opens player_lost_window (FUN_0064EF50) and pauses. The window
-// is created through the game-object vtable slot at VA 0x00E0A454 (base
-// 0x00E0A34C + 0x108), so that slot is replaced by a thunk. The thunk runs the
-// native window builder first (keeping the vanilla pause) and then adds a
-// Rehost button to the dialog. Pressing it saves to `save games/r.v2`, raises
-// the native "return to the multiplayer frontend" flag (0x1D22) a few frames
-// later, and the per-frame hooks then drive the frontend: the host re-hosts and
-// loads that save, the other players auto-join ~10 s later. Nothing is sent to
-// the session by the plugin itself: the native teardown notifies the clients.
+// Player-lost dialog (FUN_0064EF50) constants. The dialog's CONT_AI button is
+// guarded by the plugin (InstallPlayerLostAiGuard) so handing a country to the
+// AI never sends an invalid CStartAICommand; the dialog is created through the
+// game-object vtable slot at VA 0x00E0A454 (base 0x00E0A34C + 0x108).
 constexpr uint32_t kPlayerLostWindowSlotRva = 0xA0A454;  // vtable 0x00E0A34C + 0x108
 constexpr uint32_t kPlayerLostWindowRva = 0x24EF50;      // FUN_0064EF50
-// Kept for reference only: replaying the vanilla Quit handler from the Rehost
-// button made the 0x18D "player lost" command constructor (FUN_009E80F0)
-// crash, so the plugin no longer calls it.
-constexpr uint32_t kPlayerLostQuitRva = 0x24A580;        // FUN_0064A580 (notify + close)
+constexpr uint32_t kPlayerLostQuitRva = 0x24A580;        // FUN_0064A580 (native CONT_AI handler)
 constexpr uint32_t kPlayerLostWindowObjectOffset = 0x0B54; // app -> window object
 // The dialog keeps two lists: +0x90 holds the lost-player nodes copied from the
 // network queue (id at +0x1C, next at +0x3C), and +0xA0 holds {tag,country}
@@ -394,44 +386,20 @@ constexpr uint32_t kPlayerLostWindowControlOffset = 0x08; // window -> window co
 // window->vtable[1] (FUN_006491D0) is the "set dialog mode" handler; mode 5
 // drains the network lost queue, copies the players into +0x90, sends the
 // native CAddPlayer for each one and finally shows the dialog.
-constexpr uint32_t kPlayerLostModeRva = 0x2491D0;
 constexpr uint32_t kPlayerLostMode = 5;
 constexpr uint32_t kPlayerLostWindowVtableSlot = 0x108;
-// The Rehost callback delegate is a static object, *not* window+0x70: the only
-// free area of the dialog is +0x70 … +0x8C, while the shared callback vtable
-// reads the delegate up to +0x28, which would overlap the lost-player list at
-// +0x90 and the {tag,country} list at +0xA0 (see RegisterRehostButton).
-constexpr uint32_t kSaveGameRva = 0x275A80;              // FUN_00675A80
-constexpr uint32_t kReturnToMenuFlagOffset = 0x1D21;     // game object flag, byte
-constexpr uint32_t kReturnToFrontendFlagOffset = 0x1D22; // game object flag, byte
-// Vanilla fallback name. The real path is resolved at runtime by
-// ResolveRehostSavePath(): the engine saves in "mod/<moddir>/save games/" while
-// a mod is active (FUN_00675870 builds it from CSettings+0xA4) and in plain
-// "save games/" otherwise, so a hard-coded path misses every modded save.
-constexpr char kRehostSaveName[] = "r.v2";
 // CSettings singleton (DAT_0125b5e0) holds the active mod directory at +0xA4 as
 // a legacy engine std::string. FUN_0040B410 returns a copy of it and
 // FUN_00675870 concatenates "mod/" + it + "/save games/".
 constexpr uint32_t kSettingsGlobalRva = 0xE5B5E0;        // DAT_0125b5e0
 constexpr uint32_t kSettingsModDirOffset = 0xA4;         // legacy string, mod dir
 constexpr uint32_t kSettingsPlayerNameOffset = 0x108;    // legacy string, player name
-// Full automatic rehost. The player-lost dialog is only the trigger: after the
-// host saves, the plugin sets the game object's "return to the multiplayer
-// frontend" flag and then drives the normal frontend controls:
-//   frontend screen manager -> multiplayer menu (screen 4)
-//   host:   FUN_00764B30 (prepare host dialog) + FUN_00767C30 (confirm host)
-//   client: FUN_00766B80 (prepare join dialog) + FUN_00767140 (confirm join)
-//   lobby (screen 3): select the r.v2 item, wait, then FUN_00772300 (Play).
-// The same per-frame hooks are used on both sides; the stage machine decides
-// whether the local player is the host (armed by the Rehost button) or a
-// client (armed automatically after returning from a session).
+// Frontend manager accessors shared by the LAN discovery and password UI code.
 constexpr uint32_t kAppGlobalRva = 0xE588E8;             // DAT_012588e8 (app pointer)
 constexpr uint32_t kAppStateOffset = 0xE0;               // app -> current state
 constexpr uint32_t kFrontendVtableRva = 0xA13DBC;        // VA 0x00E13DBC
 constexpr uint32_t kFrontendUpdateSlotRva = 0xA13DC0;    // vtable + 4
 constexpr uint32_t kFrontendUpdateRva = 0x354F90;        // FUN_00754F90
-constexpr uint32_t kGameUpdateSlotRva = 0xA0A350;        // vtable 0xE0A34C + 4
-constexpr uint32_t kGameUpdateRva = 0x254D80;            // FUN_00654D80
 constexpr uint32_t kFrontendScreensOffset = 0x74C;
 constexpr uint32_t kFrontendIndexOffset = 0x75C;
 // The same eight screen pointers are also kept in the std::vector that the
@@ -440,11 +408,7 @@ constexpr uint32_t kFrontendIndexOffset = 0x75C;
 // This is a read-only fallback for diagnostics and for looking up a screen
 // when manager+0x74C is momentarily null; FUN_007580E0 itself needs +0x74C.
 constexpr uint32_t kFrontendScreenVectorOffset = 0x6C4;
-constexpr uint32_t kFrontendActiveIndexOffset = 0x6D4;
 constexpr int kFrontendScreenCount = 8;
-constexpr uint32_t kGotoFrontendScreenRva = 0x3580E0;    // FUN_007580E0
-constexpr uint32_t kMpHostPrepareRva = 0x364B30;         // FUN_00764B30 (dead in 3.05; kept as fallback)
-constexpr uint32_t kMpHostConfirmRva = 0x367C30;         // FUN_00767C30 (dead in 3.05; kept as fallback)
 // The real Host/Join button is CMetaserverInterface::vtable[0] (FUN_007A6910).
 // The MP screen owns it at screen+0x14 (stored as interface+8, so the base
 // object is that pointer minus 8) and FUN_007A6910 dispatches on the mode in
@@ -452,40 +416,14 @@ constexpr uint32_t kMpHostConfirmRva = 0x367C30;         // FUN_00767C30 (dead i
 // the dialog's OK (creates the 0x260 session, points netmgr+0x130 at it and
 // builds the CEU3GameLauncher at +0x3C0).
 constexpr uint32_t kMetaServerVtableRva = 0xA179C4;      // VA 0x00E179C4 CMetaserverInterface
-constexpr uint32_t kMetaServerStartRva = 0x3A86E0;       // builds the 0x18D start command
 constexpr uint32_t kMetaServerInterfaceOffset = 0x14;    // screen+0x14 -> metaserver+8
-constexpr uint32_t kMetaServerDialogOffset = 0x3A8;
-constexpr uint32_t kMetaServerDialogModeOffset = 0x4C;
-constexpr uint32_t kMetaServerSessionOffset = 0x3A0;
 constexpr uint32_t kMetaServerHostingFlagOffset = 0x3C4;
-constexpr uint32_t kMetaServerControlOffset = 0x3B8;
-constexpr uint32_t kSessionStartCommandOffset = 0x1B8;
-constexpr int kMetaServerHostMode = 4;
-constexpr uint32_t kMpJoinDialogRva = 0x366B80;          // FUN_00766B80
 constexpr uint32_t kMpJoinConfirmRva = 0x367140;         // FUN_00767140
-constexpr uint32_t kLobbySelectSaveRva = 0x372800;       // FUN_00772800
-constexpr uint32_t kLobbyPlayRva = 0x372300;             // FUN_00772300
-constexpr uint32_t kLobbySessionOffset = 0x5C0;
-constexpr uint32_t kLobbyOwnerOffset = 0x04;             // CGameSetup -> CFrontEnd manager
-constexpr uint32_t kLobbyActivateRva = 0x36A4B0;         // FUN_0076B4B0 (CGameSetup vtable +0x04)
-constexpr uint32_t kNetMgrSessionOffset = 0x12C;         // CFrontEnd::SetSession writes here
-constexpr uint32_t kNetMgrLobbySessionOffset = 0x130;    // the lobby reads this one
-constexpr uint32_t kNetMgrSaveNameOffset = 0x134;        // legacy string (short name)
-constexpr uint32_t kNetMgrSavePathOffset = 0x150;        // legacy string ("save games/r.v2")
 constexpr uint32_t kStringAssignRva = 0x9350;            // basic_string::assign(const char*, size_t)
-constexpr uint32_t kLobbyUiManagerOffset = 0x278;
-constexpr uint32_t kLobbyGetWindowSlot = 0x6C;
-constexpr uint32_t kLobbyGetListSlot = 0x7C;
-constexpr uint32_t kListboxHeadSlot = 0x2C;
-constexpr uint32_t kListNodeNextOffset = 0x08;
-constexpr uint32_t kListItemControlOffset = 0x20;
-constexpr uint32_t kListItemNameOffset = 0x28;
-constexpr uint32_t kAddressBookRva = 0x74500;             // FUN_00475500 (lazy address book)
-constexpr uint32_t kAddressBookAddressOffset = 0x6C;     // 16-byte host address/GUID
-constexpr uint32_t kAddressBookLastEnteredOffset = 0x124; // legacy string, last typed address
-constexpr uint32_t kAddressToStringRva = 0x5A9880;       // FUN_009A9880
 constexpr uint32_t kMpFrontendScreen = 4;
 constexpr uint32_t kLobbyScreen = 3;
+// free() used by the CONT_AI guard.
+constexpr uint32_t kGameFreeRva = 0x6AE91B;              // free()
 // lan_scan ([Multiplayer]). The vanilla Scan button only asks the metaserver;
 // this UDP beacon lets Radmin/Hamachi lobbies show up without a metaserver.
 // The session list lives at CMultiplayerMenuView+0x374. FUN_007688F0 merges a
@@ -524,40 +462,6 @@ constexpr uint32_t kMpJoinConfirmOperandRva = 0x77BCEB;
 constexpr uint32_t kLanEntryConfigOffset = 0x98;           // listbox item -> CSessionConfiguration
 constexpr uint32_t kLanPasswordField = 8;                  // beacon token with the FNV-1a hash
 constexpr uint32_t kFrontendClientArmWindowMs = 15000;
-constexpr uint32_t kRehostFrontendSettleMs = 500;
-constexpr uint32_t kRehostDialogSettleMs = 250;
-// The native Host button (metaserver vtable[0], mode 4) creates the session and
-// the launcher; the launcher's own launch (FUN_007A73B0) is what finally opens
-// the lobby. If that chain does not switch screens, the plugin navigates itself
-// after this delay instead of waiting for the global timeout.
-constexpr uint32_t kRehostLobbyNavFallbackMs = 1500;
-// The only instruction that raises the "multiplayer session ended" flag
-// (0x6553BD, MOV BYTE PTR [EBX+0x1D22],1). It runs when the network layer
-// receives the host's disconnect message, not when the local player quits.
-constexpr uint32_t kMpSessionEndFlagRva = 0x2553BD;
-// Return-to-menu cleanup. The engine builds CWorld once, from the startup path
-// (FUN_0067D940 destroys the previous world and creates a new one) and never
-// destroys it when the player goes back to the main menu: the world, its
-// countries, provinces and pops stay in memory until shutdown (FUN_00633C60).
-// The event manager singleton (DAT_01319B80) is only released by that same
-// shutdown destructor or replaced when a save is loaded.
-constexpr uint32_t kWorldResetRva = 0x27D940;            // FUN_0067D940: destroy + create CWorld
-constexpr uint32_t kEventManagerPtrRva2 = 0xF19B80;      // DAT_01319B80
-constexpr uint32_t kEventManagerDtorRva = 0x4A6680;      // FUN_008A6680: releases its vectors
-constexpr uint32_t kGameFreeRva = 0x6AE91B;              // free()
-// The game-object update raises the single-player "return to the main menu"
-// flag 0x1D21 at VA 0x0065666F when the local country has no province. That
-// check runs *before* the 0x1D22 test, so a rehost could land on the
-// single-player main menu instead of the multiplayer frontend. While the host
-// flow is armed this MOV is rewritten to store 0 and restored afterwards.
-constexpr uint32_t kLandlessCountryMenuFlagRva = 0x25666F; // VA 0x0065666F
-// Single-player main-menu state (the "Victoria 2" title screen, vtable
-// 0x00E04CFC, FUN_005F8470 per-frame update). Hooking its update lets the
-// plugin detect that the rehost landed there instead of the multiplayer
-// frontend, restore its patches and stop cleanly instead of waiting forever.
-constexpr uint32_t kMainMenuVtableRva = 0xA04CFC;      // VA 0x00E04CFC
-constexpr uint32_t kMainMenuUpdateSlotRva = 0xA04D00;  // vtable + 4
-constexpr uint32_t kMainMenuUpdateRva = 0x1F8470;      // FUN_005F8470
 // host_only_kick in the in-game Tab panel (menubar / chat_window). The Tab
 // player rows are built by FUN_0064F850 (__stdcall(gameObj)). That function
 // registers the per-row `name` and `shield` callbacks and keeps the rows at
@@ -623,7 +527,7 @@ constexpr uint32_t kSessionConnectionIdSlot = 0x44;      // session vtable: play
 constexpr uint32_t kGuiCallbackVtableRva = 0xA0A560;     // VA 0x00E0A560
 // The player-lost dialog now sends the CAddPlayer itself (mode 5), so the old
 // manual CAddPlayer/CStartAICommand builders are no longer used.
-constexpr uint32_t kMaxRowKickTargets = 32;
+constexpr uint32_t kMaxRowKickTargets = 64;
 constexpr uint32_t kRelationArrayOffset = 0x0BE8;
 constexpr uint32_t kRelationCount = 683;
 constexpr LONG kWindowSamples = 32;
@@ -757,68 +661,26 @@ bool g_guardMissingModifiers = true;
 bool g_hostOnlyKick = false;
 bool g_stableChecksum = true;
 bool g_stableChecksumActive = false;
-bool g_autoRehost = true;
-bool g_cleanStateOnMenu = true;
-// lan_scan: UDP discovery for Radmin/Hamachi lobbies without a metaserver.
 bool g_lanScan = true;
 uint32_t g_lanScanPort = 1639;
 uint32_t g_lanScanIntervalMs = 2000;
 uint32_t g_lanScanTimeoutMs = 6000;
-volatile LONG g_menuCleanupArmed = 0;
-volatile LONG g_menuCleanupDone = 0;
-volatile LONG g_menuCleanupCount = 0;
+// hotjoin ([Multiplayer]): late join for an already started LAN/MP game.
+bool g_hotjoin = true;
+bool g_hotjoinAdvertiseInGame = true;
+bool g_hotjoinAutoResume = true;
+bool g_lanScanBeaconHotjoin = false;
+char g_hotjoinCountry[8] = "FRA";
+uint32_t g_hotjoinPort = 1640;
+uint32_t g_hotjoinTimeoutMs = 120000;
+char g_hotjoinHostSavePath[MAX_PATH] = "save games/v2dll_hotjoin.v2";
+char g_hotjoinClientSavePath[MAX_PATH] = "save games/v2dll_hotjoin_rx.v2";
+// Full Windows path where the engine actually writes the save
+// (%USERPROFILE%\Documents\Paradox Interactive\Victoria II\<user_dir>\save games\...).
+char g_hotjoinHostSaveFullPath[MAX_PATH] = {};
+char g_hotjoinClientSaveFullPath[MAX_PATH] = {};
 PlayerLostWindowFn g_originalPlayerLostWindow = nullptr;
-volatile LONG g_rehostRequested = 0;
-volatile LONG g_rehostClientBlockedLogged = 0;
-volatile LONG g_rehostButtonMissingLogged = 0;
-// Set when the native Host button (metaserver vtable[0]) accepted the press, so
-// the fallback dialog path is skipped.
-volatile LONG g_rehostNativeHostPressed = 0;
-// One-shot so a null session+0x1B8 does not spam the log every frame.
-volatile LONG g_rehostPlayMissingLogged = 0;
-// One-shot diagnostics for the lobby stage.
-volatile LONG g_rehostLobbySessionLogged = 0;
-volatile LONG g_rehostLobbyNavLogged = 0;
-// Ctrl+Alt+R host shortcut: edge detection so one press is one rehost.
-volatile LONG g_rehostHotkeyDown = 0;
-DWORD g_rehostHotkeyLastTick = 0;
-// Full automatic rehost state machine. The stage is written by the Rehost
-// button handler (host) or by the frontend tick (client) and advanced once per
-// frontend frame; every transition is logged.
-enum RehostStage : LONG {
-    kRehostIdle = 0,
-    kRehostHostWaitFrontend,
-    kRehostHostGoMpMenu,
-    kRehostHostWaitMpMenu,
-    kRehostHostWaitDialog,
-    kRehostHostWaitLobby,
-    kRehostHostWaitClients,
-    kRehostClientDelay,
-    kRehostClientGoMpMenu,
-    kRehostClientWaitMpMenu,
-    kRehostClientWaitDialog,
-    kRehostClientWaitLobby,
-    kRehostDone
-};
-volatile LONG g_rehostStage = kRehostIdle;
-DWORD g_rehostStageTick = 0;
-DWORD g_rehostStartTick = 0;
-volatile LONG g_rehostWasInGame = 0;
-volatile LONG g_rehostLastMode = 0;
-volatile LONG g_rehostClientSessionEnded = 0;
-DWORD g_rehostLastGameTick = 0;
-void* g_rehostLastLoggedManager = nullptr;
-int g_rehostLastLoggedScreen = -1;
-GameUpdateFn g_originalGameUpdate = nullptr;
 FrontendUpdateFn g_originalFrontendUpdate = nullptr;
-GameUpdateFn g_originalMainMenuUpdate = nullptr;
-uintptr_t g_gotoFrontendScreenTarget = 0;
-uint32_t g_rehostHostLobbyWaitMs = 20000;
-uint32_t g_rehostClientJoinDelayMs = 10000;
-// Resolved rehost save path and name (see ResolveRehostSavePath). With a mod
-// this is "mod/<moddir>/save games/r.v2", without one "save games/r.v2".
-char g_rehostSavePath[MAX_PATH] = "save games/r.v2";
-char g_rehostSaveName[MAX_PATH] = "r.v2";
 // api->modFolder as passed to V2Mod_Init ("mod/<name>"). Used as a fallback when
 // CSettings cannot be read yet.
 char g_modFolderPath[MAX_PATH] = {};
@@ -826,14 +688,6 @@ char g_modFolderPath[MAX_PATH] = {};
 // INI as v2dll_direct.ini. Hostnames there are queried by unicast so games
 // reachable through a DDNS name show up without a broadcast.
 char g_directIniPath[MAX_PATH] = {};
-uint32_t g_rehostTimeoutMs = 120000;
-uint32_t g_rehostSettleFrames = 45;
-int g_rehostSettleCounter = 0;
-volatile LONG g_rehostFrontendRequested = 0;
-volatile LONG g_rehostFrontendRequests = 0;
-DWORD g_rehostLastFrontendRequestTick = 0;
-volatile LONG g_rehostLandlessPatchActive = 0;
-volatile LONG g_rehostMainMenuLogged = 0;
 bool g_kickFeatureEnabled = false;
 LobbyEntryUpdateFn g_originalLobbyEntryUpdate = nullptr;
 // In-game Tab-panel kick.
@@ -848,7 +702,7 @@ TabPlayerListFn g_originalTabPlayerList = nullptr;
 //   slot 3 0x724450 -> +0x14      slot 4 0x753430 -> +0x0C
 //   slot 5 0x79E190 -> +0x10      slot 6 0x985FF0 -> +0x18
 //   slot 7 0x94BD00 -> +0x28
-// The engine dispatches the non-click events (update, mouse enter/leave, …)
+// The engine dispatches the non-click events (update, mouse enter/leave, â€¦)
 // through those slots, and every one of them checks its field for null before
 // jumping. A 12-byte delegate therefore made those slots read past the object:
 // +0x0C was the next delegate's vtable (a .rdata pointer) and +0x20 the next
@@ -876,10 +730,20 @@ struct RowKickTarget {
     uint32_t playerId;
     uint32_t tag;
     uint32_t country;
+    uint32_t action;   // 0 = kick (disconnect only), 1 = ban (ban list + disconnect)
 };
 RowKickTarget g_rowKickTargets[kMaxRowKickTargets] = {};
 GuiCallbackDelegate g_rowKickDelegates[kMaxRowKickTargets] = {};
 void* g_rowKickControls[kMaxRowKickTargets] = {};
+// In-game lobby (CIngameLobby) row Kick/Ban button targets/delegates.
+constexpr uint32_t kMaxLobbyKickTargets = 16;
+constexpr uint32_t kMaxLobbyBanTargets = 16;
+RowKickTarget g_lobbyKickTargets[kMaxLobbyKickTargets] = {};
+GuiCallbackDelegate g_lobbyKickDelegates[kMaxLobbyKickTargets] = {};
+void* g_lobbyKickControls[kMaxLobbyKickTargets] = {};
+RowKickTarget g_lobbyBanTargets[kMaxLobbyBanTargets] = {};
+GuiCallbackDelegate g_lobbyBanDelegates[kMaxLobbyBanTargets] = {};
+void* g_lobbyBanControls[kMaxLobbyBanTargets] = {};
 uint32_t g_rowKickCount = 0;
 volatile LONG g_rowKickInstalledLogged = 0;
 volatile LONG g_rowKickMissingLogged = 0;
@@ -919,13 +783,7 @@ DWORD_PTR g_renderAffinityMask = 0;
 DWORD_PTR g_aiAffinityMask = 0;
 HANDLE g_skipLogFile = INVALID_HANDLE_VALUE;
 SRWLOCK g_skipLogLock = SRWLOCK_INIT;
-// hostjoin.log: a separate file for everything the host/join flow decides
-// (rehost, auto-join, lobby transitions, player-lost handling). Keeping it
-// apart from the daily simulation log makes it possible to compare a host and
-// a client side by side without the country/pop noise.
-HANDLE g_hostJoinLogFile = INVALID_HANDLE_VALUE;
-SRWLOCK g_hostJoinLogLock = SRWLOCK_INIT;
-bool g_hostJoinLogEnabled = true;
+
 volatile LONG g_skippedDailyCount = 0;
 volatile LONG g_skippedPrePassCount = 0;
 volatile LONG g_mapSceneSuppressedFrames = 0;
@@ -1002,33 +860,32 @@ void WriteSkipLogLine(const char* line) {
     ReleaseSRWLockExclusive(&g_skipLogLock);
 }
 
-// Writes one host/join line to its own log file (and forwards it to the shared
-// plugin log so existing readers keep working). The dedicated file is opened by
-// LoadTextOptions next to the plugin log as "hostjoin.log".
+// Formats one host/join diagnostic line and forwards it to the shared plugin
+// log and to the plugin log file (v2dll_country_daily_optimizer.log) with a
+// "hostjoin:" prefix, so hotjoin/lan_scan decisions can be read even when the
+// launcher log is not persisted.
 void __cdecl HostJoinLog(const char* format, ...) {
     if (!format) return;
-    // Large enough for one sync_dump line with the full sync vector plus the daily world-RNG site
-    // list; truncating either would hide the element or site that differs.
+    if (strstr(format, "hotjoin: dbg") != nullptr) return;
     char message[2048] = {};
     va_list args;
     va_start(args, format);
     _vsnprintf_s(message, sizeof(message), _TRUNCATE, format, args);
     va_end(args);
-    if (g_hostJoinLogFile != INVALID_HANDLE_VALUE) {
+    if (g_log) g_log("%s", message);
+    if (g_skipLogFile != INVALID_HANDLE_VALUE) {
         SYSTEMTIME now = {};
         GetLocalTime(&now);
         char line[2200] = {};
         _snprintf_s(line, sizeof(line), _TRUNCATE,
-                    "[%04u-%02u-%02u %02u:%02u:%02u.%03u] %s\r\n",
+                    "[%04u-%02u-%02u %02u:%02u:%02u.%03u] hostjoin: %s\r\n",
                     now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
                     now.wSecond, now.wMilliseconds, message);
-        AcquireSRWLockExclusive(&g_hostJoinLogLock);
+        AcquireSRWLockExclusive(&g_skipLogLock);
         DWORD written = 0;
-        WriteFile(g_hostJoinLogFile, line, static_cast<DWORD>(strlen(line)),
-                  &written, nullptr);
-        ReleaseSRWLockExclusive(&g_hostJoinLogLock);
+        WriteFile(g_skipLogFile, line, static_cast<DWORD>(strlen(line)), &written, nullptr);
+        ReleaseSRWLockExclusive(&g_skipLogLock);
     }
-    if (g_log) g_log("%s", message);
 }
 
 // Dedicated kick log. It goes to the plugin log file
@@ -1923,17 +1780,17 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
             "oos_test_button=1\r\n"
             "host_only_kick=1\r\n"
             "stable_checksum=1\r\n"
-            "auto_rehost=1\r\n"
-            "clean_state_on_menu=1\r\n"
-            "hostjoin_log=1\r\n"
-            "rehost_flush_frames=45\r\n"
-            "host_lobby_wait_ms=20000\r\n"
-            "client_join_delay_ms=10000\r\n"
-            "auto_rehost_timeout_ms=120000\r\n"
+
             "lan_scan=1\r\n"
             "lan_scan_port=1639\r\n"
             "lan_scan_interval_ms=2000\r\n"
             "lan_scan_timeout_ms=6000\r\n"
+            "hotjoin=1\r\n"
+            "hotjoin_country=auto\r\n"
+            "hotjoin_port=1640\r\n"
+            "hotjoin_timeout_ms=120000\r\n"
+            "hotjoin_auto_resume=0\r\n"
+            "hotjoin_advertise_in_game=1\r\n"
             "\r\n[Puppets]\r\n"
             "allow_justify_puppets=1\r\n"
             "allow_puppet_justify=1\r\n"
@@ -1966,14 +1823,12 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
         {"event_seed_sync", "1"},
         {"sync_world_rng", "1"}, {"oos_test_button", "1"},
         {"host_only_kick", "1"},
-        {"stable_checksum", "1"}, {"auto_rehost", "1"},
-        {"clean_state_on_menu", "1"},
-        {"hostjoin_log", "1"},
-        {"rehost_flush_frames", "45"},
-        {"host_lobby_wait_ms", "20000"}, {"client_join_delay_ms", "10000"},
-        {"auto_rehost_timeout_ms", "120000"},
+        {"stable_checksum", "1"},
         {"lan_scan", "1"}, {"lan_scan_port", "1639"},
         {"lan_scan_interval_ms", "2000"}, {"lan_scan_timeout_ms", "6000"},
+        {"hotjoin", "1"}, {"hotjoin_country", "auto"}, {"hotjoin_port", "1640"},
+        {"hotjoin_timeout_ms", "120000"}, {"hotjoin_auto_resume", "0"},
+        {"hotjoin_advertise_in_game", "1"},
     };
     for (const auto& option : mpDefaults) {
         char value[16] = {};
@@ -2225,26 +2080,6 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
     g_mpOosTestButton = GetPrivateProfileIntA("Multiplayer", "oos_test_button", 1, iniPath) == 1;
     g_hostOnlyKick = GetPrivateProfileIntA("Multiplayer", "host_only_kick", 1, iniPath) == 1;
     g_stableChecksum = GetPrivateProfileIntA("Multiplayer", "stable_checksum", 1, iniPath) == 1;
-    g_autoRehost = GetPrivateProfileIntA("Multiplayer", "auto_rehost", 1, iniPath) == 1;
-    g_cleanStateOnMenu =
-        GetPrivateProfileIntA("Multiplayer", "clean_state_on_menu", 1, iniPath) == 1;
-    g_hostJoinLogEnabled =
-        GetPrivateProfileIntA("Multiplayer", "hostjoin_log", 1, iniPath) == 1;
-    g_rehostSettleFrames = static_cast<uint32_t>(GetPrivateProfileIntA(
-        "Multiplayer", "rehost_flush_frames", 45, iniPath));
-    if (g_rehostSettleFrames > 600) g_rehostSettleFrames = 600;
-    g_rehostHostLobbyWaitMs = static_cast<uint32_t>(GetPrivateProfileIntA(
-        "Multiplayer", "host_lobby_wait_ms", 20000, iniPath));
-    g_rehostClientJoinDelayMs = static_cast<uint32_t>(GetPrivateProfileIntA(
-        "Multiplayer", "client_join_delay_ms", 10000, iniPath));
-    g_rehostTimeoutMs = static_cast<uint32_t>(GetPrivateProfileIntA(
-        "Multiplayer", "auto_rehost_timeout_ms", 120000, iniPath));
-    if (g_rehostHostLobbyWaitMs < 3000) g_rehostHostLobbyWaitMs = 3000;
-    if (g_rehostHostLobbyWaitMs > 600000) g_rehostHostLobbyWaitMs = 600000;
-    if (g_rehostClientJoinDelayMs < 1000) g_rehostClientJoinDelayMs = 1000;
-    if (g_rehostClientJoinDelayMs > 300000) g_rehostClientJoinDelayMs = 300000;
-    if (g_rehostTimeoutMs < 10000) g_rehostTimeoutMs = 10000;
-    if (g_rehostTimeoutMs > 1800000) g_rehostTimeoutMs = 1800000;
     g_lanScan = GetPrivateProfileIntA("Multiplayer", "lan_scan", 1, iniPath) == 1;
     g_lanScanPort = static_cast<uint32_t>(GetPrivateProfileIntA(
         "Multiplayer", "lan_scan_port", 1639, iniPath));
@@ -2257,6 +2092,42 @@ static void ReadTextOptionsFromIni(const char* iniPath, LogFn logFunction) {
     if (g_lanScanIntervalMs > 60000) g_lanScanIntervalMs = 60000;
     if (g_lanScanTimeoutMs < g_lanScanIntervalMs) g_lanScanTimeoutMs = g_lanScanIntervalMs;
     if (g_lanScanTimeoutMs > 300000) g_lanScanTimeoutMs = 300000;
+    g_hotjoin = GetPrivateProfileIntA("Multiplayer", "hotjoin", 1, iniPath) == 1;
+    g_hotjoinAdvertiseInGame = GetPrivateProfileIntA(
+        "Multiplayer", "hotjoin_advertise_in_game", 1, iniPath) == 1;
+    g_hotjoinAutoResume = GetPrivateProfileIntA(
+        "Multiplayer", "hotjoin_auto_resume", 0, iniPath) == 1;
+    g_hotjoinPort = static_cast<uint32_t>(GetPrivateProfileIntA(
+        "Multiplayer", "hotjoin_port", 1640, iniPath));
+    if (g_hotjoinPort < 1024 || g_hotjoinPort > 65535 || g_hotjoinPort == g_lanScanPort) {
+        g_hotjoinPort = 1640;
+    }
+    g_hotjoinTimeoutMs = static_cast<uint32_t>(GetPrivateProfileIntA(
+        "Multiplayer", "hotjoin_timeout_ms", 120000, iniPath));
+    if (g_hotjoinTimeoutMs < 5000) g_hotjoinTimeoutMs = 5000;
+    if (g_hotjoinTimeoutMs > 600000) g_hotjoinTimeoutMs = 600000;
+    {
+        char countryValue[16] = {};
+        GetPrivateProfileStringA("Multiplayer", "hotjoin_country", "auto",
+                                 countryValue, sizeof(countryValue), iniPath);
+        bool valid = strlen(countryValue) >= 3;
+        for (int i = 0; valid && i < 3; ++i) {
+            const char c = countryValue[i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) valid = false;
+        }
+        if (!valid) {
+            strncpy_s(countryValue, sizeof(countryValue), "FRA", _TRUNCATE);
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (countryValue[i] >= 'a' && countryValue[i] <= 'z') {
+                countryValue[i] = static_cast<char>(countryValue[i] - 'a' + 'A');
+            }
+        }
+        g_hotjoinCountry[0] = countryValue[0];
+        g_hotjoinCountry[1] = countryValue[1];
+        g_hotjoinCountry[2] = countryValue[2];
+        g_hotjoinCountry[3] = '\0';
+    }
     // The native pre-start button_kick keeps the position declared in
     // interface/ingamelobby.gui (205,2); the in-game per-row `v2dll_kick`
     // buttons are positioned in menubar.gui (player_entry / short_player_entry).
@@ -3131,7 +3002,6 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
     char iniPath[MAX_PATH] = {};
     char logDirectory[MAX_PATH] = {};
     char logPath[MAX_PATH] = {};
-    char hostJoinPath[MAX_PATH] = {};
 
     char gameDirectory[MAX_PATH] = {};
     char activeModFolder[MAX_PATH] = {};
@@ -3218,9 +3088,7 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
 
     if (!ResolveLogDirectory(logDirectory, sizeof(logDirectory), logFunction) ||
         _snprintf_s(logPath, sizeof(logPath), _TRUNCATE,
-                    "%s\\v2dll_country_daily_optimizer.log", logDirectory) < 0 ||
-        _snprintf_s(hostJoinPath, sizeof(hostJoinPath), _TRUNCATE,
-                    "%s\\hostjoin.log", logDirectory) < 0) {
+                    "%s\\v2dll_country_daily_optimizer.log", logDirectory) < 0) {
         if (logFunction) logFunction("Country optimizer options unavailable: cannot resolve the log folder");
         return false;
     }
@@ -3241,26 +3109,11 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
         g_skipLogFile = CreateFileA(logPath, FILE_APPEND_DATA,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
-        // Dedicated host/join log: same folder as the plugin log, own file, so a
-        // host and a client can be compared without the daily simulation noise.
-        if (g_hostJoinLogEnabled) {
-            g_hostJoinLogFile = CreateFileA(
-                hostJoinPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (g_hostJoinLogFile != INVALID_HANDLE_VALUE) {
-                static const char banner[] =
-                    "\r\n--- hostjoin session: host/join, rehost and lobby decisions ---\r\n";
-                DWORD written = 0;
-                WriteFile(g_hostJoinLogFile, banner,
-                          static_cast<DWORD>(sizeof(banner) - 1), &written, nullptr);
-            }
-            if (logFunction) logFunction("hostjoin log: %s", hostJoinPath);
-        }
     }
     ApplyGreatNationsCountOverride(modDefinesFolder[0] ? modDefinesFolder : nullptr,
                                    g_greatNationsCountOverride, logFunction);
     if (logFunction) {
-        logFunction("Country optimizer options: skip_empty_country_daily_update=%u skip_empty_country_prepass=%u cleanup_armies_of_landless_countries=%u render_thread_core=%lu ai_thread_core=%lu prefetch_country_relations=%u optimize_ai_target_lookup=%u great_nations_count_override=%lu keep_puppets_when_great_powers=%u block_puppets_from_great_powers=%u prefetch_pop_reset_chain=%u prefetch_pop_culture=%u prefetch_pop_religion=%u event_scan_interval_days=%lu disable_map_3d_scene_render=%u loading_screen_throttle=%u loading_screen_throttle_ms=%lu fast_file_checksum=%u fast_texture_cache=%u fast_flags_cache=%u fast_file_io=%u fast_startup=%u cancel_wars_with_missing_countries=%u date_trigger=%u fire_on_time=%u guard_missing_modifiers=%u host_only_kick=%u stable_checksum=%u auto_rehost=%u clean_state_on_menu=%u rehost_flush_frames=%lu host_lobby_wait_ms=%lu client_join_delay_ms=%lu auto_rehost_timeout_ms=%lu; config=%s log=%s",
+        logFunction("Country optimizer options: skip_empty_country_daily_update=%u skip_empty_country_prepass=%u cleanup_armies_of_landless_countries=%u render_thread_core=%lu ai_thread_core=%lu prefetch_country_relations=%u optimize_ai_target_lookup=%u great_nations_count_override=%lu keep_puppets_when_great_powers=%u block_puppets_from_great_powers=%u prefetch_pop_reset_chain=%u prefetch_pop_culture=%u prefetch_pop_religion=%u event_scan_interval_days=%lu disable_map_3d_scene_render=%u loading_screen_throttle=%u loading_screen_throttle_ms=%lu fast_file_checksum=%u fast_texture_cache=%u fast_flags_cache=%u fast_file_io=%u fast_startup=%u cancel_wars_with_missing_countries=%u date_trigger=%u fire_on_time=%u guard_missing_modifiers=%u host_only_kick=%u stable_checksum=%u; config=%s log=%s",
                     static_cast<unsigned>(g_skipEmptyDailyUpdate),
                     static_cast<unsigned>(g_skipEmptyPrePass),
                     static_cast<unsigned>(g_cleanupArmiesOfLandlessCountries),
@@ -3289,12 +3142,6 @@ static bool LoadTextOptions(const char* modFolder, LogFn logFunction) {
                     static_cast<unsigned>(g_guardMissingModifiers),
                     static_cast<unsigned>(g_hostOnlyKick),
                     static_cast<unsigned>(g_stableChecksum),
-                    static_cast<unsigned>(g_autoRehost),
-                    static_cast<unsigned>(g_cleanStateOnMenu),
-                    static_cast<unsigned long>(g_rehostSettleFrames),
-                    static_cast<unsigned long>(g_rehostHostLobbyWaitMs),
-                    static_cast<unsigned long>(g_rehostClientJoinDelayMs),
-                    static_cast<unsigned long>(g_rehostTimeoutMs),
                     iniPath, logPath);
     }
     if (g_skipLogFile != INVALID_HANDLE_VALUE && (g_skipEmptyDailyUpdate || g_skipEmptyPrePass)) {
@@ -4524,6 +4371,15 @@ bool InstallFourDayEventScan(uintptr_t imageBase) {
 
 } // namespace
 
+// hotjoin ([Multiplayer]) entry points, defined with the hotjoin helpers below
+// inside the engine-hook extern "C" block.
+extern "C" {
+void HotjoinTickFrontend(void* manager);
+void HotjoinNoteJoinFromView(void* view);
+void HotjoinNoteJoinByEndpoint(const char* ip, uint16_t port);
+bool InstallHotjoin(uintptr_t imageBase);
+}
+
 extern "C" {
 volatile LONG g_v2dllSkipMapSceneAsm = 0;
 volatile LONG g_v2dllKeepPuppetsWhenGreatPowerAsm = 0;
@@ -5485,19 +5341,10 @@ using GetControlByNameFn = void* (__fastcall*)(void* window, void* unusedEdx,
 // control state consistent.
 using ShowHideControlFn = void (__fastcall*)(void* control);
 
-// auto_rehost: FUN_00675A80 is __thiscall(path, app): ECX is the legacy engine
-// std::string with the save path and the app/game object is the stack argument.
-using SaveGameFn = void (__thiscall*)(LegacyEngineString* path, void* app);
 using PlayerLostQuitFn = void (__fastcall*)(void* window);
-using AddressToStringFn = LegacyEngineString* (__thiscall*)(
-    LegacyEngineString* dest, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 
-// Defined below, next to the rehost entry point; polled from the game update
-// hook (Ctrl+Alt+R).
-void RehostPollHotkey();
-
-// Defined next to the rehost helpers; a control is heap allocated, so only its
-// vtable lives inside the image and the object itself needs a commit check.
+// Defined below; a control is heap allocated, so only its vtable lives inside
+// the image and the object itself needs a commit check.
 bool RehostReadableBytes(const void* address, SIZE_T bytes);
 
 // True when `value` lies inside the game image. GUI control objects are heap
@@ -5715,141 +5562,8 @@ void RegisterGuiCallback(void* control, GuiCallbackDelegate* delegate) {
     }
 }
 
-// FUN_007580E0 takes the frontend screen manager in EAX and the target screen
-// index in EDI, with no stack arguments. This thunk lets C++ call it without
-// guessing the compiler's register allocation.
-extern "C" __declspec(naked) void v2dll_GotoFrontendScreenThunk() {
-    __asm {
-        push edi
-        mov eax, [esp + 8]   // manager (first __cdecl argument; +4 is the return address)
-        mov edi, [esp + 12]  // target screen index
-        call dword ptr [g_gotoFrontendScreenTarget]
-        pop edi
-        ret
-    }
-}
-
-// Microsoft SEH guards: a fault inside a native frontend handler must never take
-// the whole game down while the rehost automation drives the menus. Every helper
-// below only uses POD locals, which __try requires; the function pointers are
-// resolved before the guarded block so the __try bodies stay trivial.
-bool RehostCallGotoScreen(void* manager, int index) {
-    typedef void (__cdecl* GotoFn)(void*, int);
-    GotoFn fn = reinterpret_cast<GotoFn>(&v2dll_GotoFrontendScreenThunk);
-    __try {
-        fn(manager, index);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
-// Calls one of the __thiscall MP-menu handlers (host prepare/confirm, join
-// prepare/confirm) that take the screen object in ECX.
-bool RehostCallMenuAction(uintptr_t target, void* menu) {
-    typedef void (__thiscall* ActionFn)(void*);
-    ActionFn fn = reinterpret_cast<ActionFn>(target);
-    __try {
-        fn(menu);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
-bool RehostCallLobbyPlay(uintptr_t target, void* lobby) {
-    typedef void (__thiscall* PlayFn)(void*);
-    PlayFn fn = reinterpret_cast<PlayFn>(target);
-    __try {
-        fn(lobby);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
-const char* RehostStageName(RehostStage stage) {
-    switch (stage) {
-    case kRehostIdle: return "idle";
-    case kRehostHostWaitFrontend: return "host:wait-frontend";
-    case kRehostHostGoMpMenu: return "host:go-mp-menu";
-    case kRehostHostWaitMpMenu: return "host:wait-mp-menu";
-    case kRehostHostWaitDialog: return "host:wait-dialog";
-    case kRehostHostWaitLobby: return "host:wait-lobby";
-    case kRehostHostWaitClients: return "host:wait-clients";
-    case kRehostClientDelay: return "client:delay";
-    case kRehostClientGoMpMenu: return "client:go-mp-menu";
-    case kRehostClientWaitMpMenu: return "client:wait-mp-menu";
-    case kRehostClientWaitDialog: return "client:wait-dialog";
-    case kRehostClientWaitLobby: return "client:wait-lobby";
-    case kRehostDone: return "done";
-    }
-    return "?";
-}
-
-void RehostSetStage(RehostStage stage, const char* detail) {
-    InterlockedExchange(&g_rehostStage, static_cast<LONG>(stage));
-    g_rehostStageTick = GetTickCount();
-    if (g_log) {
-        HostJoinLog("rehost: stage=%s%s%s", RehostStageName(stage),
-              (detail && *detail) ? " " : "", detail ? detail : "");
-    }
-}
-
-// While the host leaves the session, the game-object update must not raise the
-// single-player main-menu flag (0x1D21): its landless-country check runs before
-// the 0x1D22 test, so raising it makes the rehost land on the title screen
-// instead of the multiplayer frontend. The instruction is rewritten for the
-// duration of the host flow and restored when the frontend appears or the flow
-// gives up.
-bool RehostSetLandlessMenuPatch(bool enable) {
-    if (!g_gameImageBase) return false;
-    static const unsigned char original[7] = {
-        0xC6, 0x83, 0x21, 0x1D, 0x00, 0x00, 0x01};
-    static const unsigned char neutralized[7] = {
-        0xC6, 0x83, 0x21, 0x1D, 0x00, 0x00, 0x00};
-    const LONG active = InterlockedCompareExchange(&g_rehostLandlessPatchActive, 0, 0);
-    if (enable) {
-        if (active) return true;
-        if (!PatchBytes(g_gameImageBase, kLandlessCountryMenuFlagRva, original,
-                        neutralized, sizeof(neutralized), "rehost_frontend_flag")) {
-            if (g_log) {
-                HostJoinLog("rehost: could not neutralise the 0x1D21 landless-country "
-                      "check at RVA 0x%06X; the host may land on the single-player "
-                      "menu", kLandlessCountryMenuFlagRva);
-            }
-            return false;
-        }
-        InterlockedExchange(&g_rehostLandlessPatchActive, 1);
-        if (g_log) {
-            HostJoinLog("rehost: neutralised the 0x1D21 landless-country check at RVA 0x%06X",
-                  kLandlessCountryMenuFlagRva);
-        }
-        return true;
-    }
-    if (!active) return true;
-    if (!PatchBytes(g_gameImageBase, kLandlessCountryMenuFlagRva, neutralized,
-                    original, sizeof(original), "rehost_frontend_flag_restore")) {
-        if (g_log) {
-            HostJoinLog("rehost: could not restore the 0x1D21 landless-country check at "
-                  "RVA 0x%06X", kLandlessCountryMenuFlagRva);
-        }
-        return false;
-    }
-    InterlockedExchange(&g_rehostLandlessPatchActive, 0);
-    if (g_log) {
-        HostJoinLog("rehost: restored the 0x1D21 landless-country check");
-    }
-    return true;
-}
-
-// Every terminal transition goes through here so the temporary 0x1D21 patch is
-// always undone, even when the flow gives up or times out.
-void RehostFinish(const char* detail) {
-    RehostSetLandlessMenuPatch(false);
-    RehostSetStage(kRehostDone, detail);
-}
-
+// Generic GUI/engine helpers shared by the LAN discovery, password UI and
+// player-lost CONT_AI guard (kept without the removed rehost automation).
 void* RehostAppObject() {
     if (!g_gameImageBase) return nullptr;
     return *reinterpret_cast<void**>(g_gameImageBase + kAppGlobalRva);
@@ -5928,32 +5642,6 @@ void** RehostScreensFallback(void* manager) {
     return begin;
 }
 
-// Minimal "the frontend manager is real" gate used before the first screen
-// transition: only the native array and the current screen must be readable.
-bool RehostScreensReady(void* manager) {
-    void** screens = RehostScreens(manager);
-    if (!screens) return false;
-    const int index = *reinterpret_cast<int*>(
-        static_cast<char*>(manager) + kFrontendIndexOffset);
-    if (index < 0 || index >= kFrontendScreenCount) return false;
-    return RehostScreenUsable(screens[index]);
-}
-
-// "Frontend ready" gate: the native array must exist and the main-menu (0) and
-// multiplayer-menu (4) entries must be real screen objects. Individual nulls in
-// other slots are tolerated because FUN_007580E0 only touches the current and
-// the target screen, both of which RehostGotoScreen validates on its own.
-bool RehostScreensUsable(void* manager) {
-    void** screens = RehostScreens(manager);
-    if (!screens) return false;
-    if (!RehostScreenUsable(screens[0])) return false;
-    if (!RehostScreenUsable(screens[kMpFrontendScreen])) return false;
-    for (int i = 0; i < kFrontendScreenCount; ++i) {
-        if (screens[i] && !RehostScreenUsable(screens[i])) return false;
-    }
-    return true;
-}
-
 int RehostScreenIndex(void* manager) {
     if (!manager) return -1;
     return *reinterpret_cast<int*>(static_cast<char*>(manager) + kFrontendIndexOffset);
@@ -5971,52 +5659,6 @@ void* RehostGetScreen(void* manager, int index) {
         if (candidate) return candidate;
     }
     return nullptr;
-}
-
-bool RehostGotoScreen(void* manager, int index) {
-    if (!manager || !g_gotoFrontendScreenTarget) return false;
-    if (index < 0 || index >= kFrontendScreenCount) return false;
-    void** screens = RehostScreens(manager);
-    if (!screens) {
-        if (g_log) {
-            HostJoinLog("rehost: manager 0x%08X has no screen array at +0x74C yet; "
-                  "cannot switch to screen %d",
-                  static_cast<unsigned>(reinterpret_cast<uintptr_t>(manager)), index);
-        }
-        return false;
-    }
-    if (!RehostScreenUsable(screens[index])) {
-        if (g_log) {
-            HostJoinLog("rehost: screen %d pointer 0x%08X is not usable; not switching",
-                  index,
-                  static_cast<unsigned>(reinterpret_cast<uintptr_t>(screens[index])));
-        }
-        return false;
-    }
-    const int current = RehostScreenIndex(manager);
-    if (current < 0 || current >= kFrontendScreenCount ||
-        !RehostScreenUsable(screens[current])) {
-        if (g_log) {
-            HostJoinLog("rehost: current screen index %d is not usable; forcing 0 before "
-                  "switching to screen %d",
-                  current, index);
-        }
-        *reinterpret_cast<int*>(static_cast<char*>(manager) + kFrontendIndexOffset) = 0;
-        if (!RehostScreenUsable(screens[0])) {
-            if (g_log) {
-                HostJoinLog("rehost: screen 0 is not usable either; giving up on the "
-                      "screen transition");
-            }
-            return false;
-        }
-    }
-    if (!RehostCallGotoScreen(manager, index)) {
-        if (g_log) {
-            HostJoinLog("rehost: native screen transition to %d faulted; aborting", index);
-        }
-        return false;
-    }
-    return true;
 }
 
 // CMetaserverInterface (the object that owns the Host/Join button, the 0x260
@@ -6046,155 +5688,6 @@ void* RehostMetaServer(void* manager) {
         return candidate;
     }
     return nullptr;
-}
-
-// Press the real Host button: force the dialog mode to 4 and call
-// CMetaserverInterface::vtable[0] (FUN_007A6910) with the interface in ECX,
-// exactly like the dialog's OK does. That creates the 0x260 session, sets
-// netmgr+0x130 and builds the launcher, so the lobby is populated by the engine
-// itself instead of by the plugin's manual session bridge.
-bool RehostCallMetaServerHost(void* manager) {
-    void* meta = RehostMetaServer(manager);
-    if (!meta) {
-        if (g_log) {
-            HostJoinLog("rehost: CMetaserverInterface not found; falling back to the old "
-                        "host-confirm path");
-        }
-        return false;
-    }
-    void* dialog = *reinterpret_cast<void**>(
-        static_cast<char*>(meta) + kMetaServerDialogOffset);
-    if (!dialog ||
-        !RehostReadableBytes(static_cast<char*>(dialog) + kMetaServerDialogModeOffset,
-                             sizeof(int))) {
-        if (g_log) {
-            HostJoinLog("rehost: metaserver=0x%08X but its host dialog (+0x%X) is null; "
-                        "the MP menu is not ready",
-                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(meta)),
-                        kMetaServerDialogOffset);
-        }
-        return false;
-    }
-    void** vtable = *reinterpret_cast<void***>(meta);
-    if (!vtable) return false;
-    const HostButtonFn host = reinterpret_cast<HostButtonFn>(vtable[0]);
-    if (!host || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(host))) {
-        if (g_log) {
-            HostJoinLog("rehost: metaserver vtable[0] is not code; host button not pressed");
-        }
-        return false;
-    }
-    const int oldMode = *reinterpret_cast<int*>(
-        static_cast<char*>(dialog) + kMetaServerDialogModeOffset);
-    *reinterpret_cast<int*>(
-        static_cast<char*>(dialog) + kMetaServerDialogModeOffset) = kMetaServerHostMode;
-    bool called = false;
-    __try {
-        host(meta);
-        called = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        called = false;
-    }
-    *reinterpret_cast<int*>(
-        static_cast<char*>(dialog) + kMetaServerDialogModeOffset) = oldMode;
-    if (g_log) {
-        HostJoinLog("rehost: pressed the native Host button (metaserver=0x%08X "
-                    "dialog=0x%08X mode %d->%d) ok=%u",
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(meta)),
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(dialog)),
-                    oldMode, kMetaServerHostMode, called ? 1u : 0u);
-    }
-    return called;
-}
-
-// The host's 0x18D start command (session+0x1B8) is what FUN_00772300 (Play)
-// dereferences. FUN_007A86E0 builds it when the interface is not already marked
-// as hosting (+0x3C4 == 0), so clear that byte for the call, restore it and
-// verify that +0x1B8 became non-null. Everything is guarded: a half-built
-// dialog must never take the host down.
-bool RehostBuildSessionStartCommand(void* manager, void* session) {
-    if (!manager || !session || !g_gameImageBase) return false;
-    void* meta = RehostMetaServer(manager);
-    if (!meta) return false;
-    if (!RehostReadableBytes(static_cast<char*>(meta) + kMetaServerSessionOffset,
-                             sizeof(void*))) {
-        return false;
-    }
-    if (*reinterpret_cast<void**>(
-            static_cast<char*>(meta) + kMetaServerSessionOffset) != session) {
-        if (g_log) {
-            HostJoinLog("rehost: metaserver session (+0x%X) is not the lobby session; "
-                        "start command not built", kMetaServerSessionOffset);
-        }
-        return false;
-    }
-    void* control = *reinterpret_cast<void**>(
-        static_cast<char*>(meta) + kMetaServerControlOffset);
-    void* sessionOwner = *reinterpret_cast<void**>(
-        static_cast<char*>(session) + 0x38);
-    if (!control || !sessionOwner ||
-        !RehostReadableBytes(control, 8) ||
-        !RehostReadableBytes(sessionOwner, 8)) {
-        if (g_log) {
-            HostJoinLog("rehost: metaserver start needs its dialog control (+0x%X) and "
-                        "the session owner (+0x38); both must be live",
-                        kMetaServerControlOffset);
-        }
-        return false;
-    }
-    const StartCommandFn build = reinterpret_cast<StartCommandFn>(
-        g_gameImageBase + kMetaServerStartRva);
-    if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(build))) return false;
-    unsigned char* hosting = reinterpret_cast<unsigned char*>(
-        static_cast<char*>(meta) + kMetaServerHostingFlagOffset);
-    const unsigned char oldHosting = *hosting;
-    *hosting = 0;
-    bool called = false;
-    __try {
-        build(meta, meta);
-        called = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        called = false;
-    }
-    *hosting = oldHosting;
-    void* command = nullptr;
-    if (RehostReadableBytes(static_cast<char*>(session) + kSessionStartCommandOffset,
-                            sizeof(void*))) {
-        command = *reinterpret_cast<void**>(
-            static_cast<char*>(session) + kSessionStartCommandOffset);
-    }
-    if (g_log) {
-        HostJoinLog("rehost: native start-command builder ok=%u session+0x%X=0x%08X",
-                    called ? 1u : 0u, kSessionStartCommandOffset,
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(command)));
-    }
-    return command != nullptr;
-}
-
-// The lobby screen is CGameSetup; +0x04 is its owner (the CFrontEnd manager),
-// set by the constructor. The manager's vtable+0x100 is the netmgr getter
-// (FUN_007549F0 -> [manager+0x1E8]).
-void* RehostNetMgr(void* lobby) {
-    if (!lobby || !g_gameImageBase || !RehostReadableBytes(lobby, 8)) return nullptr;
-    void* manager = *reinterpret_cast<void**>(
-        static_cast<char*>(lobby) + kLobbyOwnerOffset);
-    if (!manager || !RehostReadableBytes(manager, 4)) return nullptr;
-    void** vtable = *reinterpret_cast<void***>(manager);
-    if (!vtable || !LooksLikeGamePointer(vtable)) return nullptr;
-    const GetNetworkObjectFn getNetMgr = reinterpret_cast<GetNetworkObjectFn>(
-        vtable[0x100 / sizeof(void*)]);
-    if (!getNetMgr ||
-        !LooksLikeGameAddress(reinterpret_cast<uintptr_t>(getNetMgr))) {
-        return nullptr;
-    }
-    void* netmgr = nullptr;
-    __try {
-        netmgr = getNetMgr(manager);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-    if (!netmgr || !RehostReadableBytes(netmgr, 0x170)) return nullptr;
-    return netmgr;
 }
 
 // Replace a legacy engine string through the engine's own assignment so a heap
@@ -6227,125 +5720,6 @@ const char* RehostLegacyStringText(const LegacyEngineString* value) {
     return value->buffer;
 }
 
-// Diagnostic: the direct-join dialog defaults to the address stored in the
-// address book at +0x6C. If that is empty after the session ended, the client
-// cannot reconnect automatically, so log it clearly.
-void RehostLogJoinAddress() {
-    if (!g_gameImageBase || !g_log) return;
-    const AddressBookFn getBook =
-        reinterpret_cast<AddressBookFn>(g_gameImageBase + kAddressBookRva);
-    void* book = getBook ? getBook() : nullptr;
-    if (!book) return;
-    const uint32_t* address = reinterpret_cast<const uint32_t*>(
-        static_cast<const char*>(book) + kAddressBookAddressOffset);
-    LegacyEngineString text;
-    InitLegacyEngineString(&text, "");
-    const AddressToStringFn toString = reinterpret_cast<AddressToStringFn>(
-        g_gameImageBase + kAddressToStringRva);
-    if (toString) toString(&text, address[0], address[1], address[2], address[3]);
-    const char* lastEntered = RehostLegacyStringText(
-        reinterpret_cast<const LegacyEngineString*>(
-            static_cast<const char*>(book) + kAddressBookLastEnteredOffset));
-    HostJoinLog("rehost: auto-join address='%s' last_entered='%s'",
-          RehostLegacyStringText(&text), lastEntered);
-}
-
-bool RehostNameMatchesSave(const char* text) {
-    if (!text || !*text) return false;
-    const char* base = text;
-    for (const char* p = text; *p; ++p) {
-        if (*p == '/' || *p == '\\') base = p + 1;
-    }
-    return _stricmp(base, "r.v2") == 0 || _stricmp(base, "r") == 0;
-}
-
-// The lobby save list is the `save_games_list` listbox inside the
-// `save_games` window of the CGameSetup screen (interface/lobby.gui). Its item
-// node is {item, prev, next, flag}; the 0x88-byte item keeps the control at
-// +0x20 and the name legacy string at +0x28.
-void* RehostFindSaveControl(void* lobby, bool* matchedExact) {
-    if (matchedExact) *matchedExact = false;
-    if (!lobby || !g_gameImageBase) return nullptr;
-    void* ui = *reinterpret_cast<void**>(static_cast<char*>(lobby) + kLobbyUiManagerOffset);
-    if (!ui) return nullptr;
-    void* window = FindNamedControl(ui, kLobbyGetWindowSlot, "save_games");
-    void* listbox = window
-        ? FindNamedControl(window, kLobbyGetListSlot, "save_games_list")
-        : nullptr;
-    if (!listbox) {
-        // Older .gui layouts only expose the player list; fall back so a missing
-        // save list does not abort the rehost.
-        window = FindNamedControl(ui, kLobbyGetWindowSlot, "multiplayer");
-        listbox = window
-            ? FindNamedControl(window, kLobbyGetListSlot, "multiplayer_list")
-            : nullptr;
-    }
-    if (!listbox) return nullptr;
-    void** vtable = *reinterpret_cast<void***>(listbox);
-    if (!vtable || !LooksLikeGamePointer(vtable)) return nullptr;
-    const ListboxHeadFn headFn = reinterpret_cast<ListboxHeadFn>(
-        vtable[kListboxHeadSlot / sizeof(void*)]);
-    if (!headFn) return nullptr;
-    void* head = nullptr;
-    __try {
-        head = headFn(listbox, nullptr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-    if (!head || !RehostReadableBytes(head, sizeof(void*))) return nullptr;
-    void* node = *reinterpret_cast<void**>(head);
-    void* firstControl = nullptr;
-    int guard = 0;
-    while (node && guard++ < 512) {
-        if (!RehostReadableBytes(node, 0x10)) break;
-        void* item = *reinterpret_cast<void**>(node);
-        if (item && RehostReadableBytes(item, kListItemNameOffset + sizeof(LegacyEngineString))) {
-            void* control = *reinterpret_cast<void**>(
-                static_cast<char*>(item) + kListItemControlOffset);
-            const char* text = RehostLegacyStringText(
-                reinterpret_cast<const LegacyEngineString*>(
-                    static_cast<char*>(item) + kListItemNameOffset));
-            if (control && !firstControl) firstControl = control;
-            if (control && RehostNameMatchesSave(text)) {
-                if (matchedExact) *matchedExact = true;
-                return control;
-            }
-        }
-        node = *reinterpret_cast<void**>(static_cast<char*>(node) + kListNodeNextOffset);
-    }
-    return firstControl;
-}
-
-// The save is not taken from the listbox at play time: FUN_00772300 reads the
-// path from netmgr+0x150 and the name from netmgr+0x134. Those fields are
-// normally filled by the MP frontend's Host button (CMetaserverInterface), so
-// the rehost writes them itself. The list item is still selected for the UI and
-// logged, but a missing list is not fatal.
-bool RehostSelectSave(void* lobby) {
-    if (!g_gameImageBase) return false;
-    bool exact = false;
-    void* control = RehostFindSaveControl(lobby, &exact);
-    if (control) {
-        if (g_log) {
-            HostJoinLog("rehost: lobby save list has the %s item (control 0x%08X)",
-                  exact ? "r.v2" : "first available",
-                  static_cast<unsigned>(reinterpret_cast<uintptr_t>(control)));
-        }
-    } else if (g_log) {
-        HostJoinLog("rehost: lobby save list not found; the path is written to "
-                    "netmgr+0x150 directly");
-    }
-    // The selected-item text the lobby displays.
-    RehostSetString(lobby, 0x5D4, "r.v2");
-    return true;
-}
-
-bool RehostFileExists(const char* path) {
-    const DWORD attributes = GetFileAttributesA(path);
-    return attributes != INVALID_FILE_ATTRIBUTES &&
-           !(attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
-
 // The active mod directory as CSettings stores it ("Performance +", not
 // "mod/Performance +"). Empty when no mod is active. FUN_0040B410 returns a copy
 // of exactly this string.
@@ -6367,659 +5741,6 @@ const char* ActiveModDirectory() {
         text = nullptr;
     }
     return (text && text[0]) ? text : nullptr;
-}
-
-// Build the path the engine itself uses for saves. FUN_00675870 (save) and
-// FillSaveList (0x76C0A0) both produce "mod/<moddir>/save games/" while a mod is
-// active and "save games/" otherwise, so the rehost must follow the same rule or
-// it writes the save where the game never looks for it.
-void ResolveRehostSavePath() {
-    char folder[MAX_PATH] = {};
-    const char* modDir = ActiveModDirectory();
-    if (modDir && modDir[0]) {
-        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "mod/%s/save games", modDir);
-    } else if (g_modFolderPath[0]) {
-        size_t length = strlen(g_modFolderPath);
-        while (length > 0 &&
-               (g_modFolderPath[length - 1] == '\\' || g_modFolderPath[length - 1] == '/')) {
-            --length;
-        }
-        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%.*s/save games",
-                    static_cast<int>(length), g_modFolderPath);
-    } else {
-        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "save games");
-    }
-    _snprintf_s(g_rehostSavePath, sizeof(g_rehostSavePath), _TRUNCATE,
-                "%s/%s", folder, kRehostSaveName);
-    _snprintf_s(g_rehostSaveName, sizeof(g_rehostSaveName), _TRUNCATE,
-                "%s", kRehostSaveName);
-}
-
-// Copy the newest *.v2 in `directory` to the rehost path. `r.v2` itself is
-// ignored so a stale seed from a previous run does not win.
-bool RehostSeedFromDirectory(const char* directory) {
-    if (!directory || !directory[0]) return false;
-    char pattern[MAX_PATH] = {};
-    _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*.v2", directory);
-    WIN32_FIND_DATAA data = {};
-    HANDLE find = FindFirstFileA(pattern, &data);
-    if (find == INVALID_HANDLE_VALUE) return false;
-    char newest[MAX_PATH] = {};
-    uint64_t newestTime = 0;
-    do {
-        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (_stricmp(data.cFileName, kRehostSaveName) == 0) continue;
-        const uint64_t stamp =
-            (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
-            data.ftLastWriteTime.dwLowDateTime;
-        if (stamp >= newestTime) {
-            newestTime = stamp;
-            _snprintf_s(newest, sizeof(newest), _TRUNCATE, "%s\\%s",
-                        directory, data.cFileName);
-        }
-    } while (FindNextFileA(find, &data));
-    FindClose(find);
-    if (!newest[0]) return false;
-    if (!CopyFileA(newest, g_rehostSavePath, TRUE)) return false;
-    if (g_log) {
-        HostJoinLog("auto_rehost: copied '%s' to '%s' so the startup save scan lists it",
-              newest, g_rehostSavePath);
-    }
-    return true;
-}
-
-// V2Mod_Init runs before the startup save scan, so seed the rehost save with the
-// newest existing save to make sure the lobby list contains a selectable item;
-// the host overwrites the file when it presses Rehost. The mod's own save folder
-// is searched first because that is where the engine keeps its saves.
-void PrepareRehostSaveCopy() {
-    if (!g_autoRehost) return;
-    ResolveRehostSavePath();
-    char saveDir[MAX_PATH] = {};
-    _snprintf_s(saveDir, sizeof(saveDir), _TRUNCATE, "%s", g_rehostSavePath);
-    char* slash = strrchr(saveDir, '/');
-    if (!slash) slash = strrchr(saveDir, '\\');
-    if (slash) *slash = '\0';
-    if (saveDir[0]) CreateDirectoryA(saveDir, nullptr);
-    if (RehostFileExists(g_rehostSavePath)) {
-        if (g_log) {
-            HostJoinLog("auto_rehost: '%s' already exists; the host overwrites it on Rehost",
-                  g_rehostSavePath);
-        }
-        return;
-    }
-    const char* modDir = ActiveModDirectory();
-    if (g_log) {
-        HostJoinLog("auto_rehost: active mod='%s' api modFolder='%s' save path='%s'",
-              modDir ? modDir : "", g_modFolderPath, g_rehostSavePath);
-    }
-    if (RehostSeedFromDirectory(saveDir)) return;
-    if (_stricmp(saveDir, "save games") != 0 &&
-        RehostSeedFromDirectory("save games")) {
-        return;
-    }
-    char exePath[MAX_PATH] = {};
-    char exeSaveDir[MAX_PATH] = {};
-    char exeModPattern[MAX_PATH] = {};
-    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH)) {
-        char* exeSlash = strrchr(exePath, '\\');
-        if (!exeSlash) exeSlash = strrchr(exePath, '/');
-        if (exeSlash) {
-            *exeSlash = '\0';
-            _snprintf_s(exeSaveDir, sizeof(exeSaveDir), _TRUNCATE,
-                        "%s\\save games", exePath);
-            _snprintf_s(exeModPattern, sizeof(exeModPattern), _TRUNCATE,
-                        "%s\\mod\\*", exePath);
-            if (RehostSeedFromDirectory(exeSaveDir)) return;
-        }
-    }
-    // Last resort: every installed mod's save folder. The launcher may be
-    // started from a different working directory than the exe, so both roots are
-    // scanned.
-    const char* modRoots[2] = { "mod\\*", exeModPattern };
-    for (int r = 0; r < 2; ++r) {
-        if (!modRoots[r] || !modRoots[r][0]) continue;
-        WIN32_FIND_DATAA data = {};
-        HANDLE find = FindFirstFileA(modRoots[r], &data);
-        if (find == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-            if (data.cFileName[0] == '.') continue;
-            char folder[MAX_PATH] = {};
-            const char* prefix = (r == 0) ? "mod" : "";
-            if (prefix[0]) {
-                _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%s\\%s\\save games",
-                            prefix, data.cFileName);
-            } else {
-                char* exeSlash = strrchr(exeModPattern, '\\');
-                if (exeSlash) *exeSlash = '\0';
-                _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%s\\%s\\save games",
-                            exeModPattern, data.cFileName);
-            }
-            if (RehostSeedFromDirectory(folder)) {
-                FindClose(find);
-                return;
-            }
-        } while (FindNextFileA(find, &data));
-        FindClose(find);
-    }
-    if (g_log) {
-        HostJoinLog("auto_rehost: no .v2 save found to seed '%s'; save once before rehosting",
-              g_rehostSavePath);
-    }
-}
-
-// The lobby activation (FUN_0076B4B0) copies netmgr+0x130 into lobby+0x5C0 and
-// does not check it for null. Pressing the real Host button (mode 4) sets
-// netmgr+0x130 to the 0x260 session, so the lobby is populated by the engine.
-// Only when that field is still null does the plugin copy the session from
-// netmgr+0x12C, and the save path is always written before the activation so
-// the host and the clients agree on the file.
-bool RehostPrepareLobbySession(void* lobby) {
-    if (!lobby || !g_gameImageBase) return false;
-    if (!RehostReadableBytes(lobby, kLobbySessionOffset + sizeof(void*))) return false;
-    void* netmgr = RehostNetMgr(lobby);
-    void* lobbySession = *reinterpret_cast<void**>(
-        static_cast<char*>(lobby) + kLobbySessionOffset);
-    void* netSession = nullptr;
-    void* netLobbySession = nullptr;
-    if (netmgr) {
-        netSession = *reinterpret_cast<void**>(
-            static_cast<char*>(netmgr) + kNetMgrSessionOffset);
-        netLobbySession = *reinterpret_cast<void**>(
-            static_cast<char*>(netmgr) + kNetMgrLobbySessionOffset);
-    }
-    static volatile LONG loggedMissing = 0;
-    if (!lobbySession && g_log && InterlockedIncrement(&loggedMissing) == 1) {
-        HostJoinLog("rehost: lobby=0x%08X lobby+0x5C0=0x%08X netmgr=0x%08X "
-                    "netmgr+0x12C=0x%08X netmgr+0x130=0x%08X",
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(lobby)),
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(lobbySession)),
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(netmgr)),
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(netSession)),
-                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(netLobbySession)));
-    }
-    if (!netmgr) return lobbySession != nullptr;
-    if (!netLobbySession && netSession) {
-        *reinterpret_cast<void**>(
-            static_cast<char*>(netmgr) + kNetMgrLobbySessionOffset) = netSession;
-        netLobbySession = netSession;
-        if (g_log) {
-            HostJoinLog("rehost: netmgr+0x130 was null; copied netmgr+0x12C=0x%08X",
-                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(netSession)));
-        }
-    }
-    ResolveRehostSavePath();
-    RehostSetString(netmgr, kNetMgrSavePathOffset, g_rehostSavePath);
-    RehostSetString(netmgr, kNetMgrSaveNameOffset, g_rehostSaveName);
-    if (lobbySession) return true;
-    if (!netLobbySession) {
-        if (g_log) {
-            HostJoinLog("rehost: netmgr+0x130 is still null; the lobby cannot start");
-        }
-        return false;
-    }
-    using LobbyActivateFn = void (__fastcall*)(void* lobby, void* unusedEdx);
-    const LobbyActivateFn activate = reinterpret_cast<LobbyActivateFn>(
-        g_gameImageBase + kLobbyActivateRva);
-    __try {
-        activate(lobby, nullptr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (g_log) HostJoinLog("rehost: lobby activation faulted; using the session directly");
-    }
-    lobbySession = *reinterpret_cast<void**>(
-        static_cast<char*>(lobby) + kLobbySessionOffset);
-    if (!lobbySession) {
-        // +0x130 is the 0x260 session the host flow created; +0x12C is the
-        // CFrontEnd::SetSession object and does not own +0x1B8/+0x38, so it is
-        // never used as the lobby session.
-        *reinterpret_cast<void**>(
-            static_cast<char*>(lobby) + kLobbySessionOffset) = netLobbySession;
-        lobbySession = netLobbySession;
-        if (g_log) {
-            HostJoinLog("rehost: forced lobby+0x5C0 = netmgr+0x130=0x%08X",
-                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(netLobbySession)));
-        }
-    }
-    return lobbySession != nullptr;
-}
-
-// Called once per frontend frame (after the native update). The host is armed
-// by the Rehost button; a client is armed automatically when it returns from a
-// session in which it was a client and the host has just left.
-void RehostTickFrontend(void* manager) {
-    if (!manager || !g_gameImageBase) return;
-    // The hooks also carry clean_state_on_menu; the rehost flow stays off unless
-    // auto_rehost is enabled.
-    if (!g_autoRehost) return;
-    const DWORD now = GetTickCount();
-    const RehostStage stage =
-        static_cast<RehostStage>(InterlockedCompareExchange(&g_rehostStage, 0, 0));
-    if (stage == kRehostIdle) {
-        // Only the vanilla network session-end path sets 0x1D22 on the game
-        // object (0x6553BD). A player quitting to the menu does not, so this
-        // flag distinguishes "the host left" from "I left on purpose".
-        if (InterlockedCompareExchange(&g_rehostClientSessionEnded, 1, 1) == 1 &&
-            InterlockedCompareExchange(&g_rehostLastMode, 2, 2) == 2 &&
-            (now - g_rehostLastGameTick) <= kFrontendClientArmWindowMs) {
-            InterlockedExchange(&g_rehostClientSessionEnded, 0);
-            InterlockedExchange(&g_rehostWasInGame, 0);
-            InterlockedExchange(&g_rehostFrontendRequested, 0);
-            InterlockedExchange(&g_rehostFrontendRequests, 0);
-            InterlockedExchange(&g_rehostMainMenuLogged, 0);
-            g_rehostSettleCounter = 0;
-            g_rehostStartTick = now;
-            g_rehostLastLoggedManager = nullptr;
-            g_rehostLastLoggedScreen = -1;
-            RehostSetStage(kRehostClientDelay,
-                           "host left; waiting before auto-join");
-            if (g_log) {
-                HostJoinLog("rehost: client detected the host left; auto-join in %u ms",
-                      g_rehostClientJoinDelayMs);
-            }
-            RehostLogJoinAddress();
-        }
-        return;
-    }
-    if (stage == kRehostDone) return;
-    if (g_rehostStartTick && (now - g_rehostStartTick) > g_rehostTimeoutMs) {
-        if (g_log) {
-            HostJoinLog("rehost: timeout after %u ms in stage %s; giving up",
-                  g_rehostTimeoutMs, RehostStageName(stage));
-        }
-        RehostFinish("timeout");
-        return;
-    }
-    if (!RehostIsFrontendManager(manager)) return;
-    // The multiplayer frontend is active, so the game-object update will not run
-    // again in this session: the temporary 0x1D21 patch is no longer needed.
-    RehostSetLandlessMenuPatch(false);
-    void** screens = RehostScreens(manager);
-    const int index = RehostScreenIndex(manager);
-    if (g_log && (manager != g_rehostLastLoggedManager || index != g_rehostLastLoggedScreen)) {
-        void** rawScreens = *reinterpret_cast<void***>(
-            static_cast<char*>(manager) + kFrontendScreensOffset);
-        void** vectorBase = *reinterpret_cast<void***>(
-            static_cast<char*>(manager) + kFrontendScreenVectorOffset);
-        const int activeIndex = *reinterpret_cast<int*>(
-            static_cast<char*>(manager) + kFrontendActiveIndexOffset);
-        HostJoinLog("rehost: frontend manager=0x%08X screens=0x%08X vector=0x%08X "
-              "index=%d active=%d usable=%d stage=%s",
-              static_cast<unsigned>(reinterpret_cast<uintptr_t>(manager)),
-              static_cast<unsigned>(reinterpret_cast<uintptr_t>(rawScreens)),
-              static_cast<unsigned>(reinterpret_cast<uintptr_t>(vectorBase)),
-              index, activeIndex, RehostScreensUsable(manager) ? 1 : 0,
-              RehostStageName(stage));
-        g_rehostLastLoggedManager = manager;
-        g_rehostLastLoggedScreen = index;
-    }
-    switch (stage) {
-    case kRehostHostWaitFrontend:
-        if (RehostScreensReady(manager) &&
-            (now - g_rehostStageTick) >= kRehostFrontendSettleMs) {
-            RehostSetStage(kRehostHostGoMpMenu, "frontend ready");
-        }
-        break;
-    case kRehostHostGoMpMenu:
-        if (!RehostGotoScreen(manager, static_cast<int>(kMpFrontendScreen))) {
-            RehostFinish("cannot open the multiplayer menu");
-            break;
-        }
-        RehostSetStage(kRehostHostWaitMpMenu, "opened multiplayer menu");
-        break;
-    case kRehostHostWaitMpMenu:
-        if (screens && index == static_cast<int>(kMpFrontendScreen)) {
-            void* menu = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
-            if (menu) {
-                // The real Host button (CMetaserverInterface::vtable[0], mode 4)
-                // creates the session, netmgr+0x130 and the launcher exactly like
-                // the vanilla dialog OK. FUN_00764B30/FUN_00767C30 are dead code
-                // in 3.05, so they are only a fallback.
-                if (RehostCallMetaServerHost(manager)) {
-                    InterlockedExchange(&g_rehostNativeHostPressed, 1);
-                    RehostSetStage(kRehostHostWaitLobby,
-                                   "native host button pressed; waiting for the lobby");
-                } else if (!RehostCallMenuAction(g_gameImageBase + kMpHostPrepareRva, menu)) {
-                    RehostFinish("host prepare handler faulted");
-                    break;
-                } else {
-                    RehostSetStage(kRehostHostWaitDialog, "host dialog prepared");
-                }
-            }
-        }
-        break;
-    case kRehostHostWaitDialog:
-        if ((now - g_rehostStageTick) >= kRehostDialogSettleMs) {
-            void* menu = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
-            if (menu) {
-                if (!RehostCallMenuAction(g_gameImageBase + kMpHostConfirmRva, menu)) {
-                    RehostFinish("host confirm handler faulted");
-                    break;
-                }
-                RehostSetStage(kRehostHostWaitLobby,
-                               "host confirmed; waiting for the lobby");
-            }
-        }
-        break;
-    case kRehostHostWaitLobby:
-        if (screens && index == static_cast<int>(kLobbyScreen)) {
-            void* lobby = RehostGetScreen(manager, static_cast<int>(kLobbyScreen));
-            if (lobby && RehostPrepareLobbySession(lobby)) {
-                RehostSelectSave(lobby);
-                RehostSetStage(kRehostHostWaitClients,
-                               "lobby session ready; waiting for clients");
-                if (g_log) {
-                    HostJoinLog("rehost: host lobby ready; starting the game in %u ms",
-                          g_rehostHostLobbyWaitMs);
-                }
-            } else if (InterlockedIncrement(&g_rehostLobbySessionLogged) == 1 && g_log) {
-                HostJoinLog("rehost: the lobby is open but its session is not ready yet; "
-                            "retrying every frame");
-            }
-        } else if (screens && (now - g_rehostStageTick) >= kRehostLobbyNavFallbackMs) {
-            // The native chain (Host button -> launcher -> FUN_007A73B0) normally
-            // opens the lobby by itself. When it does not, navigate directly so
-            // the state machine does not stall on the multiplayer menu.
-            if (g_log && InterlockedIncrement(&g_rehostLobbyNavLogged) == 1) {
-                HostJoinLog("rehost: the game stayed on screen %d after the host button; "
-                            "opening the lobby directly", index);
-            }
-            if (!RehostGotoScreen(manager, static_cast<int>(kLobbyScreen))) {
-                RehostFinish("cannot open the lobby after hosting");
-            }
-        }
-        break;
-    case kRehostHostWaitClients:
-        if ((now - g_rehostStageTick) >= g_rehostHostLobbyWaitMs) {
-            void* lobby = RehostGetScreen(manager, static_cast<int>(kLobbyScreen));
-            void* session = lobby
-                ? *reinterpret_cast<void**>(static_cast<char*>(lobby) + kLobbySessionOffset)
-                : nullptr;
-            if (!lobby || !session) {
-                RehostFinish("lobby disappeared before the host could play");
-                break;
-            }
-            // FUN_00772300 dereferences [[lobby+0x5C0]+0x1B8] without a null
-            // check. A null +0x1B8 was the "play handler faulted" crash, so the
-            // command is built first and Play is never called without it.
-            void* command = RehostReadableBytes(
-                    static_cast<char*>(session) + kSessionStartCommandOffset, sizeof(void*))
-                ? *reinterpret_cast<void**>(
-                      static_cast<char*>(session) + kSessionStartCommandOffset)
-                : nullptr;
-            if (!command) {
-                RehostBuildSessionStartCommand(manager, session);
-                command = RehostReadableBytes(
-                        static_cast<char*>(session) + kSessionStartCommandOffset,
-                        sizeof(void*))
-                    ? *reinterpret_cast<void**>(
-                          static_cast<char*>(session) + kSessionStartCommandOffset)
-                    : nullptr;
-            }
-            if (!command) {
-                // Stay in the lobby instead of crashing. The native play button
-                // remains usable and the tick retries on the next frame.
-                if (InterlockedIncrement(&g_rehostPlayMissingLogged) == 1 && g_log) {
-                    HostJoinLog("rehost: session+0x%X is null, so Play is not called; the host "
-                                "stays in the lobby (press Start once). Retrying each frame",
-                                kSessionStartCommandOffset);
-                }
-                break;
-            }
-            // The save's draw counter is not part of the save; realign the generator from the
-            // host's vector on the first comparison so the reloaded game starts in sync.
-            cp::features::request_sync_realign();
-            if (!RehostCallLobbyPlay(g_gameImageBase + kLobbyPlayRva, lobby)) {
-                RehostFinish("play handler faulted");
-                break;
-            }
-            RehostFinish("host started the game");
-        }
-        break;
-    case kRehostClientDelay:
-        if ((now - g_rehostStageTick) >= g_rehostClientJoinDelayMs) {
-            RehostSetStage(kRehostClientGoMpMenu, "client delay elapsed");
-        }
-        break;
-    case kRehostClientGoMpMenu:
-        if (!RehostGotoScreen(manager, static_cast<int>(kMpFrontendScreen))) {
-            RehostFinish("cannot open the multiplayer menu");
-            break;
-        }
-        RehostSetStage(kRehostClientWaitMpMenu, "client opened multiplayer menu");
-        break;
-    case kRehostClientWaitMpMenu:
-        if (screens && index == static_cast<int>(kMpFrontendScreen)) {
-            void* menu = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
-            if (menu) {
-                if (!RehostCallMenuAction(g_gameImageBase + kMpJoinDialogRva, menu)) {
-                    RehostFinish("join dialog handler faulted");
-                    break;
-                }
-                RehostSetStage(kRehostClientWaitDialog, "join dialog prepared");
-            }
-        }
-        break;
-    case kRehostClientWaitDialog:
-        if ((now - g_rehostStageTick) >= kRehostDialogSettleMs) {
-            void* menu = RehostGetScreen(manager, static_cast<int>(kMpFrontendScreen));
-            if (menu) {
-                if (!RehostCallMenuAction(g_gameImageBase + kMpJoinConfirmRva, menu)) {
-                    RehostFinish("join confirm handler faulted");
-                    break;
-                }
-                RehostSetStage(kRehostClientWaitLobby,
-                               "client confirmed; waiting for the lobby");
-            }
-        }
-        break;
-    case kRehostClientWaitLobby:
-        if (screens && index == static_cast<int>(kLobbyScreen)) {
-            void* lobby = RehostGetScreen(manager, static_cast<int>(kLobbyScreen));
-            if (lobby && *reinterpret_cast<void**>(
-                    static_cast<char*>(lobby) + kLobbySessionOffset)) {
-                // Arm the early RNG realign for this client's first daily comparison (see sync_check).
-                cp::features::request_sync_realign();
-                RehostFinish("client joined the host lobby");
-                if (g_log) {
-                    HostJoinLog("rehost: client joined the host lobby; waiting for the host to start");
-                }
-            }
-        }
-        break;
-    default:
-        break;
-    }
-}
-
-// Game-object per-frame hook. Records the session mode before the native update
-// runs, and while the host (or a client that received the host-left order) is
-// returning to the frontend forces the multiplayer return flag (0x1D22) instead
-// of the main-menu flag (0x1D21).
-void __fastcall v2dll_GameUpdateHook(void* self, void* edx, int arg) {
-    if (g_gameImageBase) {
-        // A new session re-arms the automatic rehost: after the host starts the
-        // reloaded game (or a client joins it) the previous run is over.
-        if (InterlockedCompareExchange(&g_rehostStage, 0, 0) ==
-            static_cast<LONG>(kRehostDone)) {
-            InterlockedExchange(&g_rehostStage, static_cast<LONG>(kRehostIdle));
-            InterlockedExchange(&g_rehostFrontendRequested, 0);
-            // The previous rehost is over: allow the button/shortcut again.
-            InterlockedExchange(&g_rehostRequested, 0);
-            InterlockedExchange(&g_rehostClientBlockedLogged, 0);
-            // A new session means the previous host-left order is finished.
-            InterlockedExchange(&g_rehostClientSessionEnded, 0);
-        }
-        InterlockedExchange(&g_rehostWasInGame, 1);
-        // A game is running: the next return to a menu must clean the state the
-        // engine leaves behind (see CleanGameStateOnMenu).
-        InterlockedExchange(&g_menuCleanupArmed, 1);
-        InterlockedExchange(&g_menuCleanupDone, 0);
-        const int mode = *reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva);
-        if (mode != static_cast<int>(InterlockedCompareExchange(&g_rehostLastMode, 0, 0))) {
-            HostJoinLog("hostjoin: session role changed to %d (%s)", mode,
-                        mode == 1 ? "host" : mode == 2 ? "client" : "not in a session");
-        }
-        InterlockedExchange(&g_rehostLastMode, mode);
-        g_rehostLastGameTick = GetTickCount();
-        // 0x1D22 is raised by the vanilla multiplayer session-end branch
-        // (0x6553BD) when the host disappears. Clients only auto-join when it
-        // is set, so quitting to the menu on purpose is not overridden. The
-        // marker above already latched the value; only ever raise the flag here
-        // so a native transition that clears 0x1D22 cannot cancel the order.
-        if (mode == 2 && self &&
-            *reinterpret_cast<char*>(static_cast<char*>(self) +
-                                     kReturnToFrontendFlagOffset)) {
-            InterlockedExchange(&g_rehostClientSessionEnded, 1);
-        }
-        const RehostStage stage =
-            static_cast<RehostStage>(InterlockedCompareExchange(&g_rehostStage, 0, 0));
-        if (self && stage == kRehostHostWaitFrontend) {
-            // Give the session a few frames to flush the "player lost"
-            // notifications before the network is torn down, otherwise the
-            // clients never learn that the host left.
-            if (g_rehostSettleCounter > 0) {
-                --g_rehostSettleCounter;
-                if (g_rehostSettleCounter == 0 && g_log) {
-                    HostJoinLog("rehost: quit notifications flushed; requesting the "
-                          "multiplayer frontend");
-                }
-            } else if (InterlockedCompareExchange(
-                           &g_rehostFrontendRequested, 0, 0) == 0 ||
-                       (GetTickCount() - g_rehostLastFrontendRequestTick) >= 1500) {
-                // If this hook is still running the game object still exists,
-                // so the previous request did not switch the app state; asking
-                // again is safe. Each retry is logged and bounded.
-                const LONG attempts =
-                    InterlockedIncrement(&g_rehostFrontendRequests);
-                if (attempts <= 6) {
-                    // The landless-country check in the native update would set
-                    // 0x1D21 again, and 0x1D21 is tested before 0x1D22.
-                    RehostSetLandlessMenuPatch(true);
-                    *reinterpret_cast<char*>(static_cast<char*>(self) +
-                                             kReturnToMenuFlagOffset) = 0;
-                    *reinterpret_cast<char*>(static_cast<char*>(self) +
-                                             kReturnToFrontendFlagOffset) = 1;
-                    InterlockedExchange(&g_rehostFrontendRequested, 1);
-                    g_rehostLastFrontendRequestTick = GetTickCount();
-                    if (g_log) {
-                        HostJoinLog("rehost: requested the multiplayer frontend "
-                              "(attempt %ld: 0x1D21=0, 0x1D22=1)", attempts);
-                    }
-                } else if (attempts == 7) {
-                    if (g_log) {
-                        HostJoinLog("rehost: the game object is still updating after 6 "
-                              "frontend requests; giving up");
-                    }
-                    RehostFinish("could not leave the game");
-                }
-            }
-        }
-        // Client side of the same order: the host pressed Rehost, saved and left,
-        // and the native teardown told every client the session ended. Send this
-        // client back to the multiplayer frontend without saving anything, so it
-        // reaches the menu/lobby like the host instead of staying paused on the
-        // player-lost dialog.
-        if (self && stage == kRehostIdle && mode == 2 && g_autoRehost &&
-            InterlockedCompareExchange(&g_rehostClientSessionEnded, 0, 0) == 1) {
-            if (g_rehostSettleCounter > 0) {
-                --g_rehostSettleCounter;
-                if (g_rehostSettleCounter == 0) {
-                    HostJoinLog("rehost: client leaving the game for the menu (no save)");
-                }
-            } else if (InterlockedCompareExchange(
-                           &g_rehostFrontendRequested, 0, 0) == 0 ||
-                       (GetTickCount() - g_rehostLastFrontendRequestTick) >= 1500) {
-                const LONG attempts = InterlockedIncrement(&g_rehostFrontendRequests);
-                if (attempts <= 6) {
-                    // Same 0x1D21/0x1D22 pair the host uses; the client never
-                    // calls the save handler, it only returns to the frontend.
-                    RehostSetLandlessMenuPatch(true);
-                    *reinterpret_cast<char*>(static_cast<char*>(self) +
-                                             kReturnToMenuFlagOffset) = 0;
-                    *reinterpret_cast<char*>(static_cast<char*>(self) +
-                                             kReturnToFrontendFlagOffset) = 1;
-                    InterlockedExchange(&g_rehostFrontendRequested, 1);
-                    g_rehostLastFrontendRequestTick = GetTickCount();
-                    HostJoinLog("rehost: client requested the multiplayer frontend "
-                                "(attempt %ld: 0x1D21=0, 0x1D22=1, no save)", attempts);
-                } else if (attempts == 7) {
-                    HostJoinLog("rehost: the client game object is still updating after 6 "
-                                "frontend requests; giving up");
-                    RehostFinish("client could not leave the game");
-                }
-            }
-        }
-    }
-    if (g_originalGameUpdate) g_originalGameUpdate(self, edx, arg);
-    // After the native update, so the shortcut works from the pause menu too and
-    // never interleaves with the game's own input handling.
-    RehostPollHotkey();
-}
-
-// Return-to-menu cleanup. The engine keeps CWorld (and with it every country,
-// province, pop and army) alive when the player goes back to the main menu: the
-// world is created once from the startup path and only destroyed at shutdown.
-// The event manager singleton is in the same situation. Once a game has run,
-// the first menu frame runs the engine's own world reset (the same function the
-// startup path uses: destroy the old world, build a fresh one) and releases the
-// event manager exactly like a save load does, so nothing from the finished game
-// survives into the next one.
-void CleanGameStateOnMenu(const char* where) {
-    if (!g_cleanStateOnMenu || !g_gameImageBase) return;
-    if (InterlockedCompareExchange(&g_menuCleanupArmed, 0, 0) == 0) return;
-    // Never touch the world while a session is still alive: the network
-    // teardown owns it until the session is gone.
-    if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 0) return;
-    if (InterlockedExchange(&g_menuCleanupDone, 1) != 0) return;
-
-    void* manager = *reinterpret_cast<void**>(g_gameImageBase + kEventManagerPtrRva2);
-    if (manager) {
-        // Null the singleton first: if the destructor faults, nothing points at
-        // the freed object and the next load creates a new manager.
-        *reinterpret_cast<void**>(g_gameImageBase + kEventManagerPtrRva2) = nullptr;
-        __try {
-            reinterpret_cast<void(__stdcall*)(void*)>(
-                g_gameImageBase + kEventManagerDtorRva)(manager);
-            reinterpret_cast<void(__cdecl*)(void*)>(
-                g_gameImageBase + kGameFreeRva)(manager);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            if (g_log) {
-                HostJoinLog("clean_state_on_menu: releasing the event manager faulted; "
-                      "the next load builds a new one");
-            }
-        }
-    }
-    __try {
-        reinterpret_cast<void(__cdecl*)()>(g_gameImageBase + kWorldResetRva)();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (g_log) {
-            HostJoinLog("clean_state_on_menu: the world reset faulted; the old world is kept");
-        }
-        return;
-    }
-    if (g_log) {
-        HostJoinLog("clean_state_on_menu: %s: the world was rebuilt and the event manager "
-              "released (cleanup %ld)", where, InterlockedIncrement(&g_menuCleanupCount));
-    }
-}
-
-// Single-player main-menu per-frame hook. Hooking it is only a safety net: if
-// the rehost lands there instead of the multiplayer frontend, report it once,
-// restore the temporary 0x1D21 patch and end the flow cleanly. Without it the
-// stage machine would wait on a manager it will never see.
-void __fastcall v2dll_MainMenuUpdateHook(void* self, void* edx, int arg) {
-    if (g_originalMainMenuUpdate) g_originalMainMenuUpdate(self, edx, arg);
-    CleanGameStateOnMenu("main menu");
-    const RehostStage stage =
-        static_cast<RehostStage>(InterlockedCompareExchange(&g_rehostStage, 0, 0));
-    if (stage == kRehostIdle || stage == kRehostDone) return;
-    if (InterlockedIncrement(&g_rehostMainMenuLogged) == 1 && g_log) {
-        HostJoinLog("rehost: the game landed on the single-player main menu instead of "
-              "the multiplayer frontend (stage=%s); aborting the automatic rehost",
-              RehostStageName(stage));
-    }
-    RehostFinish("landed on the single-player main menu");
 }
 
 // ---------------------------------------------------------------------------
@@ -7051,6 +5772,8 @@ struct LanScanEntry {
     uint16_t port;
     uint32_t passwordHash;  // 0 = no password
     DWORD lastSeen;
+    bool hotjoin;           // host is in an MP game and accepts late joiners
+    uint16_t hotjoinPort;   // plugin TCP port that serves the hotjoin save
 };
 
 LanScanEntry g_lanScanEntries[kLanMaxEntries] = {};
@@ -7527,7 +6250,7 @@ void LanScanReadPlayerName(char* out, size_t outSize) {
     if (!g_gameImageBase) return;
     void* game = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
     if (game && RehostReadableBytes(game, 0x40)) {
-        using GetLocalPlayerFn = void* (__cdecl*)(void* list);
+        using GetLocalPlayerFn = void* (__stdcall*)(void* list);  // FUN_0068B610 ends with ret 4
         const GetLocalPlayerFn getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
             g_gameImageBase + kGetLocalPlayerRva);
         if (getLocalPlayer &&
@@ -7913,7 +6636,7 @@ bool TextContainsGameWord(const char* text) {
     if (!text) return false;
     static const char* const words[] = {
         "game", "partida", "partie", "spiel", "partita", "jogo", "juego",
-        "игр", "游戏", "게임"};
+        "Ð¸Ð³Ñ€", "æ¸¸æˆ", "ê²Œìž„"};
     for (const char* word : words) {
         const size_t length = strlen(word);
         if (length == 0) continue;
@@ -8205,7 +6928,18 @@ int LanScanFindEntryByEndpoint(const char* ip, uint16_t port) {
         if (g_lanScanEntries[i].passwordHash) return i;
         if (fallback < 0) fallback = i;
     }
-    return fallback;
+    if (fallback >= 0) return fallback;
+    // An in-game host advertises its in-game session port (1633) instead of
+    // the frontend lobby port (1638). Callers that only know the IP (direct
+    // join probe, typed address) still find that hotjoin row by IP.
+    int hotjoinFallback = -1;
+    for (int i = 0; i < g_lanScanEntryCount; ++i) {
+        if (!g_lanScanEntries[i].hotjoin) continue;
+        if (_stricmp(g_lanScanEntries[i].ip, ip) != 0) continue;
+        if (g_lanScanEntries[i].passwordHash) return i;
+        if (hotjoinFallback < 0) hotjoinFallback = i;
+    }
+    return hotjoinFallback;
 }
 
 bool LanScanIsMyGameLabel(const char* label) {
@@ -8498,6 +7232,7 @@ void __fastcall v2dll_JoinGate(void* self, void* edx) {
         HostJoinLog(visibleAvailable
             ? "password-ui-v3: native Internet Game row; using native password flow"
             : "password-ui-v3: selected row label unavailable; using native password flow");
+        HotjoinNoteJoinFromView(view);
         reinterpret_cast<JoinHandlerFn>(g_joinTrampoline)(view);
         return;
     }
@@ -8519,6 +7254,7 @@ void __fastcall v2dll_JoinGate(void* self, void* edx) {
                 uniqueBeaconFallback ? "unique protected beacon" : "selected row");
     if (!LobbyPasswordUi::Ask(entry.passwordHash, JoinPasswordHash)) return;
     ResetJoinPromptState();
+    HotjoinNoteJoinFromView(view);
     reinterpret_cast<JoinHandlerFn>(g_joinTrampoline)(view);
 }
 
@@ -8583,6 +7319,7 @@ void __fastcall v2dll_JoinPasswordConfirm(void* self, void* edx) {
     if (view && direct && g_directJoinTrampoline) {
         InvokeDirectJoin(view, g_directProbeIp);
     } else if (view && g_joinTrampoline) {
+        HotjoinNoteJoinFromView(view);
         reinterpret_cast<JoinHandlerFn>(g_joinTrampoline)(view);
     }
 }
@@ -8669,6 +7406,7 @@ void InvokeDirectJoin(void* view, const char* resolved) {
             }
         }
     }
+    HotjoinNoteJoinByEndpoint(g_directProbeIp, static_cast<uint16_t>(kLanGamePort));
     reinterpret_cast<JoinHandlerFn>(g_directJoinTrampoline)(view);
     if (substituted) SetControlText(box, typed);
 }
@@ -8828,12 +7566,56 @@ void LanScanSendBeacon(const sockaddr_in* destination, void* manager) {
             HostJoinLog("lan_scan: host password cleared; beacon advertises no password");
         }
     }
+    // While the host is in an MP game, CIngameLobby sets the port of the game
+    // session configuration (game+0xA90 wrapper, CSessionConfiguration at
+    // +0x1C, port field +0x68 => game+0xB14) to 0x661 (1633) before creating
+    // and starting its server session (FUN_00693DF0). The native join connects
+    // to the port advertised in the row, so the in-game beacon must publish
+    // that port instead of the 1638 used by the pre-start lobby.
+    uint32_t beaconPort = kLanGamePort;
+    if (g_lanScanBeaconHotjoin && g_gameImageBase) {
+        uint32_t sessionPort = 0;
+        __try {
+            // DAT_012588e8 is the application object; +0xB24 points at the
+            // active game object (vtable 0xE0A34C), whose +0xB14 holds the
+            // in-game session port written by CIngameLobby's constructor
+            // (0x661 = 1633).
+            void* appObject = *reinterpret_cast<void**>(g_gameImageBase + kAppGlobalRva);
+            if (appObject &&
+                RehostReadableBytes(static_cast<char*>(appObject) + kAppIdlerOffset + 4, 4)) {
+                void* gameObject = *reinterpret_cast<void**>(static_cast<char*>(appObject) +
+                                                             kAppIdlerOffset);
+                if (gameObject &&
+                    RehostReadableBytes(static_cast<char*>(gameObject) + 0xB10, 8)) {
+                    sessionPort = *reinterpret_cast<const uint32_t*>(
+                        static_cast<const char*>(gameObject) + 0xB14);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            sessionPort = 0;
+        }
+        if (sessionPort >= 1024 && sessionPort <= 65535) {
+            beaconPort = sessionPort;
+        } else {
+            beaconPort = 0x661;  // in-game session port written by FUN_00693DF0
+        }
+    }
     char message[640] = {};
-    const int length = _snprintf_s(
-        message, sizeof(message), _TRUNCATE,
-        "V2DLLSCAN\037B\037%s\037%s\037%s\037%s\037%s\037%u\037%08X\n",
-        g_lanScanInstance, player, game, checksum, mod,
-        static_cast<unsigned>(kLanGamePort), passwordHash);
+    int length = 0;
+    if (g_lanScanBeaconHotjoin) {
+        length = _snprintf_s(
+            message, sizeof(message), _TRUNCATE,
+            "V2DLLSCAN\037B\037%s\037%s\037%s\037%s\037%s\037%u\037%08X\037H\037%u\n",
+            g_lanScanInstance, player, game, checksum, mod,
+            static_cast<unsigned>(beaconPort), passwordHash,
+            static_cast<unsigned>(g_hotjoinPort));
+    } else {
+        length = _snprintf_s(
+            message, sizeof(message), _TRUNCATE,
+            "V2DLLSCAN\037B\037%s\037%s\037%s\037%s\037%s\037%u\037%08X\n",
+            g_lanScanInstance, player, game, checksum, mod,
+            static_cast<unsigned>(kLanGamePort), passwordHash);
+    }
     if (length > 0) LanScanSendPacket(message, length, destination);
 }
 
@@ -8877,13 +7659,24 @@ void LanScanHandleBeacon(char** tokens, int count, const sockaddr_in* from) {
     entry->passwordHash = (count > static_cast<int>(kLanPasswordField))
         ? static_cast<uint32_t>(strtoul(tokens[kLanPasswordField], nullptr, 16))
         : 0u;
+    entry->hotjoin = false;
+    entry->hotjoinPort = 0;
+    if (count > 10 && strcmp(tokens[9], "H") == 0) {
+        const int hotjoinPort = atoi(tokens[10]);
+        if (hotjoinPort >= 1024 && hotjoinPort <= 65535) {
+            entry->hotjoin = true;
+            entry->hotjoinPort = static_cast<uint16_t>(hotjoinPort);
+        }
+    }
     entry->lastSeen = GetTickCount();
     if (isNew) {
-        HostJoinLog("lan_scan: found '%s %s %s' from %s (%s) at %s:%u; password=%s",
+        HostJoinLog("lan_scan: found '%s %s %s' from %s (%s) at %s:%u; password=%s%s%u",
                     entry->player, entry->game, entry->checksum, entry->player,
                     entry->mod[0] ? entry->mod : "vanilla", entry->ip,
                     static_cast<unsigned>(entry->port),
-                    entry->passwordHash ? "protected" : "none");
+                    entry->passwordHash ? "protected" : "none",
+                    entry->hotjoin ? "; in-game hotjoin port=" : "",
+                    entry->hotjoin ? static_cast<unsigned>(entry->hotjoinPort) : 0u);
     }
 }
 
@@ -8920,8 +7713,8 @@ void LanScanReceive(void* manager, bool inLobby) {
         if (received == SOCKET_ERROR || received <= 0) break;
         buffer[received] = '\0';
         if (strncmp(buffer, "V2DLLSCAN\037", 10) != 0) continue;
-        char* tokens[10] = {};
-        const int count = LanScanSplit(buffer, tokens, 10);
+        char* tokens[12] = {};
+        const int count = LanScanSplit(buffer, tokens, 12);
         if (count < 2) continue;
         if (strcmp(tokens[1], "Q") == 0) {
             if (inLobby) LanScanSendBeacon(&from, manager);
@@ -9094,6 +7887,7 @@ void LanScanTickFrontend(void* manager) {
         InterlockedExchange(&g_v2dllLanEntryCount, 0);
         return;
     }
+    g_lanScanBeaconHotjoin = false;
     const DWORD now = GetTickCount();
     const int screen = RehostScreenIndex(manager);
     const int sessionMode =
@@ -9210,350 +8004,5414 @@ bool InstallLanScan(uintptr_t imageBase) {
     return true;
 }
 
-// Frontend manager per-frame hook. The native update runs first so the screen
-// index and lobby session are current; then the rehost stage machine advances.
+// Frontend manager per-frame hook (LAN discovery and the host password field).
+// The native update runs first so the screen index and lobby session are
+// current.
 void __fastcall v2dll_FrontendUpdateHook(void* self, void* edx, int arg) {
     if (g_originalFrontendUpdate) g_originalFrontendUpdate(self, edx, arg);
     // Cache the manager for the join gate and the beacon, which run from engine
     // callbacks where the manager pointer is not in a register.
     if (RehostIsFrontendManager(self)) g_frontendManager = self;
-    // Before the rehost stage machine: it may press Play in this frame, and the
-    // cleanup must not run after the reloaded world has been loaded.
-    CleanGameStateOnMenu("multiplayer frontend");
     // Retry the password file setup once the engine has loaded CSettings and
     // the active mod name is readable. The files are used by the next launch.
     if (InterlockedExchange(&g_passwordFilesPatchedAtFrontend, 1) == 0) {
         EnsurePasswordGuiFile(g_log);
         EnsureTempFrontendPassword(g_log);
     }
-    RehostTickFrontend(self);
     LanScanTickFrontendGuarded(self);
     LanHostPasswordFieldTickGuarded(self);
+    HotjoinTickFrontend(self);
 }
 
-// Rehost entry point shared by the Rehost button and the Ctrl+Alt+R shortcut.
-// Only the host saves and returns everyone to the frontend; a client asking for
-// a rehost is ignored (the button is shared by the GUI, but the session is
-// owned by the host).
-void RehostBeginHost(void* app, const char* source) {
-    if (!app || !g_gameImageBase) return;
-    const int sessionMode = *reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva);
-    if (sessionMode != 1) {
-        if (InterlockedIncrement(&g_rehostClientBlockedLogged) == 1 && g_log) {
-            HostJoinLog("rehost: only the host can rehost (%s ignored)", source);
-        }
-        return;
-    }
-    if (InterlockedExchange(&g_rehostRequested, 1) != 0) return;
-
-    InterlockedExchange(&g_rehostNativeHostPressed, 0);
-    InterlockedExchange(&g_rehostPlayMissingLogged, 0);
-    InterlockedExchange(&g_rehostLobbySessionLogged, 0);
-    InterlockedExchange(&g_rehostLobbyNavLogged, 0);
-
-    // Undo a patch left behind by a previous run before starting a new one.
-    RehostSetLandlessMenuPatch(false);
-
-    LegacyEngineString path;
-    InitLegacyEngineString(&path, "");
-    ResolveRehostSavePath();
-    // The path can be longer than the 15-byte short-string buffer (a mod folder
-    // name is part of it), so assign it through the engine's own std::string.
-    RehostSetString(&path, 0, g_rehostSavePath);
-    const SaveGameFn saveGame = reinterpret_cast<SaveGameFn>(g_gameImageBase + kSaveGameRva);
-    if (g_log) {
-        HostJoinLog("rehost: %s by the host; saving '%s' before returning everyone to the lobby",
-              source, g_rehostSavePath);
-    }
-    __try {
-        saveGame(&path, app);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (g_log) {
-            HostJoinLog("rehost: the native save handler faulted; aborting the rehost");
-        }
-        RehostSetStage(kRehostDone, "save faulted");
-        return;
-    }
-    // Do NOT replay the vanilla Quit button here. That handler builds one
-    // "player lost" network command (type 0x18D, FUN_009E80F0) for every entry
-    // in the lost-player list; doing that from the Rehost button crashed inside
-    // that constructor. The native multiplayer teardown (0x1D22 branch,
-    // 0x006568C0) already closes the session and notifies the remaining
-    // clients, and it also frees the dialog together with the game object.
-    // The game update hook raises 0x1D22 a few frames later so the socket has
-    // time to flush the disconnect before the state switch.
-    g_rehostSettleCounter = static_cast<int>(g_rehostSettleFrames);
-    InterlockedExchange(&g_rehostFrontendRequested, 0);
-    InterlockedExchange(&g_rehostFrontendRequests, 0);
-    InterlockedExchange(&g_rehostMainMenuLogged, 0);
-    g_rehostLastFrontendRequestTick = GetTickCount();
-    g_rehostStartTick = GetTickCount();
-    g_rehostLastLoggedManager = nullptr;
-    g_rehostLastLoggedScreen = -1;
-    RehostSetStage(kRehostHostWaitFrontend,
-                   "save written; waiting to leave the game");
-    if (g_log) {
-        HostJoinLog("rehost: save written; leaving the game after %u frames so the quit "
-              "notifications reach every client (they return to the menu without saving); "
-              "clients auto-join in %u ms and the host loads '%s' after %u ms",
-              g_rehostSettleFrames, g_rehostClientJoinDelayMs, g_rehostSavePath,
-              g_rehostHostLobbyWaitMs);
-    }
-}
-
-// Rehost button handler: the app object is stored in the window at +4.
-void __fastcall v2dll_RehostClicked(void* window) {
-    if (!window || !g_gameImageBase) return;
-    void* app = *reinterpret_cast<void**>(static_cast<char*>(window) + 4);
-    if (!app) return;
-    RehostBeginHost(app, "Rehost button");
-}
-
-// Ctrl+Alt+R shortcut, polled once per game frame. Edge detection keeps one
-// press to one rehost; a short cooldown covers a key repeat or a double tap.
-void RehostPollHotkey() {
-    if (!g_autoRehost || !g_gameImageBase) return;
-    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-                      (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-                      (GetAsyncKeyState('R') & 0x8000);
-    if (!down) {
-        InterlockedExchange(&g_rehostHotkeyDown, 0);
-        return;
-    }
-    if (InterlockedExchange(&g_rehostHotkeyDown, 1) != 0) return;
-    if ((GetTickCount() - g_rehostHotkeyLastTick) < 3000) return;
-    g_rehostHotkeyLastTick = GetTickCount();
-    if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 1) return;
-    if (g_log) HostJoinLog("rehost: Ctrl+Alt+R pressed by the host");
-    RehostBeginHost(RehostAppObject(), "Ctrl+Alt+R");
-}
-
-// Defined below: redirects the dialog's CONT_AI button to the validated wrapper.
+// Player-lost dialog hook: the vanilla builder runs first (keeping the pause
+// and the dialog); on the host the CONT_AI button is redirected to the
+// validated wrapper so handing a country to the AI never sends an invalid
+// CStartAICommand.
 void InstallPlayerLostAiGuard(void* window);
+void HotjoinOnGameEntered(void* game);
 
-// The Rehost delegate must live *outside* the player-lost window object.
-// The only free area of that object is +0x70 … +0x8C (0x1C bytes), but the
-// shared callback vtable reads the delegate at +0x08, +0x0C, +0x10, +0x14,
-// +0x18, +0x1C, +0x20, +0x24 and +0x28 (slots 2, 4, 5, 3, 6, 8, 1, 9 and 7),
-// so a 0x30-byte delegate at +0x70 reaches +0x9C and overlaps the lost-player
-// list head/tail/count at +0x90/+0x94/+0x98. Once mode 5 filled that list, any
-// event dispatched to slot 1/7/9 jumped to the list head/tail/count and crashed
-// the game. A single static delegate is enough: old dialogs are hidden before a
-// new one is built, and `self` always points at the current window.
-GuiCallbackDelegate g_rehostDelegate = {};
-void* g_rehostDelegateWindow = nullptr;
-
-// Add the Rehost button to player_lost_window after the native builder has
-// created the dialog and register the static delegate on the rehost_button
-// control listener. `g_rehostDelegateWindow` is the "already registered on this
-// very window object" marker, so a reused address for a fresh dialog still
-// works while the delegate itself never lands inside the window object.
-void RegisterRehostButton(void* window) {
-    if (!window || !g_gameImageBase) return;
-    const uintptr_t handler =
-        reinterpret_cast<uintptr_t>(&v2dll_RehostClicked);
-    if (g_rehostDelegateWindow == window &&
-        g_rehostDelegate.handler == reinterpret_cast<void*>(handler)) {
-        return;
-    }
-    void* windowControl = *reinterpret_cast<void**>(static_cast<char*>(window) +
-                                                    kPlayerLostWindowControlOffset);
-    void* button = FindNamedControl(windowControl, kWindowGetControlSlot, "rehost_button");
-    if (!button) {
-        if (InterlockedIncrement(&g_rehostButtonMissingLogged) == 1 && g_log) {
-            HostJoinLog("rehost: player_lost_window has no rehost_button; add it to "
-                  "interface/ingamelobby.gui and restart the game");
-        }
-        return;
-    }
-    g_rehostDelegate.vtable = reinterpret_cast<void*>(g_gameImageBase + kGuiCallbackVtableRva);
-    g_rehostDelegate.self = window;
-    g_rehostDelegate.handler = reinterpret_cast<void*>(handler);
-    // The shared delegate vtable dispatches other events to +0x0C … +0x28;
-    // those fields must be null so a stray event is a no-op.
-    void** slots = reinterpret_cast<void**>(&g_rehostDelegate);
-    const size_t slotCount = sizeof(GuiCallbackDelegate) / sizeof(void*);
-    for (size_t i = 3; i < slotCount; ++i) slots[i] = nullptr;
-    if (!ControlHasListener(button, &g_rehostDelegate)) {
-        RegisterGuiCallback(button, &g_rehostDelegate);
-    }
-    g_rehostDelegateWindow = window;
-    if (g_log) {
-        HostJoinLog("rehost: Rehost button registered on player_lost_window (control 0x%08X, "
-              "delegate 0x%08X)",
-              static_cast<unsigned>(reinterpret_cast<uintptr_t>(button)),
-              static_cast<unsigned>(reinterpret_cast<uintptr_t>(&g_rehostDelegate)));
-    }
-}
-
-// Replaces the game-object player_lost_window slot. The native builder runs
-// first so the vanilla pause/dialog state is unchanged; then the Rehost button
-// is wired up. The button replaces the old automatic save+return behaviour.
 void __fastcall v2dll_PlayerLostWindowHook(void* app) {
     if (g_originalPlayerLostWindow) g_originalPlayerLostWindow(app);
     if (!app || !g_gameImageBase) return;
-    // Only the host owns this dialog (and can hand a country to the AI).
+    HotjoinOnGameEntered(app);
     if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 1) return;
     void* window = *reinterpret_cast<void**>(static_cast<char*>(app) +
                                              kPlayerLostWindowObjectOffset);
     if (!window) return;
-    // Guard the AI button on every dialog, even when auto_rehost is off.
     InstallPlayerLostAiGuard(window);
-    if (!g_autoRehost) return;
-    // A fresh dialog is a fresh chance to rehost.
-    InterlockedExchange(&g_rehostRequested, 0);
-    RegisterRehostButton(window);
 }
 
-// Marks that the local client lost the host. Called from the only instruction
-// that raises 0x1D22 (see kMpSessionEndFlagRva), so it cannot be confused with
-// a voluntary quit to the menu.
-extern "C" void __cdecl v2dll_MpSessionEndMark() {
-    if (!g_gameImageBase) return;
-    if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 2) return;
-    if (InterlockedExchange(&g_rehostClientSessionEnded, 1) == 0 && g_autoRehost &&
-        InterlockedCompareExchange(&g_rehostStage, 0, 0) == static_cast<LONG>(kRehostIdle)) {
-        // The host pressed Rehost and the native teardown reached this client.
-        // Give the "player lost" notification a few frames to flush, then the
-        // game update hook sends the client to the menu without saving.
-        g_rehostSettleCounter = static_cast<int>(g_rehostSettleFrames);
-        InterlockedExchange(&g_rehostFrontendRequested, 0);
-        InterlockedExchange(&g_rehostFrontendRequests, 0);
-        HostJoinLog("rehost: host-left order received; this client will return to the "
-                    "menu without saving");
+// ---------------------------------------------------------------------------
+// hotjoin ([Multiplayer]): late join for an already started LAN/MP game.
+//
+// Host side: while an MP game is running, the host keeps answering the LAN
+// discovery beacon with a hotjoin token and listens for the native connection
+// of a new client (FUN_00A60F40, "New Client Connected"). Only when one arrives
+// the game pauses (date-bar pause + lock on game+0x1538/0x1539, held every
+// frame while the flow is active), the in-game lobby window is shown and the
+// game is saved with the native save function. The save is served to the new
+// client over a small plugin TCP channel; the host lobby chat shows the
+// transfer progress. The game stays paused with the lobby open until the
+// joiner has loaded the save and picked a country in the frontend lobby (the
+// native CSetCountryControllerCommand updates the joiner's player node); then
+// the joiner is marked as arrived in the lobby and the native START handler
+// (FUN_00697F20) resumes the game. START is gated so the host cannot resume
+// before the joiner has a country.
+//
+// Client side: the native join (FUN_007651F0) connects to the host's game
+// session and the frontend shows the country-select lobby. While the plugin
+// fetches the save from the host's TCP port and loads it with the native save
+// loader (FUN_0067F1D0), the lobby row shows "Save progress: NN %" and the
+// country-selection handlers (FUN_00770560/007733A0/00772300) are gated so no
+// country can be picked before the save is loaded. The pause inherited from
+// the paused save is cleared after loading and when START enters the game. The
+// country is chosen by the player with the native lobby code; the plugin no
+// longer assigns France or any other default. Every native entry point is
+// resolved with the same RVAs used by the rest of the plugin and wrapped in SEH.
+// ---------------------------------------------------------------------------
+
+// Defined with the in-game kick helpers further below.
+void* KickNetworkObject();
+void* KickNetworkSessionFrom(void* networkObject);
+
+constexpr uint32_t kHotjoinGameUpdateSlotRva = 0xA0A350;  // CGame vtable 0xE0A34C + 4
+constexpr uint32_t kHotjoinGameUpdateRva = 0x254D80;      // FUN_00654D80 CGame::Update
+constexpr uint32_t kHotjoinNewClientRva = 0x660F40;       // FUN_00A60F40 "New Client Connected"
+constexpr uint32_t kHotjoinNewClientPushRva = 0x754A91;   // PUSH operand inside its prologue
+// CIngameLobby player-list callbacks invoked by CPlayerConnected::Execute
+// (FUN_0072C770). Both dereference the lobby without a null check, and the
+// registry lookup (FUN_009C1D40) returns null on a peer that has no
+// CIngameLobby yet (for example a late joiner that has just loaded the save
+// and receives the host's CPlayerConnected broadcast). Guarding the entry with
+// ECX==0 avoids the access violation at lobby+0xDC / lobby+0x34.
+constexpr uint32_t kHotjoinLobbyArriveRva = 0x294E20;     // FUN_00694E20 (player arrived)
+constexpr uint32_t kHotjoinLobbyArrivePushRva = 0x78B8C5; // PUSH operand inside its prologue
+constexpr uint32_t kHotjoinLobbyLeaveRva = 0x295950;      // FUN_00695950 (player left)
+constexpr uint32_t kHotjoinLobbyLeavePushRva = 0x76F43C;  // PUSH operand inside its prologue
+constexpr uint32_t kHotjoinLobbyVtableRva = 0xA0B310;     // CIngameLobby::vftable (verified at runtime)
+constexpr uint32_t kHotjoinLobbyStartRva = 0x297F20;      // FUN_00697F20 (in-game lobby START button)
+constexpr uint32_t kHotjoinGameVtableRva = 0xA0A34C;      // active game object vtable (CGame::Update owner)
+constexpr uint32_t kHotjoinSaveGameRva = 0x275A80;        // FUN_00675A80 (native save)
+constexpr uint32_t kHotjoinLoadGameRva = 0x27F1D0;        // FUN_0067F1D0 (native save load)
+constexpr uint32_t kHotjoinLoadingFlagRva = 0xE58A66;     // DAT_01258a66 (cleared while loading)
+constexpr uint32_t kHotjoinGameLobbyOffset = 0x1D18;      // game -> CIngameLobby*
+constexpr uint32_t kHotjoinGamePauseOffset = 0x1538;      // game -> pause byte
+constexpr uint32_t kHotjoinGameWorldReadyOffset = 0xD10;  // game -> world loaded byte
+constexpr uint32_t kHotjoinLobbyGuiOffset = 0x34;         // CIngameLobby -> GUI manager
+constexpr uint32_t kHotjoinLobbyGetWindowSlot = 0x34;     // GUI vtable: named window/control
+constexpr uint32_t kHotjoinControlShowSlot = 0x34;        // control vtable: Show()
+constexpr uint32_t kHotjoinControlHideSlot = 0x38;        // control vtable: Hide()
+constexpr uint32_t kHotjoinControlVisibleOffset = 0x4F;   // control -> visible byte
+constexpr uint32_t kHotjoinSetCountryCtorRva = 0x3297A0;  // FUN_007297A0 CSetCountryControllerCommand
+constexpr uint32_t kHotjoinStartGameExecRva = 0x32A840;   // FUN_0072A840 CStartGame::Execute
+// Late-join UI (CGameSetup = the frontend "game setup" lobby with the map and
+// country list). The joiner waits there while the save is transferred and picks
+// any country in it; the selection handlers send CSetCountryControllerCommand
+// natively, so the plugin only gates them until the save has been loaded.
+constexpr uint32_t kHotjoinGameSetupVtableRva = 0xA14ED0;     // CGameSetup primary vtable (VA 0x00E14ED0)
+constexpr uint32_t kHotjoinGameSetupGuiOffset = 0x278;        // CGameSetup -> lobby GUI wrapper
+constexpr uint32_t kHotjoinCountryPickListRva = 0x370560;     // FUN_00770560 country list handler (RET 4)
+constexpr uint32_t kHotjoinCountryPickListPushRva = 0x74B983; // PUSH imm32 inside its SEH prologue
+constexpr uint32_t kHotjoinCountryPickMapRva = 0x3733A0;      // FUN_007733A0 map/shortcut handler (RET 4)
+constexpr uint32_t kHotjoinCountryPickMapPushRva = 0x759A04;  // PUSH imm32 inside its SEH prologue
+constexpr uint32_t kHotjoinPlayButtonRva = 0x372300;          // FUN_00772300 lobby Play button handler (RET 0)
+constexpr uint32_t kHotjoinPlayButtonPushRva = 0x759A89;      // PUSH imm32 inside its SEH prologue
+constexpr uint32_t kHotjoinLobbyStartPushRva = 0x79F88B;      // PUSH imm32 inside FUN_00697F20 prologue
+constexpr uint32_t kHotjoinLobbyChatRva = 0x296B10;           // FUN_00696B10 chat message -> ingame chatlog row
+constexpr uint32_t kHotjoinChatTextVtableRva = 0xA3D020;      // 0x00E3D020: 0x18D text message (std::string at +8)
+constexpr uint32_t kHotjoinLobbyGuiChildSlot = 0x6C;          // CGameSetup lobby GUI: named panel/child
+constexpr uint32_t kHotjoinLobbyGuiListSlot = 0x7C;           // lobby GUI/panel: named listbox
+constexpr uint32_t kHotjoinGuiListHeadSlot = 0x2C;            // listbox -> node list head pointer
+constexpr uint32_t kHotjoinRowWindowOffset = 0x20;            // lobby player row -> CFixedWindow wrapper
+constexpr uint32_t kHotjoinRowMachineIdOffset = 0x44;         // lobby player row -> machine id
+constexpr uint32_t kHotjoinNodeNextOffset = 8;                // list node -> next node
+constexpr uint32_t kHotjoinLobbyPendingCountOffset = 0xCC;    // CIngameLobby -> pending/waiting player count
+constexpr uint32_t kHotjoinLobbyRefreshCountriesRva = 0x36D340; // FUN_0076D340 refills "playable_countries_list" (stdcall, 1 arg)
+// CGame constructors: A = FUN_0064A6D0 (load-from-save constructor, this in
+// [esp+4], RET 0x18), B = FUN_0064C5C0 (this in ECX, RET). Both write the
+// CGame vtable; hooking them lets the client capture the freshly loaded game
+// during HotjoinClientLoadSave so the live host session can be re-attached
+// before the game's network manager ticks the duplicate session.
+constexpr uint32_t kHotjoinNewGameCtorARva = 0x24A6D0;
+constexpr uint32_t kHotjoinNewGameCtorAPushRva = 0x7AE8B6;
+constexpr uint32_t kHotjoinNewGameCtorBRva = 0x24C5C0;
+constexpr uint32_t kHotjoinNewGameCtorBPushRva = 0x76FF1E;
+constexpr uint32_t kHotjoinGameNetworkHolderOffset = 0x17E8;  // CGame -> network/session manager
+constexpr uint32_t kHotjoinHolderSessionOffset = 0x12C;       // manager -> active Csession (KickNetworkObject)
+constexpr uint32_t kHotjoinLobbySessionOffset = 0xDC;         // CIngameLobby -> its Csession
+// Csession deleting destructor (vtable 0x00E390D0 slot 0): the frontend
+// teardown destroys the lobby session when the joiner enters the game, which
+// would drop the only connection to the host. The adopted session is kept.
+constexpr uint32_t kHotjoinSessionDtorRva = 0x5AEB60;
+// v2game.exe import table slot for ws2_32!closesocket (called when the
+// frontend tears down the lobby TCP client on game start).
+constexpr uint32_t kHotjoinClosesocketIatRva = 0x88A374;
+// Csession constructor (FUN_009AE5F0). CIngameLobby's constructor creates a
+// new session from the (shared) network configuration; on a hotjoin client
+// that would open a second connection with the same player name and the host
+// would ban/kick it. The constructor hook hands the existing lobby session to
+// the in-game lobby instead.
+constexpr uint32_t kHotjoinSessionCtorRva = 0x5AE5F0;
+constexpr uint32_t kHotjoinLobbyCtorRva = 0x293DF0;       // FUN_00693DF0 CIngameLobby ctor
+constexpr uint32_t kHotjoinLobbyCtorSpan = 0xF00;         // return address window inside it
+constexpr uint32_t kHotjoinSessionVtableRva = 0xA390D0;   // Csession vtable
+// In-game lobby player row (CLobbyHumanItem) support: the host adds the
+// joining player's row with the rebel flag and the greyed "player_shield"
+// frame while the client loads, then updates it to the chosen country.
+constexpr uint32_t kHotjoinLobbyItemCtorRva = 0x293B90;   // FUN_00693B90 CLobbyHumanItem ctor
+constexpr uint32_t kHotjoinLobbyItemVtableRva = 0xA0B390; // CLobbyHumanItem vtable
+constexpr uint32_t kHotjoinCountryTextureRva = 0x12FC10;  // FUN_0052FC10 flag texture for a CCountry*
+constexpr uint32_t kHotjoinSetTextObjRva = 0x65ECC0;      // FUN_00A5ECC0 updates an instant text box
+constexpr uint32_t kHotjoinLobbyItemWrapperOffset = 0x20; // row item -> CFixedWindow wrapper
+constexpr uint32_t kHotjoinLobbyItemNodeOffset = 0x2C;    // row item -> player node
+constexpr uint32_t kHotjoinLobbyItemNameOffset = 0x30;    // row item -> name string copy
+constexpr uint32_t kHotjoinLobbyHeadOffset = 0xC4;        // CIngameLobby -> pending list head
+constexpr uint32_t kHotjoinLobbyTailOffset = 0xC8;        // CIngameLobby -> pending list tail
+constexpr uint32_t kHotjoinFlagManagerOffset = 0x94;      // flag sprite control -> flag manager
+constexpr uint32_t kHotjoinFlagSetCountrySlot = 0x14C;    // flag manager vtable: set country index
+constexpr uint32_t kHotjoinFlagSetTextureSlot = 0x150;    // flag manager vtable: set flag texture
+constexpr uint32_t kHotjoinFlagFrameSlot = 0xB4;          // control vtable: frame (3 grey, 0 normal)
+constexpr uint32_t kHotjoinMachineIdOffset = 0x6C;        // network object -> local machine id
+constexpr uint32_t kHotjoinPlayerListOffset = 0x18;       // game -> player list head
+constexpr uint32_t kHotjoinPlayerIdOffset = 0x1C;         // player -> session/machine id
+constexpr uint32_t kHotjoinPlayerTagOffset = 0x20;        // player -> country tag
+constexpr uint32_t kHotjoinPlayerCountryOffset = 0x24;    // player -> country index
+constexpr uint32_t kHotjoinPlayerNextOffset = 0x3C;       // player -> next
+constexpr uint32_t kHotjoinCountryTagOffset = 0x1C;       // CCountry -> "TAG\0" raw dword
+constexpr uint32_t kHotjoinHumanArrayOffset = 0xAEC;      // game -> per-country human flags
+constexpr uint32_t kHotjoinLocalTagOffset = 0xB5C;        // game -> local player tag
+constexpr uint32_t kHotjoinLocalCountryOffset = 0xB60;    // game -> local player country
+constexpr uint32_t kHotjoinLocalFlagOffset = 0x60;        // game -> local human flag
+constexpr char kHotjoinLobbyWindowName[] = "ingame_lobby_window";
+constexpr char kHotjoinHostSaveName[] = "v2dll_hotjoin.v2";
+constexpr char kHotjoinClientSaveName[] = "v2dll_hotjoin_rx.v2";
+constexpr uint32_t kHotjoinDefaultPort = 1640;
+
+enum HotjoinHostStage : LONG {
+    kHjHostIdle = 0,
+    kHjHostListening,
+    kHjHostSending,
+    kHjHostWaitReady,     // save delivered, waiting for the client's load report
+    kHjHostWaitCountry,   // client loaded the save; waiting for it to pick a country
+    kHjHostDone
+};
+
+enum HotjoinClientStage : LONG {
+    kHjClientIdle = 0,
+    kHjClientConnecting,
+    kHjClientReceiving,
+    kHjClientLoad,
+    kHjClientReady
+};
+
+HotjoinHostStage g_hotjoinHostStage = kHjHostIdle;
+DWORD g_hotjoinHostStageTick = 0;
+DWORD g_hotjoinHostDetectedTick = 0;
+volatile LONG g_hotjoinHostPending = 0;
+SOCKET g_hotjoinListenSocket = INVALID_SOCKET;
+SOCKET g_hotjoinHostSocket = INVALID_SOCKET;
+HANDLE g_hotjoinHostFile = INVALID_HANDLE_VALUE;
+unsigned char* g_hotjoinHostData = nullptr;
+uint64_t g_hotjoinHostFileSize = 0;
+uint64_t g_hotjoinHostSent = 0;
+uint64_t g_hotjoinHostRemaining = 0;
+// Save transfer header shared by the host (sender) and the hotjoin client
+// (receiver). Besides the save size it carries the host's own player identity
+// so the client can add the host's player to its game/lobby (same room).
+#pragma pack(push, 1)
+struct HotjoinSaveHeader {
+    char magic[4];
+    uint64_t fileSize;
+    uint32_t hostId;
+    uint32_t hostCountry;
+    uint32_t hostTag;
+    char hostName[40];
+};
+#pragma pack(pop)
+static_assert(sizeof(HotjoinSaveHeader) == 64, "HotjoinSaveHeader layout");
+HotjoinSaveHeader g_hotjoinHostHeader = {};
+int g_hotjoinHostHeaderSent = 0;
+bool g_hotjoinHostHeaderDone = false;
+bool g_hotjoinHostFlowUsed = false;
+bool g_hotjoinHostWsaStarted = false;
+uint32_t g_hotjoinHostCountryRaw = 0;
+int g_hotjoinHostCountryIndex = -1;
+bool g_hotjoinHostCountryApplied = false;
+char g_hotjoinHostStateLogged = 0;
+
+volatile LONG g_hotjoinClientPending = 0;
+HotjoinClientStage g_hotjoinClientStage = kHjClientIdle;
+DWORD g_hotjoinClientStageTick = 0;
+DWORD g_hotjoinClientFlowStart = 0;
+char g_hotjoinClientHostIp[64] = {};
+uint16_t g_hotjoinClientPort = 0;
+SOCKET g_hotjoinClientSock = INVALID_SOCKET;
+bool g_hotjoinClientConnecting = false;
+HANDLE g_hotjoinClientFile = INVALID_HANDLE_VALUE;
+uint64_t g_hotjoinClientRemaining = 0;
+uint32_t g_hotjoinClientSaveSize = 0;
+uint32_t g_hotjoinClientSavedTag = 0;
+uint32_t g_hotjoinClientHostId = 0;
+uint32_t g_hotjoinClientHostCountry = 0;
+uint32_t g_hotjoinClientHostTag = 0;
+char g_hotjoinClientHostName[40] = {};
+HotjoinSaveHeader g_hotjoinClientHeader = {};
+int g_hotjoinClientHeaderHave = 0;
+bool g_hotjoinClientAssignPending = false;
+int g_hotjoinClientAssignTicks = 0;
+bool g_hotjoinClientCountrySent = false;
+bool g_hotjoinClientWsaStarted = false;
+
+GameUpdateFn g_hotjoinOriginalGameUpdate = nullptr;
+extern "C" {
+unsigned char* g_hotjoinNewClientTrampoline = nullptr;
+unsigned char* g_hotjoinLobbyArriveTrampoline = nullptr;
+unsigned char* g_hotjoinLobbyLeaveTrampoline = nullptr;
+unsigned char* g_hotjoinStartTrampoline = nullptr;
+unsigned char* g_hotjoinCountryPickListTrampoline = nullptr;
+unsigned char* g_hotjoinCountryPickMapTrampoline = nullptr;
+unsigned char* g_hotjoinPlayButtonTrampoline = nullptr;
+unsigned char* g_hotjoinNewGameCtorATrampoline = nullptr;
+unsigned char* g_hotjoinNewGameCtorBTrampoline = nullptr;
+unsigned char* g_hotjoinSessionDtorTrampoline = nullptr;
+unsigned char* g_hotjoinSessionCtorTrampoline = nullptr;
+void* g_hotjoinItemCtorAddr = nullptr;
+void* g_hotjoinCountryTextureAddr = nullptr;
+void* g_hotjoinSetTextObjAddr = nullptr;
+unsigned char* g_hotjoinItemCtorProbeTrampoline = nullptr;
+}
+
+// Late-join UI state (native lobby country selection, progress text, pause).
+volatile LONG g_hotjoinAllowNativeStart = 0;  // our own START call bypasses the gate
+volatile LONG g_hotjoinNativeStartSeen = 0;   // host pressed START in the in-game lobby
+uint32_t g_hotjoinHostGuestId = 0;            // tracked joining player (session id)
+char g_hotjoinHostGuestName[64] = {};         // tracked joining player name
+bool g_hotjoinHostArrivalSent = false;        // native "player arrived" already delivered
+uint32_t g_hotjoinHostProgressBucket = 0xFFFFFFFFu;  // last chat progress shown
+uint32_t g_hotjoinHostUiPhase = 0;            // 0 none, 1 sending, 2 loading, 3 choosing
+void* g_hotjoinHostChatText = nullptr;        // reusable 0x18D text message for lobby chat
+uint32_t g_hotjoinClientProgressBucket = 0xFFFFFFFFu;
+uint32_t g_hotjoinClientUiPhase = 0;
+bool g_hotjoinClientLoaded = false;           // client loaded a hotjoin save (clear pause on START)
+bool g_hotjoinClientRefreshPending = false;   // refill the lobby country list after the load
+DWORD g_hotjoinClientRefreshStart = 0;
+void* g_hotjoinClientLiveSession = nullptr;   // lobby session to re-attach to the loaded CGame
+DWORD g_hotjoinClientLiveSessionTick = 0;
+volatile LONG g_hotjoinClientCaptureArmed = 0;  // arm the CGame ctor capture around the load
+void* g_hotjoinCapturedNewGame = nullptr;
+void* g_hotjoinAdoptedSession = nullptr;        // live lobby session kept alive for the loaded game
+void* g_hotjoinClientReuseSession = nullptr;    // live lobby session handed to CIngameLobby (hotjoin client)
+void* g_hotjoinSessionCtorResult = nullptr;     // scratch return value for the Csession ctor hook
+void* g_hotjoinClientObserverLobby = nullptr;   // lobby whose CSessionInfoObserver is registered on the reused session
+using HotjoinCloseSocketFn = int (__stdcall*)(SOCKET);
+HotjoinCloseSocketFn g_hotjoinClosesocketOriginal = nullptr;
+void* g_hotjoinHostFakeNode = nullptr;          // persistent lobby-row node copy for the hotjoin guest
+bool g_hotjoinHostGuestArrived = false;         // native arrive received for the guest (row flag bright)
+void* g_hotjoinClientArrivedLobby = nullptr;    // client in-game lobby whose rows were marked arrived
+bool g_hotjoinClientEnteredGame = false;        // client launched the loaded game into the in-game lobby
+bool g_hotjoinHostHandoff = false;              // guest entered the game; its in-game session connects itself
+bool g_hotjoinHostClientReconnectSeen = false;  // a connection during handoff was consumed
+uint32_t g_hotjoinHostCommittedCountry = 0;     // country picked by the guest before START
+uint32_t g_hotjoinHostCommittedTag = 0;
+DWORD g_hotjoinHostGuestSeenTick = 0;         // last tick the tracked guest node was present
+void* g_hotjoinHostGuestRow = nullptr;        // CLobbyHumanItem added to the host in-game lobby
+void* g_hotjoinHostGuestLobby = nullptr;      // CIngameLobby that owns the added row
+void* g_hotjoinHostPendingNode = nullptr;     // pending-list node we pushed for the guest
+uint32_t g_hotjoinHostGuestRowCountry = 0xFFFFFFFFu;  // country index shown in the row
+bool g_hotjoinHostGuestCommitted = false;     // flow ended with START: keep the row
+bool g_hotjoinHostGameSynced = false;         // host finished a hotjoin: keep human flags in sync
+bool g_hotjoinHostSyncDone = false;           // host applied the post-START human flags once
+bool g_hotjoinHostGuestGone = false;          // the tracked hotjoin guest was kicked/left the lobby
+bool g_hotjoinClientAbandonRequested = false; // client got kicked/banned; leave like Abandon Game
+bool g_hotjoinClientHotjoinGame = false;      // client loaded the host save into its game object
+bool g_hotjoinClientAwaitGo = false;          // joiner keeps the control socket open for GO
+bool g_hotjoinClientGoReceived = false;       // host resumed: reset RNG and unpause the joiner
+volatile LONG g_hotjoinHostKickCancel = 0;    // guest kicked from the lobby: reset flow after disconnect
+DWORD g_hotjoinHostKickCancelTick = 0;
+char g_hotjoinHostKickCancelReason[64] = {};
+DWORD g_hotjoinHostPhase4Tick = 0;            // guest chose country; handoff grace timer
+// Host game "seasoning": a new connection is only treated as a late-join
+// attempt once the host game has actually been running (at least one day has
+// advanced since the world/appeared date and a few seconds have passed). During
+// a normal multiplayer start the existing peers reconnect while the game is
+// still loading; those connections must stay on the native path instead of
+// triggering the hotjoin pause/lobby flow.
+void* g_hotjoinSeasonGame = nullptr;
+uint32_t g_hotjoinSeasonDate = 0;
+DWORD g_hotjoinSeasonFirstTick = 0;
+bool g_hotjoinSeasonDayAdvanced = false;
+bool g_hotjoinGameSeasoned = false;
+bool g_hotjoinHostLobbyShown = false;
+DWORD g_hotjoinHostLobbyHiddenTick = 0;
+
+void HotjoinWireLobbyRows(void* game);
+void HotjoinHostForgetGuestAfterKick(uint32_t playerId, const char* name);
+bool HotjoinUnlinkHostPlayerNode(uint32_t playerId, const char* name);
+void HotjoinHostFinish(void* game, bool sendStart);
+int32_t LocalPlayerId();
+void* g_hotjoinPlayerLostTrampoline = nullptr;
+
+// While the host is running a late-join flow, the joiner's transient frontend
+// session disconnects when its in-game session opens. In a game that is
+// already running the native CMultiplayerHandler reacts with the modal
+// "Player(s) X disconnected. Choose your action." window, which blocks the
+// host lobby and START. Suppress that native handler (state 5) during the
+// active hotjoin handoff; the lobby flow itself waits for the joiner's new
+// session and marks it arrived.
+extern "C" int __cdecl v2dll_HotjoinPlayerLostGate(uint32_t state) {
+    if (!g_hotjoin || !g_gameImageBase) return 0;
+    if (state == 0) return 0;
+    __try {
+        const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+        if (mode == 1 && (g_hotjoinHostStage != kHjHostIdle ||
+                          InterlockedCompareExchange(&g_hotjoinHostPending, 0, 0) != 0)) {
+            // Any transient native multiplayer dialog (player-lost state 5 and
+            // the native "allow player to join?" confirmation) is handled by
+            // our late-join flow; suppress it while the host flow is active.
+            static DWORD lastLogTick = 0;
+            const DWORD now = GetTickCount();
+            if (g_log && (now - lastLogTick) > 1000) {
+                lastLogTick = now;
+                HostJoinLog("hotjoin: suppressed native multiplayer dialog (state %u) during "
+                            "the late-join handoff", static_cast<unsigned>(state));
+            }
+            return 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    return 0;
 }
 
-// Replaces `mov byte ptr [ebx+0x1D22], 1` (7 bytes) with a call to the marker
-// plus two NOPs. EBX holds the game object; every register and the flags are
-// preserved so the surrounding native code is unaffected.
-extern "C" __declspec(naked) void v2dll_MpSessionEndThunk() {
+extern "C" __declspec(naked) void v2dll_HotjoinPlayerLostThunk() {
     __asm {
         pushfd
         pushad
-        mov byte ptr [ebx + 0x1D22], 1
-        call v2dll_MpSessionEndMark
+        push dword ptr [esp + 40]
+        call v2dll_HotjoinPlayerLostGate
+        add esp, 4
+        test eax, eax
+        jnz hotjoin_player_lost_block
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinPlayerLostTrampoline]
+    hotjoin_player_lost_block:
+        popad
+        popfd
+        ret 4
+    }
+}
+
+bool HotjoinWsaStart(bool hostSide) {
+    bool* started = hostSide ? &g_hotjoinHostWsaStarted : &g_hotjoinClientWsaStarted;
+    if (*started) return true;
+    WSADATA data = {};
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+    *started = true;
+    return true;
+}
+
+uint32_t HotjoinTagFromText(const char* tag) {
+    if (!tag || strlen(tag) < 3) return 0;
+    return static_cast<uint32_t>(static_cast<unsigned char>(tag[0])) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(tag[1])) << 8) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(tag[2])) << 16);
+}
+
+void HotjoinBuildSavePath(char* out, size_t outSize, const char* fileName) {
+    if (!out || outSize == 0 || !fileName) return;
+    out[0] = '\0';
+    char folder[MAX_PATH] = {};
+    const char* modDir = ActiveModDirectory();
+    if (modDir && modDir[0]) {
+        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "mod/%s/save games", modDir);
+    } else if (g_modFolderPath[0]) {
+        size_t length = strlen(g_modFolderPath);
+        while (length > 0 &&
+               (g_modFolderPath[length - 1] == '\\' || g_modFolderPath[length - 1] == '/')) {
+            --length;
+        }
+        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "%.*s/save games",
+                    static_cast<int>(length), g_modFolderPath);
+    } else {
+        _snprintf_s(folder, sizeof(folder), _TRUNCATE, "save games");
+    }
+    _snprintf_s(out, outSize, _TRUNCATE, "%s/%s", folder, fileName);
+}
+
+// The native save routine (FUN_00675A80) opens the relative path through the
+// engine's save-file layer, so relative "save games/x.v2" ends up under
+// Documents\Paradox Interactive\Victoria II\save games (vanilla) or under
+// ...\Victoria II\<mod user dir>\save games (mods). The plugin TCP server and
+// the client download need the real Windows path.
+void HotjoinBuildFullUserSavePath(char* out, size_t outSize, const char* fileName) {
+    if (!out || outSize == 0 || !fileName) return;
+    out[0] = '\0';
+    char documents[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathA(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT,
+                                documents)) || !documents[0]) {
+        char profile[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("USERPROFILE", profile, sizeof(profile)) > 0 &&
+            profile[0]) {
+            _snprintf_s(documents, sizeof(documents), _TRUNCATE, "%s\\Documents", profile);
+        }
+    }
+    if (!documents[0]) return;
+    const char* modDir = ActiveModDirectory();
+    if (modDir && modDir[0]) {
+        _snprintf_s(out, outSize, _TRUNCATE,
+                    "%s\\Paradox Interactive\\Victoria II\\%s\\save games\\%s",
+                    documents, modDir, fileName);
+    } else {
+        _snprintf_s(out, outSize, _TRUNCATE,
+                    "%s\\Paradox Interactive\\Victoria II\\save games\\%s",
+                    documents, fileName);
+    }
+}
+
+void HotjoinResolvePaths() {
+    HotjoinBuildSavePath(g_hotjoinHostSavePath, sizeof(g_hotjoinHostSavePath),
+                         kHotjoinHostSaveName);
+    HotjoinBuildSavePath(g_hotjoinClientSavePath, sizeof(g_hotjoinClientSavePath),
+                         kHotjoinClientSaveName);
+    HotjoinBuildFullUserSavePath(g_hotjoinHostSaveFullPath,
+                                 sizeof(g_hotjoinHostSaveFullPath),
+                                 kHotjoinHostSaveName);
+    HotjoinBuildFullUserSavePath(g_hotjoinClientSaveFullPath,
+                                 sizeof(g_hotjoinClientSaveFullPath),
+                                 kHotjoinClientSaveName);
+}
+
+// guiWindow is the in-game lobby GUI object (CIngameLobby+0x34). The lobby
+// constructor's GUI setup (FUN_00694CA0) shows the window with its slot +0x2c;
+// +0x30 is the hide counterpart.
+void HotjoinSetWindowVisible(void* guiWindow, bool visible) {
+    if (!guiWindow || !RehostReadableBytes(guiWindow, 4)) return;
+    __try {
+        void** vtable = *reinterpret_cast<void***>(guiWindow);
+        if (vtable && LooksLikeGamePointer(vtable)) {
+            const uint32_t slot = visible ? 0x2c : 0x30;
+            using ShowHideFn = void (__thiscall*)(void*);
+            const ShowHideFn fn = reinterpret_cast<ShowHideFn>(vtable[slot / sizeof(void*)]);
+            if (fn && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(fn))) fn(guiWindow);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Recreates/shows the native in-game lobby window the same way the game does
+// when a game starts: FUN_00694CA0 (RVA 0x294CA0) on the CIngameLobby object
+// (ECX = lobby): enables the background control, shows the lobby window
+// (CLobbyInterface vtable+0x2C) and focuses the lobby chat edit. Calling it
+// when a late joiner arrives forces the Victoria lobby with START to reappear
+// even in a game that has already been running for a while.
+void HotjoinReopenLobbyWindow(void* game) {
+    if (!game || !g_gameImageBase) return;
+    void* lobby = nullptr;
+    __try {
+        void* lobbyPtr = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                    kHotjoinGameLobbyOffset);
+        if (lobbyPtr && RehostReadableBytes(lobbyPtr, kHotjoinLobbyGuiOffset + 4)) {
+            void** vt = *reinterpret_cast<void***>(lobbyPtr);
+            if (reinterpret_cast<uintptr_t>(vt) == g_gameImageBase + kHotjoinLobbyVtableRva) {
+                lobby = lobbyPtr;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        lobby = nullptr;
+    }
+    if (!lobby) return;
+    using LobbySetupFn = void (__fastcall*)(void*);
+    const LobbySetupFn setup = reinterpret_cast<LobbySetupFn>(
+        g_gameImageBase + 0x294CA0);  // FUN_00694CA0
+    if (LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(setup))) {
+        __try {
+            setup(lobby);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    void* gui = *reinterpret_cast<void**>(static_cast<char*>(lobby) + kHotjoinLobbyGuiOffset);
+    if (gui) HotjoinSetWindowVisible(gui, true);
+    if (g_log) {
+        HostJoinLog("hotjoin: host in-game lobby window (re)opened with FUN_00694CA0 "
+                    "(lobby=0x%08X)", static_cast<unsigned>(reinterpret_cast<uintptr_t>(lobby)));
+    }
+}
+
+// The in-game lobby GUI object lives at CIngameLobby+0x34 (CLobbyInterface,
+// obtained by the lobby constructor from the game UI manager). It is the
+// object whose vtable+0x34 returns child controls like "start_button" or
+// "background"; the window itself is shown/hidden through its own vtable.
+void* HotjoinLobbyWindow(void* game) {
+    if (!game || !g_gameImageBase) return nullptr;
+    void* gui = nullptr;
+    __try {
+        void* lobby = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                kHotjoinGameLobbyOffset);
+        if (!lobby || !RehostReadableBytes(lobby, kHotjoinLobbyGuiOffset + 4)) return nullptr;
+        gui = *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                        kHotjoinLobbyGuiOffset);
+        if (!gui || !RehostReadableBytes(gui, 0x18)) gui = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        gui = nullptr;
+    }
+    return gui;
+}
+
+// ---------------------------------------------------------------------------
+// Late-join helpers: native pause state, player list access, in-game lobby
+// chat lines and the frontend country-select lock/progress UI.
+// ---------------------------------------------------------------------------
+
+uint32_t HotjoinLocalMachineId() {
+    uint32_t localId = 0xFFFFFFFFu;
+    void* net = KickNetworkObject();
+    if (net && RehostReadableBytes(static_cast<char*>(net) + kHotjoinMachineIdOffset, 4)) {
+        localId = *reinterpret_cast<uint32_t*>(static_cast<char*>(net) + kHotjoinMachineIdOffset);
+    }
+    return localId;
+}
+
+void* HotjoinActiveGame() {
+    if (!g_gameImageBase) return nullptr;
+    void* app = RehostAppObject();
+    if (!app || !RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+        return nullptr;
+    }
+    void* game = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+    if (!game || !RehostReadableBytes(game, 4)) return nullptr;
+    if (reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(game)) !=
+        g_gameImageBase + kHotjoinGameVtableRva) {
+        return nullptr;
+    }
+    return game;
+}
+
+// 0x1538 = date-bar pause byte, 0x1539 = pause lock (only a forced pause
+// command can lift it). Both are held while the host waits for a late joiner
+// and cleared when the game resumes.
+void HotjoinSetGamePaused(void* game, bool paused) {
+    if (!game || !g_gameImageBase) return;
+    if (!RehostReadableBytes(static_cast<char*>(game) + kHotjoinGamePauseOffset, 2)) return;
+    __try {
+        *reinterpret_cast<uint16_t*>(static_cast<char*>(game) + kHotjoinGamePauseOffset) =
+            paused ? 0x0101u : 0x0000u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Resets the global MT19937 gameplay RNG to a deterministic position derived
+// from the world date. The save/load does not carry the runtime RNG state, so
+// host and a hotjoin client must start the resumed simulation from the same
+// generator state (otherwise the first daily sync vector comparison diverges).
+void HotjoinResetRngForStart() {
+    if (!g_gameImageBase) return;
+    __try {
+        void* world = RehostAppObject();
+        if (!world || !RehostReadableBytes(static_cast<char*>(world) + 0xB0C, 4)) return;
+        const uint32_t date = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(world) + 0xB0C);
+        const uint32_t seed = (date * 1103515245u + 12345u) | 1u;
+        *reinterpret_cast<uint32_t*>(g_gameImageBase + 0xB20C14) = 0;     // g_rngCalls
+        *reinterpret_cast<uint32_t*>(g_gameImageBase + 0xB20C1C) = seed;  // g_mtSeed
+        using ResyncFn = void (__cdecl*)();
+        reinterpret_cast<ResyncFn>(g_gameImageBase + 0x5B7C80)();         // Rng_Resync
+        // Keep the two base elements of the world sync vector (rng_calls, seed)
+        // identical on both peers before the first hourly tick command is sent.
+        if (RehostReadableBytes(static_cast<char*>(world) + 0xB74 + 8, 8)) {
+            char* vecBegin = *reinterpret_cast<char**>(static_cast<char*>(world) + 0xB74);
+            char* vecEnd = *reinterpret_cast<char**>(static_cast<char*>(world) + 0xB78);
+            if (vecBegin && vecEnd && vecEnd >= vecBegin + 8 &&
+                RehostReadableBytes(vecBegin, 8)) {
+                reinterpret_cast<uint32_t*>(vecBegin)[0] = 0;
+                reinterpret_cast<uint32_t*>(vecBegin)[1] = seed;
+            }
+        }
+        if (g_log) {
+            HostJoinLog("hotjoin: RNG reset for resumed game (world date %u, seed %u)",
+                        static_cast<unsigned>(date), static_cast<unsigned>(seed));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Called from the game's "enter game / leave lobby" virtual (FUN_0064EF50)
+// wrapper. On the peer that joined through hotjoin this is CStartGame::Execute
+// arriving from the host: the pause/lock inherited from the paused save must
+// not stick ("Paused by <host>").
+void HotjoinOnGameEntered(void* game) {
+    if (!game || !g_gameImageBase) return;
+    if (!g_hotjoinClientLoaded) return;
+    if (g_hotjoinClientGoReceived) HotjoinSetGamePaused(game, false);
+    void* window = HotjoinLobbyWindow(game);
+    if (window) HotjoinSetWindowVisible(window, false);
+    g_hotjoinClientLoaded = false;
+}
+
+void* HotjoinLobbyFromGame(void* game) {
+    if (!game || !g_gameImageBase) return nullptr;
+    void* lobby = nullptr;
+    __try {
+        if (RehostReadableBytes(static_cast<char*>(game) + kHotjoinGameLobbyOffset + 4, 4)) {
+            void* candidate = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                        kHotjoinGameLobbyOffset);
+            if (candidate && RehostReadableBytes(candidate, 4) &&
+                reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(candidate)) ==
+                    g_gameImageBase + kHotjoinLobbyVtableRva) {
+                lobby = candidate;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        lobby = nullptr;
+    }
+    return lobby;
+}
+
+// The host's player list (game+0x18) holds the host and every player of the
+// saved game. While the host is idle the plugin snapshots those ids; a late
+// joiner is a node whose id was not in the last snapshot, so stale players from
+// the save can never be mistaken for the newcomer.
+uint32_t g_hotjoinHostBaselineIds[32] = {};
+int g_hotjoinHostBaselineCount = 0;
+
+void HotjoinSnapshotPlayers(void* game) {
+    (void)game;
+    g_hotjoinHostBaselineCount = 0;
+    if (!g_gameImageBase) return;
+    void* app = RehostAppObject();
+    if (!app) return;
+    __try {
+        // The session player list lives at app+0x18 (DAT_012588e8+0x18), the
+        // same list FUN_0068B500/FUN_0068B610 walk; the CGame object at
+        // app+0xB24 does not own it.
+        if (!RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return;
+        }
+        void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<char*>(node) +
+                                                                    kHotjoinPlayerIdOffset);
+            if (id != 0 && id != 0xFFFFFFFFu && g_hotjoinHostBaselineCount < 32) {
+                g_hotjoinHostBaselineIds[g_hotjoinHostBaselineCount++] = id;
+            }
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) + kHotjoinPlayerNextOffset);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_hotjoinHostBaselineCount = 0;
+    }
+}
+
+bool HotjoinWasBaselineId(uint32_t id) {
+    for (int i = 0; i < g_hotjoinHostBaselineCount; ++i) {
+        if (g_hotjoinHostBaselineIds[i] == id) return true;
+    }
+    return false;
+}
+
+// Late joiner node: a player not present in the idle snapshot. Prefers the
+// unassigned node (tag "---" / country 0); the node starts with its name string.
+void* HotjoinGuestNode(void* game, uint32_t* outId) {
+    (void)game;
+    if (outId) *outId = 0;
+    if (!g_gameImageBase) return nullptr;
+    void* app = RehostAppObject();
+    if (!app) return nullptr;
+    const uint32_t localId = HotjoinLocalMachineId();
+    void* found = nullptr;
+    uint32_t foundId = 0;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return nullptr;
+        }
+        void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<char*>(node) +
+                                                                    kHotjoinPlayerIdOffset);
+            if (id != localId && id != 0 && id != 0xFFFFFFFFu && !HotjoinWasBaselineId(id)) {
+                const uint32_t tag = *reinterpret_cast<const uint32_t*>(static_cast<char*>(node) +
+                                                                         kHotjoinPlayerTagOffset);
+                const uint32_t country = *reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(node) + kHotjoinPlayerCountryOffset);
+                const bool unassigned = (tag & 0x00FFFFFFu) == 0x2D2D2Du || country == 0;
+                if (!found || unassigned) {
+                    found = node;
+                    foundId = id;
+                    if (unassigned) break;
+                }
+            }
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) + kHotjoinPlayerNextOffset);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = nullptr;
+        foundId = 0;
+    }
+    if (found) {
+        __try {
+            const char* name = RehostLegacyStringText(
+                reinterpret_cast<const LegacyEngineString*>(found));
+            if (name && name[0]) {
+                strncpy_s(g_hotjoinHostGuestName, sizeof(g_hotjoinHostGuestName), name, _TRUNCATE);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (found && outId) *outId = foundId;
+    return found;
+}
+
+// Scans every late-joiner node for an assigned country (tag not "---" and a
+// valid country index). Returns that node and its id/country/tag.
+void* HotjoinGuestCountryNode(void* game, uint32_t* outId, uint32_t* outCountry,
+                              uint32_t* outTag) {
+    (void)game;
+    if (outId) *outId = 0;
+    if (outCountry) *outCountry = 0;
+    if (outTag) *outTag = 0;
+    if (!g_gameImageBase) return nullptr;
+    void* app = RehostAppObject();
+    if (!app) return nullptr;
+    const uint32_t localId = HotjoinLocalMachineId();
+    void* found = nullptr;
+    uint32_t foundId = 0;
+    uint32_t foundCountry = 0;
+    uint32_t foundTag = 0;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return nullptr;
+        }
+        void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(static_cast<char*>(node) +
+                                                                    kHotjoinPlayerIdOffset);
+            if (id != localId && id != 0 && id != 0xFFFFFFFFu && !HotjoinWasBaselineId(id)) {
+                const uint32_t tag = *reinterpret_cast<const uint32_t*>(static_cast<char*>(node) +
+                                                                         kHotjoinPlayerTagOffset);
+                const uint32_t country = *reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(node) + kHotjoinPlayerCountryOffset);
+                if (tag != 0 && (tag & 0x00FFFFFFu) != 0x2D2D2Du && country != 0 &&
+                    country < kMaxCountrySlots) {
+                    found = node;
+                    foundId = id;
+                    foundCountry = country;
+                    foundTag = tag;
+                    break;
+                }
+            }
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) + kHotjoinPlayerNextOffset);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = nullptr;
+    }
+    if (found) {
+        if (outId) *outId = foundId;
+        if (outCountry) *outCountry = foundCountry;
+        if (outTag) *outTag = foundTag;
+    }
+    return found;
+}
+
+bool HotjoinGuestHasCountry(void* game, uint32_t* outCountry, uint32_t* outTag) {
+    void* node = HotjoinGuestCountryNode(game, nullptr, outCountry, outTag);
+    return node != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Host in-game lobby row for the late joiner.
+//
+// The native CIngameLobby builds its player rows once (in its constructor)
+// from the session player list; a player that connects while the game is
+// already running never gets a row, and the native "player arrived" handler
+// (FUN_00694E20) treats an unknown player as an intruder: it bans and kicks
+// them (FUN_009B1100 + network vtable+0x40). That was the kick/ban seen when
+// the joiner entered the game. The row is created here exactly like the
+// constructor does: CLobbyHumanItem (FUN_00693B90) bound to the session player
+// node, "name" text, rebel flag (country 0) with the greyed flag frame (3),
+// added to multiplayer_list, plus an entry in the lobby pending list so the
+// native START button stays disabled until the native arrive handler clears it.
+// ---------------------------------------------------------------------------
+#pragma warning(push)
+#pragma warning(disable: 4731)
+extern "C" void __cdecl v2dll_HotjoinItemCtorProbe(void* item, void* cfg, void* b,
+                                                     void* node, void* gui, void* ret) {
+    static volatile LONG calls = 0;
+    const LONG n = InterlockedIncrement(&calls);
+    if (g_log && n <= 24) {
+        unsigned retRva = 0;
+        if (g_gameImageBase &&
+            reinterpret_cast<uintptr_t>(ret) >= g_gameImageBase) {
+            retRva = static_cast<unsigned>(
+                reinterpret_cast<uintptr_t>(ret) - g_gameImageBase);
+        }
+        HostJoinLog("hotjoin: dbg item ctor call#%ld item=0x%08X cfg=0x%08X b=%u node=0x%08X "
+                    "gui=0x%08X retRva=0x%X",
+                    n, static_cast<unsigned>(reinterpret_cast<uintptr_t>(item)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(cfg)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(b)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(node)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(gui)), retRva);
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinItemCtorProbeThunk() {
+    __asm {
+        pushfd
+        pushad
+        mov eax, dword ptr [esp + 0]
+        mov ecx, dword ptr [esp + 52]
+        mov edx, dword ptr [esp + 48]
+        mov ebx, dword ptr [esp + 44]
+        mov esi, dword ptr [esp + 40]
+        push dword ptr [esp + 36]
+        push eax
+        push ecx
+        push edx
+        push ebx
+        push esi
+        call v2dll_HotjoinItemCtorProbe
+        add esp, 24
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinItemCtorProbeTrampoline]
+    }
+}
+
+extern "C" __declspec(naked) void* __stdcall v2dll_HotjoinLobbyItemCtorStub(void*, void*,
+                                                            void*, uint32_t,
+                                                            void*) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push esi
+        push edi
+        mov edi, dword ptr [ebp + 8]
+        push dword ptr [ebp + 0x18]
+        push dword ptr [ebp + 0x14]
+        push dword ptr [ebp + 0x10]
+        push dword ptr [ebp + 0xc]
+        call dword ptr [g_hotjoinItemCtorAddr]
+        pop edi
+        pop esi
+        pop ebp
+        ret 0x14
+    }
+}
+
+extern "C" __declspec(naked) void __cdecl v2dll_HotjoinSetTextObjStub(void*,
+                                                                        const void*,
+                                                                        uint32_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push esi
+        mov esi, dword ptr [ebp + 8]
+        push dword ptr [ebp + 0x10]
+        push dword ptr [ebp + 0xc]
+        call dword ptr [g_hotjoinSetTextObjAddr]
+        pop esi
+        pop ebp
+        ret
+    }
+}
+
+extern "C" __declspec(naked) uint32_t __cdecl v2dll_HotjoinCountryTextureStub(void*) {
+    __asm {
+        mov eax, dword ptr [esp + 4]
+        call dword ptr [g_hotjoinCountryTextureAddr]
+        ret
+    }
+}
+
+void* HotjoinLobbyListbox(void* lobby) {
+    if (!lobby || !RehostReadableBytes(static_cast<char*>(lobby) + kHotjoinLobbyGuiOffset + 4, 4)) {
+        return nullptr;
+    }
+    void* gui = *reinterpret_cast<void**>(static_cast<char*>(lobby) + kHotjoinLobbyGuiOffset);
+    if (!gui) return nullptr;
+    return FindNamedControl(gui, kHotjoinLobbyGuiListSlot, "multiplayer_list");
+}
+
+// Applies a country index (0 = rebel/unassigned) and the greyed frame to a
+// CLobbyHumanItem row created from the "ingame_multiplayer_entry" template.
+bool HotjoinRowSetCountry(void* item, uint32_t countryIndex) {
+    if (!item || !g_gameImageBase) return false;
+    void* wrapper = nullptr;
+    if (RehostReadableBytes(static_cast<char*>(item) + kHotjoinLobbyItemWrapperOffset + 4, 4)) {
+        wrapper = *reinterpret_cast<void**>(static_cast<char*>(item) +
+                                            kHotjoinLobbyItemWrapperOffset);
+    }
+    if (!wrapper) return false;
+    void* flagControl = FindNamedControl(wrapper, 0x44, "player_shield");
+    if (!flagControl) flagControl = FindRowControl(wrapper, "player_shield", nullptr);
+    if (!flagControl || !RehostReadableBytes(static_cast<char*>(flagControl) +
+                                                 kHotjoinFlagManagerOffset + 4, 4)) {
+        return false;
+    }
+    void* flagManager = *reinterpret_cast<void**>(static_cast<char*>(flagControl) +
+                                                   kHotjoinFlagManagerOffset);
+    if (!flagManager || !RehostReadableBytes(flagManager, 4)) return false;
+    void** vt = *reinterpret_cast<void***>(flagManager);
+    if (!vt || !LooksLikeGamePointer(vt)) return false;
+    __try {
+        using SetCountryFn = void (__thiscall*)(void*, uint32_t);
+        const SetCountryFn setCountry = reinterpret_cast<SetCountryFn>(
+            vt[kHotjoinFlagSetCountrySlot / sizeof(void*)]);
+        if (setCountry && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(setCountry))) {
+            setCountry(flagManager, countryIndex);
+        }
+        void* managerRoot = *reinterpret_cast<void**>(g_gameImageBase + kCountryManagerGlobalRva);
+        void* countries = nullptr;
+        if (managerRoot && RehostReadableBytes(static_cast<char*>(managerRoot) + 4, 4)) {
+            countries = *reinterpret_cast<void**>(static_cast<char*>(managerRoot) + 4);
+        }
+        if (countries && RehostReadableBytes(static_cast<char*>(countries) +
+                                                 countryIndex * 4 + 4, 4)) {
+            void* countryObject = *reinterpret_cast<void**>(static_cast<char*>(countries) +
+                                                            countryIndex * 4);
+            if (countryObject && g_hotjoinCountryTextureAddr) {
+                const uint32_t texture = v2dll_HotjoinCountryTextureStub(countryObject);
+                using SetTextureFn = void (__thiscall*)(void*, uint32_t);
+                const SetTextureFn setTexture = reinterpret_cast<SetTextureFn>(
+                    vt[kHotjoinFlagSetTextureSlot / sizeof(void*)]);
+                if (setTexture && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(setTexture))) {
+                    setTexture(flagManager, texture);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool HotjoinRowSetFrame(void* item, int frame) {
+    if (!item) return false;
+    void* wrapper = nullptr;
+    if (RehostReadableBytes(static_cast<char*>(item) + kHotjoinLobbyItemWrapperOffset + 4, 4)) {
+        wrapper = *reinterpret_cast<void**>(static_cast<char*>(item) +
+                                            kHotjoinLobbyItemWrapperOffset);
+    }
+    if (!wrapper) return false;
+    void* flagControl = FindNamedControl(wrapper, 0x44, "player_shield");
+    if (!flagControl) flagControl = FindRowControl(wrapper, "player_shield", nullptr);
+    if (!flagControl || !RehostReadableBytes(flagControl, 4)) return false;
+    void** vt = *reinterpret_cast<void***>(flagControl);
+    if (!vt || !LooksLikeGamePointer(vt)) return false;
+    __try {
+        using SetFrameFn = void (__thiscall*)(void*, int);
+        const SetFrameFn setFrame = reinterpret_cast<SetFrameFn>(
+            vt[kHotjoinFlagFrameSlot / sizeof(void*)]);
+        if (setFrame && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(setFrame))) {
+            setFrame(flagControl, frame);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+void HotjoinRowSetName(void* item, void* playerNode, const char* name) {
+    if (!item || !name) return;
+    void* wrapper = nullptr;
+    if (RehostReadableBytes(static_cast<char*>(item) + kHotjoinLobbyItemWrapperOffset + 4, 4)) {
+        wrapper = *reinterpret_cast<void**>(static_cast<char*>(item) +
+                                            kHotjoinLobbyItemWrapperOffset);
+    }
+    if (!wrapper) return;
+    void* nameControl = FindNamedControl(wrapper, 0x3c, "name");
+    if (!nameControl) nameControl = FindRowControl(wrapper, "name", nullptr);
+    if (!nameControl) return;
+    __try {
+        // Same steps as the native lobby constructor: copy the name into the
+        // text box string (+0xdc) and refresh its text buffer (+0xa0).
+        if (RehostReadableBytes(static_cast<char*>(nameControl) + 0xdc + 0x18, 4)) {
+            RehostSetString(nameControl, 0xdc, name);
+        }
+        if (playerNode && g_hotjoinSetTextObjAddr &&
+            RehostReadableBytes(static_cast<char*>(nameControl) + 0xa0 + 4, 4)) {
+            void* textObject = *reinterpret_cast<void**>(static_cast<char*>(nameControl) + 0xa0);
+            if (textObject) v2dll_HotjoinSetTextObjStub(textObject, playerNode, 0);
+        }
+        SetControlText(nameControl, name);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void* HotjoinHostAddPendingEntry(void* lobby, const char* name) {
+    if (!lobby || !name || !name[0] || !g_gameImageBase) return nullptr;
+    using AllocateFn = void* (__cdecl*)(size_t);
+    const AllocateFn allocate =
+        reinterpret_cast<AllocateFn>(g_gameImageBase + kOperatorNewRva);
+    if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(allocate))) return nullptr;
+    void* node = nullptr;
+    __try {
+        node = allocate(0x28);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        node = nullptr;
+    }
+    if (!node) return nullptr;
+    memset(node, 0, 0x28);
+    InitLegacyEngineString(reinterpret_cast<LegacyEngineString*>(node), "");
+    RehostSetString(node, 0, name);
+    void* tail = *reinterpret_cast<void**>(static_cast<char*>(lobby) + kHotjoinLobbyTailOffset);
+    *reinterpret_cast<void**>(static_cast<char*>(node) + 0x1c) = tail;
+    *reinterpret_cast<void**>(static_cast<char*>(node) + 0x20) = nullptr;
+    *reinterpret_cast<unsigned char*>(static_cast<char*>(node) + 0x24) = 0;
+    if (tail) {
+        *reinterpret_cast<void**>(static_cast<char*>(tail) + 0x20) = node;
+    } else {
+        *reinterpret_cast<void**>(static_cast<char*>(lobby) + kHotjoinLobbyHeadOffset) = node;
+    }
+    *reinterpret_cast<void**>(static_cast<char*>(lobby) + kHotjoinLobbyTailOffset) = node;
+    *reinterpret_cast<uint32_t*>(static_cast<char*>(lobby) +
+                                 kHotjoinLobbyPendingCountOffset) += 1;
+    return node;
+}
+
+LONG HotjoinRowFaultFilter(EXCEPTION_POINTERS* info) {
+    if (g_log && info && info->ExceptionRecord) {
+        unsigned faultRva = 0;
+        if (g_gameImageBase &&
+            reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress) >= g_gameImageBase) {
+            faultRva = static_cast<unsigned>(
+                reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress) - g_gameImageBase);
+        }
+        HostJoinLog("hotjoin: dbg row creation fault 0x%08X at RVA 0x%X",
+                    static_cast<unsigned>(info->ExceptionRecord->ExceptionCode), faultRva);
+        if (info->ContextRecord && g_gameImageBase) {
+            DWORD ebp = info->ContextRecord->Ebp;
+            char chain[512] = {};
+            size_t used = 0;
+            for (int i = 0; i < 8 && ebp >= 0x10000; ++i) {
+                DWORD* frame = reinterpret_cast<DWORD*>(static_cast<uintptr_t>(ebp));
+                if (!RehostReadableBytes(frame, 8)) break;
+                DWORD ret = frame[1];
+                DWORD next = frame[0];
+                if (ret >= g_gameImageBase && ret < g_gameImageBase + 0x2000000) {
+                    used += _snprintf_s(chain + used, sizeof(chain) - used, _TRUNCATE,
+                                        " 0x%X", static_cast<unsigned>(ret - g_gameImageBase));
+                }
+                if (next <= ebp) break;
+                ebp = next;
+            }
+            HostJoinLog("hotjoin: dbg fault frame chain:%s", chain);
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void* HotjoinHostCreateGuestRow(void* game, void* lobby, void* playerNode, const char* name) {
+    if (!game || !lobby || !playerNode || !name || !name[0] || !g_gameImageBase ||
+        !g_hotjoinItemCtorAddr) {
+        return nullptr;
+    }
+    if (!RehostReadableBytes(game, 4)) return nullptr;
+    void** gameVtable = *reinterpret_cast<void***>(game);
+    if (!gameVtable || !LooksLikeGamePointer(gameVtable)) return nullptr;
+    __try {
+        using GetterFn = void* (__thiscall*)(void*);
+        const GetterFn getGui = reinterpret_cast<GetterFn>(gameVtable[0x34 / sizeof(void*)]);
+        const GetterFn getConfig = reinterpret_cast<GetterFn>(gameVtable[0x3c / sizeof(void*)]);
+        if (!getGui || !getConfig ||
+            !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getGui)) ||
+            !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getConfig))) {
+            return nullptr;
+        }
+        void* guiMgr = getGui(game);
+        void* configPtr = getConfig(game);
+        if (!guiMgr || !configPtr) return nullptr;
+        using AllocateFn = void* (__cdecl*)(size_t);
+        const AllocateFn allocate =
+            reinterpret_cast<AllocateFn>(g_gameImageBase + kOperatorNewRva);
+        if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(allocate))) return nullptr;
+        // Bind the lobby row directly to the joiner's live session player node.
+        // The native arrive handler matches the row by player name and then
+        // writes the session id back into row->node (+0x2C); with the real node
+        // that keeps app+0x18 consistent (the old private copy left the real
+        // node with id 0xFFFFFFFF and broke the host's player list).
+        void* rowNode = playerNode;
+        void* item = allocate(0x4c);
+        if (!item) return nullptr;
+        if (g_log) {
+            void* view = *reinterpret_cast<void**>(static_cast<char*>(lobby) + 0xC0);
+            unsigned gameVt = 0, guiVt = 0;
+            if (RehostReadableBytes(game, 4)) gameVt = static_cast<unsigned>(
+                reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(game)) - g_gameImageBase);
+            if (RehostReadableBytes(guiMgr, 4)) guiVt = static_cast<unsigned>(
+                reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(guiMgr)) - g_gameImageBase);
+            HostJoinLog("hotjoin: dbg row create game=0x%08X vt=0x%X view=0x%08X gui=0x%08X "
+                        "guiVt=0x%X cfg=0x%08X item=0x%08X node=0x%08X",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(game)), gameVt,
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(view)),
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(guiMgr)), guiVt,
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(configPtr)),
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(item)),
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(playerNode)));
+        }
+        void* result = nullptr;
+        __try {
+            result = v2dll_HotjoinLobbyItemCtorStub(guiMgr, item, configPtr, 0, rowNode);
+        } __except (HotjoinRowFaultFilter(GetExceptionInformation())) {
+            return nullptr;
+        }
+        if (!result) {
+            if (g_log) HostJoinLog("hotjoin: dbg item ctor returned null");
+            return nullptr;
+        }
+        item = result;
+        if (g_log) {
+            HostJoinLog("hotjoin: dbg row item built wrapper=0x%08X",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                            *reinterpret_cast<void**>(static_cast<char*>(item) +
+                                                      kHotjoinLobbyItemWrapperOffset))));
+        }
+        if (!RehostReadableBytes(static_cast<char*>(item) + kHotjoinLobbyItemWrapperOffset + 4,
+                                 4) ||
+            !*reinterpret_cast<void**>(static_cast<char*>(item) +
+                                       kHotjoinLobbyItemWrapperOffset)) {
+            return nullptr;
+        }
+        HotjoinRowSetName(item, rowNode, name);
+        const uint32_t country = RehostReadableBytes(static_cast<char*>(playerNode) +
+                                                         kHotjoinPlayerCountryOffset + 4, 4)
+            ? *reinterpret_cast<const uint32_t*>(static_cast<char*>(playerNode) +
+                                                 kHotjoinPlayerCountryOffset)
+            : 0;
+        HotjoinRowSetCountry(item, country);
+        HotjoinRowSetFrame(item, 3);
+        void* listbox = HotjoinLobbyListbox(lobby);
+        if (!listbox || !RehostReadableBytes(listbox, 4)) return nullptr;
+        void** listVtable = *reinterpret_cast<void***>(listbox);
+        if (!listVtable || !LooksLikeGamePointer(listVtable)) return nullptr;
+        using AddItemFn = void (__thiscall*)(void*, void*, int);
+        const AddItemFn addItem = reinterpret_cast<AddItemFn>(
+            listVtable[0x10 / sizeof(void*)]);
+        if (!addItem || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(addItem))) {
+            return nullptr;
+        }
+        addItem(listbox, item, 1);
+        return item;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void HotjoinHostRemovePendingByName(void* lobby, const char* name) {
+    if (!lobby || !name || !name[0]) return;
+    __try {
+        void** link = reinterpret_cast<void**>(static_cast<char*>(lobby) + kHotjoinLobbyHeadOffset);
+        int guard = 0;
+        while (*link && guard++ < 64) {
+            char* node = static_cast<char*>(*link);
+            if (!RehostReadableBytes(node, 0x28)) break;
+            const char* nodeName = RehostLegacyStringText(
+                reinterpret_cast<const LegacyEngineString*>(node));
+            if (nodeName && strcmp(nodeName, name) == 0) {
+                void* next = *reinterpret_cast<void**>(node + 0x20);
+                void* prev = *reinterpret_cast<void**>(node + 0x1c);
+                if (prev) {
+                    *reinterpret_cast<void**>(static_cast<char*>(prev) + 0x20) = next;
+                }
+                if (next) {
+                    *reinterpret_cast<void**>(static_cast<char*>(next) + 0x1c) = prev;
+                }
+                if (static_cast<void*>(node) ==
+                    *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                              kHotjoinLobbyHeadOffset)) {
+                    *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                              kHotjoinLobbyHeadOffset) = next;
+                }
+                if (static_cast<void*>(node) ==
+                    *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                              kHotjoinLobbyTailOffset)) {
+                    *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                              kHotjoinLobbyTailOffset) = prev;
+                }
+                if (*reinterpret_cast<uint32_t*>(static_cast<char*>(lobby) +
+                                                 kHotjoinLobbyPendingCountOffset) > 0) {
+                    *reinterpret_cast<uint32_t*>(static_cast<char*>(lobby) +
+                                                 kHotjoinLobbyPendingCountOffset) -= 1;
+                }
+                continue;
+            }
+            link = reinterpret_cast<void**>(node + 0x20);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void HotjoinHostRemoveGuestRow(const char* name) {
+    void* lobby = g_hotjoinHostGuestLobby;
+    void* row = g_hotjoinHostGuestRow;
+    if (name && name[0]) {
+        if (lobby) HotjoinHostRemovePendingByName(lobby, name);
+        if (lobby) {
+            void* listbox = HotjoinLobbyListbox(lobby);
+            if (listbox && RehostReadableBytes(listbox, 4)) {
+                void** listVtable = *reinterpret_cast<void***>(listbox);
+                if (listVtable && LooksLikeGamePointer(listVtable)) {
+                    using RemoveFn = void (__thiscall*)(void*, void*, int);
+                    const RemoveFn removeItem = reinterpret_cast<RemoveFn>(
+                        listVtable[0x20 / sizeof(void*)]);
+                    using HeadFn = void** (__thiscall*)(void*);
+                    const HeadFn headFn = reinterpret_cast<HeadFn>(
+                        listVtable[0x2c / sizeof(void*)]);
+                    if (removeItem && headFn &&
+                        LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removeItem)) &&
+                        LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(headFn))) {
+                        __try {
+                            for (int outer = 0; outer < 8; ++outer) {
+                                void** head = headFn(listbox);
+                                if (!head || !RehostReadableBytes(head, 4)) break;
+                                char* node = reinterpret_cast<char*>(*head);
+                                bool removed = false;
+                                for (int guard = 0; node && guard < 64; ++guard) {
+                                    if (!RehostReadableBytes(node, 4)) break;
+                                    void* item = *reinterpret_cast<void**>(node);
+                                    void* next = RehostReadableBytes(node + 8, 4)
+                                        ? *reinterpret_cast<void**>(node + 8) : nullptr;
+                                    // Only remove the tracked guest row object. Matching
+                                    // by name here could delete the host's own row when
+                                    // both players use the same name.
+                                    const bool match = (item && item == row);
+                                    if (match) {
+                                        removeItem(listbox, item, 1);
+                                        removed = true;
+                                        break;
+                                    }
+                                    node = static_cast<char*>(next);
+                                }
+                                if (!removed) break;
+                            }
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_hotjoinHostGuestRow = nullptr;
+    g_hotjoinHostGuestLobby = nullptr;
+    g_hotjoinHostPendingNode = nullptr;
+    g_hotjoinHostGuestRowCountry = 0xFFFFFFFFu;
+}
+
+// Keeps the host lobby row in sync with the joining player's session node:
+// creates it on first sight (rebel flag, greyed, pending) and updates the flag
+// to the chosen country while it is still greyed until the native arrive call.
+void HotjoinHostEnsureGuestRow(void* game) {
+    if (!g_hotjoin || !game) return;
+    void* lobby = HotjoinLobbyFromGame(game);
+    if (!lobby) return;
+    uint32_t guestId = 0;
+    void* node = HotjoinGuestNode(game, &guestId);
+    if (!node) return;
+    {
+        static void* loggedNode = nullptr;
+        if (node != loggedNode && g_log) {
+            loggedNode = node;
+            uint32_t cap = 0, sz = 0;
+            if (RehostReadableBytes(static_cast<char*>(node) + 0x10, 8)) {
+                sz = *reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 0x10);
+                cap = *reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 0x14);
+            }
+            HostJoinLog("hotjoin: dbg guest node=0x%08X id=%u nameSize=%u cap=%u tag=0x%06X country=%u",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(node)),
+                        static_cast<unsigned>(guestId), sz, cap,
+                        *reinterpret_cast<unsigned*>(static_cast<char*>(node) + 0x20),
+                        *reinterpret_cast<unsigned*>(static_cast<char*>(node) + 0x24));
+        }
+    }
+    char name[64] = {};
+    if (RehostReadableBytes(node, 0x18)) {
+        const char* text = RehostLegacyStringText(
+            reinterpret_cast<const LegacyEngineString*>(node));
+        if (text && text[0]) strncpy_s(name, sizeof(name), text, _TRUNCATE);
+    }
+    if (!name[0]) return;
+    strncpy_s(g_hotjoinHostGuestName, sizeof(g_hotjoinHostGuestName), name, _TRUNCATE);
+    if (guestId) g_hotjoinHostGuestId = guestId;
+    // During the frontend -> in-game session handoff the new session player
+    // node starts without a country: restore the country the guest chose so
+    // the host keeps treating it as the same player (Sweden in the test).
+    if (g_hotjoinHostHandoff && g_hotjoinHostCommittedCountry != 0 &&
+        RehostReadableBytes(static_cast<char*>(node) + 0x20, 8)) {
+        uint32_t* nodeTag = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 0x20);
+        uint32_t* nodeCountry = reinterpret_cast<uint32_t*>(static_cast<char*>(node) + 0x24);
+        if (*nodeCountry == 0 || (*nodeTag & 0x00FFFFFFu) == 0x2D2D2Du) {
+            *nodeTag = g_hotjoinHostCommittedTag;
+            *nodeCountry = g_hotjoinHostCommittedCountry;
+            if (g_log) {
+                HostJoinLog("hotjoin: restored %s country on the guest's in-game session node "
+                            "(id %u)", name,
+                            static_cast<unsigned>(*reinterpret_cast<uint32_t*>(
+                                static_cast<char*>(node) + kHotjoinPlayerIdOffset)));
+            }
+        }
+    }
+    if (g_hotjoinHostGuestRow) {
+        bool valid = false;
+        if (RehostReadableBytes(g_hotjoinHostGuestRow, 4)) {
+            void** vt = *reinterpret_cast<void***>(g_hotjoinHostGuestRow);
+            valid = reinterpret_cast<uintptr_t>(vt) ==
+                    g_gameImageBase + kHotjoinLobbyItemVtableRva;
+        }
+        if (!valid || g_hotjoinHostGuestLobby != lobby) {
+            g_hotjoinHostGuestRow = nullptr;
+            g_hotjoinHostGuestLobby = nullptr;
+            g_hotjoinHostGuestRowCountry = 0xFFFFFFFFu;
+        }
+    }
+    // Keep the lobby row bound to the live session player node. When the
+    // joiner creates its in-game session the frontend node is dropped/freed and
+    // a new node appears; the native arrive handler writes the player id
+    // through row+0x2C, so a dangling old node would corrupt the heap.
+    if (g_hotjoinHostGuestRow &&
+        RehostReadableBytes(static_cast<char*>(g_hotjoinHostGuestRow) +
+                                kHotjoinLobbyItemNodeOffset + 4, 4)) {
+        void** rowNodeSlot = reinterpret_cast<void**>(
+            static_cast<char*>(g_hotjoinHostGuestRow) + kHotjoinLobbyItemNodeOffset);
+        if (*rowNodeSlot != node) {
+            *rowNodeSlot = node;
+            if (g_log) {
+                HostJoinLog("hotjoin: host lobby row for '%s' rebound to live node 0x%08X "
+                            "(id %u)", name, static_cast<unsigned>(
+                                reinterpret_cast<uintptr_t>(node)),
+                            static_cast<unsigned>(guestId));
+            }
+        }
+    }
+    if (!g_hotjoinHostGuestRow && !g_hotjoinHostGuestCommitted) {
+        static DWORD lastAttemptTick = 0;
+        const DWORD now = GetTickCount();
+        if (lastAttemptTick && (now - lastAttemptTick) < 1000) return;
+        lastAttemptTick = now;
+        void* item = HotjoinHostCreateGuestRow(game, lobby, node, name);
+        if (item) {
+            g_hotjoinHostGuestRow = item;
+            g_hotjoinHostGuestLobby = lobby;
+            g_hotjoinHostPendingNode = HotjoinHostAddPendingEntry(lobby, name);
+            const uint32_t country = RehostReadableBytes(static_cast<char*>(node) +
+                                                             kHotjoinPlayerCountryOffset + 4, 4)
+                ? *reinterpret_cast<const uint32_t*>(static_cast<char*>(node) +
+                                                     kHotjoinPlayerCountryOffset)
+                : 0;
+            g_hotjoinHostGuestRowCountry = country;
+            if (g_log) {
+                HostJoinLog("hotjoin: host added lobby row for '%s' (id %u, rebel flag, grey) "
+                            "and blocked START until the joiner is ready",
+                            name, static_cast<unsigned>(guestId));
+            }
+        }
+    }
+    if (g_hotjoinHostGuestRow && RehostReadableBytes(static_cast<char*>(node) +
+                                                         kHotjoinPlayerCountryOffset + 4, 4)) {
+        const uint32_t country = *reinterpret_cast<const uint32_t*>(static_cast<char*>(node) +
+                                                                    kHotjoinPlayerCountryOffset);
+        if (country != g_hotjoinHostGuestRowCountry) {
+            g_hotjoinHostGuestRowCountry = country;
+            HotjoinRowSetCountry(g_hotjoinHostGuestRow, country);
+            if (g_hotjoinHostHandoff || g_hotjoinHostGuestArrived) {
+                HotjoinRowSetFrame(g_hotjoinHostGuestRow, 0);
+            } else {
+                HotjoinRowSetFrame(g_hotjoinHostGuestRow, 3);
+            }
+            if (g_log) {
+                HostJoinLog("hotjoin: host lobby row for '%s' updated to country index %u (%s)",
+                            name, static_cast<unsigned>(country),
+                            g_hotjoinHostHandoff ? "bright, in-game session"
+                                                 : "grey until connected");
+            }
+        } else if (g_hotjoinHostHandoff || g_hotjoinHostGuestArrived) {
+            HotjoinRowSetFrame(g_hotjoinHostGuestRow, 0);
+        }
+    }
+}
+#pragma warning(pop)
+
+// Adds a line to the host's in-game lobby chat through the native chat observer
+// FUN_00696B10 (it builds the ingame_lobby_chat_text row and scrolls the
+// chatlog). The message is a 0x18D text object (vtable 0x00E3D020, std::string
+// at +8); one object is allocated and reused for every line.
+bool HotjoinHostChatLine(const char* text) {
+    if (!text || !text[0] || !g_gameImageBase) return false;
+    void* game = HotjoinActiveGame();
+    if (!game) return false;
+    void* lobby = HotjoinLobbyFromGame(game);
+    if (!lobby) return false;
+    if (!g_hotjoinHostChatText) {
+        using AllocateFn = void* (__cdecl*)(size_t);
+        const AllocateFn allocate =
+            reinterpret_cast<AllocateFn>(g_gameImageBase + kOperatorNewRva);
+        if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(allocate))) return false;
+        void* object = nullptr;
+        __try {
+            object = allocate(0x24);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            object = nullptr;
+        }
+        if (!object) return false;
+        memset(object, 0, 0x24);
+        *reinterpret_cast<void**>(object) =
+            reinterpret_cast<void*>(g_gameImageBase + kHotjoinChatTextVtableRva);
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(object) + 4) = 0x18Du;
+        InitLegacyEngineString(
+            reinterpret_cast<LegacyEngineString*>(static_cast<char*>(object) + 8), "");
+        g_hotjoinHostChatText = object;
+    }
+    RehostSetString(g_hotjoinHostChatText, 8, text);
+    using LobbyChatFn = void (__thiscall*)(void* lobby, void* message);
+    const LobbyChatFn chat =
+        reinterpret_cast<LobbyChatFn>(g_gameImageBase + kHotjoinLobbyChatRva);
+    bool ok = false;
+    __try {
+        chat(lobby, g_hotjoinHostChatText);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    return ok;
+}
+
+void* HotjoinFindGameSetupScreen() {
+    if (!g_frontendManager || !g_gameImageBase) return nullptr;
+    const uintptr_t expected = g_gameImageBase + kHotjoinGameSetupVtableRva;
+    for (int pass = 0; pass < 2; ++pass) {
+        void** screens = pass == 0 ? RehostScreens(g_frontendManager)
+                                   : RehostScreensFallback(g_frontendManager);
+        if (!screens) continue;
+        for (int i = 0; i < kFrontendScreenCount; ++i) {
+            void* screen = screens[i];
+            if (!screen || !RehostReadableBytes(screen, 4)) continue;
+            if (reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(screen)) == expected) {
+                return screen;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Sets the "save_progress" label of the local player's row in the CGameSetup
+// (frontend lobby) player list; native FUN_00774D60 does the same for its own
+// save transfers. Silent no-op when the lobby is not on screen.
+void HotjoinClientSetLobbyProgress(const char* text) {
+    if (!g_gameImageBase || !text) return;
+    void* setup = HotjoinFindGameSetupScreen();
+    if (!setup) return;
+    if (!RehostReadableBytes(static_cast<char*>(setup) + kHotjoinGameSetupGuiOffset + 4, 4)) {
+        return;
+    }
+    void* gui = *reinterpret_cast<void**>(static_cast<char*>(setup) + kHotjoinGameSetupGuiOffset);
+    if (!gui) return;
+    const uint32_t localId = HotjoinLocalMachineId();
+    __try {
+        void* listbox = FindNamedControl(gui, kHotjoinLobbyGuiListSlot, "multiplayer_list");
+        if (!listbox) {
+            void* panel = FindNamedControl(gui, kHotjoinLobbyGuiChildSlot, "multiplayer");
+            if (panel) {
+                listbox = FindNamedControl(panel, kHotjoinLobbyGuiListSlot, "multiplayer_list");
+            }
+        }
+        if (!listbox || !RehostReadableBytes(listbox, 4)) return;
+        void** vtable = *reinterpret_cast<void***>(listbox);
+        if (!vtable || !LooksLikeGamePointer(vtable)) return;
+        using ListHeadFn = void*** (__thiscall*)(void*);
+        const ListHeadFn headFn = reinterpret_cast<ListHeadFn>(
+            vtable[kHotjoinGuiListHeadSlot / sizeof(void*)]);
+        if (!headFn || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(headFn))) return;
+        void*** head = headFn(listbox);
+        if (!head || !RehostReadableBytes(head, 4)) return;
+        char* node = reinterpret_cast<char*>(*head);
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(node, 4)) break;
+            void* row = *reinterpret_cast<void**>(node);
+            void* next = nullptr;
+            if (RehostReadableBytes(node + kHotjoinNodeNextOffset, 4)) {
+                next = *reinterpret_cast<void**>(node + kHotjoinNodeNextOffset);
+            }
+            if (row &&
+                RehostReadableBytes(static_cast<char*>(row) + kHotjoinRowMachineIdOffset + 4, 4)) {
+                const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(row) + kHotjoinRowMachineIdOffset);
+                if (id == localId || localId == 0xFFFFFFFFu) {
+                    if (RehostReadableBytes(
+                            static_cast<char*>(row) + kHotjoinRowWindowOffset + 4, 4)) {
+                        void* wrapper = *reinterpret_cast<void**>(
+                            static_cast<char*>(row) + kHotjoinRowWindowOffset);
+                        uint32_t usedSlot = 0;
+                        void* label = wrapper
+                            ? FindRowControl(wrapper, "save_progress", &usedSlot)
+                            : nullptr;
+                        if (label) SetControlText(label, text);
+                    }
+                    break;
+                }
+            }
+            node = static_cast<char*>(next);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Refills the "Playable Countries" list of the CGameSetup lobby from the world
+// that our native load just loaded (FUN_0076D340, the same routine the native
+// post-load refresh calls). Without it the client lobby shows an empty country
+// list and the only way to pick a country is the map.
+void HotjoinClientRefreshLobbyCountries() {
+    if (!g_gameImageBase) return;
+    void* setup = HotjoinFindGameSetupScreen();
+    if (!setup) return;
+    using RefreshCountriesFn = void (__stdcall*)(void* setup);
+    const RefreshCountriesFn refresh = reinterpret_cast<RefreshCountriesFn>(
+        g_gameImageBase + kHotjoinLobbyRefreshCountriesRva);
+    __try {
+        refresh(setup);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// The frontend lobby keeps a live session connected to the host (the one the
+// native country handler sends CSetCountryControllerCommand through). The
+// native save load builds a brand new CGame whose CIngameLobby creates a second
+// session that tries to connect with the same player name: the host treats it
+// as a duplicate and drops the original client ("banned" on the client,
+// "Player disconnected" on the host). Capture the live session before the load
+// and re-attach it to the loaded game afterwards.
+void* HotjoinCurrentLobbySession() {
+    if (!g_gameImageBase) return nullptr;
+    void* setup = HotjoinFindGameSetupScreen();
+    if (!setup || !RehostReadableBytes(static_cast<char*>(setup) + 8, 4)) return nullptr;
+    void* owner = *reinterpret_cast<void**>(static_cast<char*>(setup) + 4);
+    if (!owner || !RehostReadableBytes(owner, 4)) return nullptr;
+    void** vtable = *reinterpret_cast<void***>(owner);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return nullptr;
+    using GetSessionFn = void* (__thiscall*)(void*);
+    const GetSessionFn get =
+        reinterpret_cast<GetSessionFn>(vtable[0x44 / sizeof(void*)]);
+    if (!get || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(get))) return nullptr;
+    void* session = nullptr;
+    __try {
+        session = get(owner);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        session = nullptr;
+    }
+    if (g_log) {
+        unsigned sessionVt = 0;
+        unsigned sessionState = 0;
+        unsigned sessionId = 0;
+        if (session && RehostReadableBytes(session, 0x70)) {
+            void** svt = *reinterpret_cast<void***>(session);
+            if (svt && LooksLikeGamePointer(svt)) {
+                sessionVt = static_cast<unsigned>(reinterpret_cast<uintptr_t>(svt) -
+                                                  g_gameImageBase);
+            }
+            sessionState = *reinterpret_cast<unsigned*>(static_cast<char*>(session) + 0x2C);
+            sessionId = *reinterpret_cast<unsigned*>(static_cast<char*>(session) + 0x6C);
+        }
+        HostJoinLog("hotjoin: lobby session lookup setup=0x%08X owner=0x%08X getRva=0x%06X "
+                    "session=0x%08X vtRva=0x%X state=%u id=%u",
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(setup)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(owner)),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(get) - g_gameImageBase),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(session)),
+                    sessionVt, sessionState, sessionId);
+    }
+    if (!session || !RehostReadableBytes(session, 0x70)) return nullptr;
+    void** sessionVtable = *reinterpret_cast<void***>(session);
+    if (!sessionVtable || !LooksLikeGamePointer(sessionVtable)) return nullptr;
+    return session;
+}
+
+void HotjoinClientAdoptLobbySession(void* loadedGame, void* liveSession) {
+    if (!loadedGame || !liveSession || !g_gameImageBase) {
+        if (g_log) {
+            HostJoinLog("hotjoin: session adopt skipped (game=0x%08X live=0x%08X)",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(loadedGame)),
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(liveSession)));
+        }
+        return;
+    }
+    const unsigned loadedVt = RehostReadableBytes(loadedGame, 4)
+        ? static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+              *reinterpret_cast<void***>(loadedGame)) - g_gameImageBase)
+        : 0;
+    const bool validGame = loadedVt == kHotjoinGameVtableRva;
+    if (!validGame) {
+        if (g_log) {
+            HostJoinLog("hotjoin: session adopt skipped: loaded game 0x%08X vtRva=0x%X "
+                        "(live session 0x%08X)",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(loadedGame)),
+                        loadedVt,
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(liveSession)));
+        }
+        return;
+    }
+    __try {
+        void* holder = nullptr;
+        if (RehostReadableBytes(static_cast<char*>(loadedGame) +
+                                    kHotjoinGameNetworkHolderOffset + 4, 4)) {
+            holder = *reinterpret_cast<void**>(static_cast<char*>(loadedGame) +
+                                               kHotjoinGameNetworkHolderOffset);
+        }
+        void* previous = nullptr;
+        if (holder && RehostReadableBytes(static_cast<char*>(holder) +
+                                              kHotjoinHolderSessionOffset + 4, 4)) {
+            void** slot = reinterpret_cast<void**>(static_cast<char*>(holder) +
+                                                   kHotjoinHolderSessionOffset);
+            previous = *slot;
+            if (previous != liveSession) *slot = liveSession;
+        }
+        void* lobby = nullptr;
+        if (RehostReadableBytes(static_cast<char*>(loadedGame) +
+                                    kHotjoinGameLobbyOffset + 4, 4)) {
+            lobby = *reinterpret_cast<void**>(static_cast<char*>(loadedGame) +
+                                              kHotjoinGameLobbyOffset);
+        }
+        if (lobby && RehostReadableBytes(static_cast<char*>(lobby) +
+                                             kHotjoinLobbySessionOffset + 4, 4)) {
+            *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                      kHotjoinLobbySessionOffset) = liveSession;
+        }
+        g_hotjoinAdoptedSession = liveSession;
+        if (g_log) {
+            HostJoinLog("hotjoin: client adopted the live lobby session 0x%08X "
+                        "(loaded game session was 0x%08X)",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(liveSession)),
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(previous)));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// The loaded CGame is not the active object right after FUN_0067F1D0 (the
+// frontend view is still app+0xB24) and its constructor is not one of the two
+// exported CGame ctors, so locate it by scanning private heap memory for an
+// object whose vptr is the CGame vtable and whose +0x17E8 / +0x1D18 fields
+// point to the network manager (vtable RVA 0xA0845C) and the in-game lobby
+// (vtable RVA 0xA0B310). Prefer the object whose lobby session is not the live
+// one (i.e. the session created by the load).
+void* HotjoinFindLoadedGameByScan(void* liveSession) {
+    if (!g_gameImageBase) return nullptr;
+    const uint32_t gameVt = static_cast<uint32_t>(g_gameImageBase + kHotjoinGameVtableRva);
+    const uint32_t holderVtRva = 0xA0845C;
+    void* fallback = nullptr;
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    while (addr < maxAddr) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+            break;
+        }
+        const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
+                              !(mbi.Protect & PAGE_NOACCESS) &&
+                              (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                              PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE));
+        if (readable && mbi.Type == MEM_PRIVATE && mbi.RegionSize <= 0x8000000) {
+            const unsigned char* base = static_cast<const unsigned char*>(mbi.BaseAddress);
+            const SIZE_T size = mbi.RegionSize;
+            for (SIZE_T i = 0; i + 4 <= size; i += 4) {
+                if (*reinterpret_cast<const uint32_t*>(base + i) != gameVt) continue;
+                void* cand = const_cast<unsigned char*>(base + i);
+                void* holder = nullptr;
+                void* lobby = nullptr;
+                if (!RehostReadableBytes(static_cast<char*>(cand) +
+                                             kHotjoinGameNetworkHolderOffset + 4, 4) ||
+                    !RehostReadableBytes(static_cast<char*>(cand) +
+                                             kHotjoinGameLobbyOffset + 4, 4)) {
+                    continue;
+                }
+                holder = *reinterpret_cast<void**>(static_cast<char*>(cand) +
+                                                   kHotjoinGameNetworkHolderOffset);
+                lobby = *reinterpret_cast<void**>(static_cast<char*>(cand) +
+                                                  kHotjoinGameLobbyOffset);
+                if (!holder || !lobby || !RehostReadableBytes(holder, 4) ||
+                    !RehostReadableBytes(lobby, 4)) {
+                    continue;
+                }
+                if (reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(holder)) !=
+                    g_gameImageBase + holderVtRva) {
+                    continue;
+                }
+                if (reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(lobby)) !=
+                    g_gameImageBase + kHotjoinLobbyVtableRva) {
+                    continue;
+                }
+                void* lobbySession = nullptr;
+                if (RehostReadableBytes(static_cast<char*>(lobby) +
+                                            kHotjoinLobbySessionOffset + 4, 4)) {
+                    lobbySession = *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                                             kHotjoinLobbySessionOffset);
+                }
+                if (!lobbySession || lobbySession == liveSession) {
+                    if (!fallback) fallback = cand;
+                    continue;
+                }
+                return cand;
+            }
+        }
+        if (next <= addr) break;
+        addr = next;
+    }
+    return fallback;
+}
+
+// Before each native CGame::Update keep the loaded game wired to the adopted
+// host session: the frontend teardown clears the network manager's session slot
+// and the lobby's session field while leaving the lobby object alive.
+void HotjoinEnsureAdoptedSession(void* game) {
+    if (!g_hotjoinAdoptedSession || !game || !g_gameImageBase) return;
+    if (!RehostReadableBytes(game, 4)) return;
+    if (reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(game)) !=
+        g_gameImageBase + kHotjoinGameVtableRva) {
+        return;
+    }
+    __try {
+        void* holder = nullptr;
+        if (RehostReadableBytes(static_cast<char*>(game) +
+                                    kHotjoinGameNetworkHolderOffset + 4, 4)) {
+            holder = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                               kHotjoinGameNetworkHolderOffset);
+        }
+        if (holder && RehostReadableBytes(static_cast<char*>(holder) +
+                                              kHotjoinHolderSessionOffset + 4, 4)) {
+            void** slot = reinterpret_cast<void**>(static_cast<char*>(holder) +
+                                                   kHotjoinHolderSessionOffset);
+            if (*slot != g_hotjoinAdoptedSession) *slot = g_hotjoinAdoptedSession;
+        }
+        void* lobby = nullptr;
+        if (RehostReadableBytes(static_cast<char*>(game) +
+                                    kHotjoinGameLobbyOffset + 4, 4)) {
+            lobby = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                              kHotjoinGameLobbyOffset);
+        }
+        if (lobby && RehostReadableBytes(static_cast<char*>(lobby) +
+                                             kHotjoinLobbySessionOffset + 4, 4)) {
+            void** lobbySlot = reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                                        kHotjoinLobbySessionOffset);
+            if (*lobbySlot != g_hotjoinAdoptedSession) *lobbySlot = g_hotjoinAdoptedSession;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// FUN_0067F1D0 returns before app+0xB24 points at the loaded CGame (the active
+// object is still the frontend view right after the call). Poll every tick
+// until the loaded game is active and re-attach the captured live session.
+void HotjoinTryAdoptPendingSession(DWORD now) {
+    if (!g_hotjoinClientLiveSession || !g_gameImageBase) return;
+    void* app = RehostAppObject();
+    if (!app) return;
+    void* active = nullptr;
+    __try {
+        if (RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+            active = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        active = nullptr;
+    }
+    if (active && RehostReadableBytes(active, 4) &&
+        reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(active)) ==
+            g_gameImageBase + kHotjoinGameVtableRva) {
+        HotjoinClientAdoptLobbySession(active, g_hotjoinClientLiveSession);
+        g_hotjoinClientLiveSession = nullptr;
+        return;
+    }
+    if ((now - g_hotjoinClientLiveSessionTick) > 180000) {
+        if (g_log) HostJoinLog("hotjoin: loaded game did not become active in time; lobby session not adopted");
+        g_hotjoinClientLiveSession = nullptr;
+    }
+}
+
+int HotjoinFindCountryByTag(uint32_t raw) {
+    if (!raw || !g_gameImageBase) return -1;
+    int found = -1;
+    __try {
+        // Same validated layout as the player-lost CONT_AI guard: the country
+        // flags array lives at app+0xAEC..+0xAF0 (begin/end pointers) and the
+        // CCountry pointers at (*(DAT_012587e4) + 4). The previous lookup
+        // trusted a "count" at the object head and could return an index far
+        // beyond the real array, which then corrupted memory through
+        // app+0xAEC[index] (and through the broadcast CSetCountryController).
+        void* app = *reinterpret_cast<void**>(g_gameImageBase + kAppGlobalRva);
+        if (!app || !RehostReadableBytes(static_cast<char*>(app) + 0xAF4, 4)) return -1;
+        const uint32_t humanBegin = *reinterpret_cast<const uint32_t*>(
+            static_cast<const char*>(app) + 0xAEC);
+        const uint32_t humanEnd = *reinterpret_cast<const uint32_t*>(
+            static_cast<const char*>(app) + 0xAF0);
+        if (!humanBegin || humanEnd <= humanBegin) return -1;
+        const uint32_t count = (humanEnd - humanBegin) / 4;
+        if (count == 0 || count > kMaxCountrySlots) return -1;
+        void* countryObjects = *reinterpret_cast<void**>(
+            g_gameImageBase + kCountryManagerGlobalRva);
+        if (!countryObjects || !RehostReadableBytes(countryObjects, 8)) return -1;
+        void* countries = *reinterpret_cast<void**>(
+            static_cast<char*>(countryObjects) + 4);
+        if (!countries || !RehostReadableBytes(countries, count * sizeof(uint32_t))) {
+            return -1;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t country = *reinterpret_cast<const uint32_t*>(
+                static_cast<const char*>(countries) + i * sizeof(uint32_t));
+            if (!country) continue;
+            if (!RehostReadableBytes(
+                    reinterpret_cast<const void*>(
+                        static_cast<uintptr_t>(country) + kHotjoinCountryTagOffset),
+                    sizeof(uint32_t))) {
+                continue;
+            }
+            const uint32_t tag = *reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const char*>(static_cast<uintptr_t>(country)) +
+                kHotjoinCountryTagOffset);
+            if ((tag & 0x00FFFFFFu) == raw) {
+                found = static_cast<int>(i);
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = -1;
+    }
+    return found;
+}
+
+// Local branch of CSetCountryControllerCommand::Execute (FUN_00729850): mark
+// the given country as the local human player. Re-applied for a few frames
+// after the save load because the engine may reset the human flags while it
+// finishes loading.
+bool HotjoinApplyLocalCountry(void* game, uint32_t raw, uint32_t countryIndex) {
+    if (!game || !g_gameImageBase) return false;
+    if (countryIndex >= kMaxCountrySlots) return false;
+    bool ok = false;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(game) + kHotjoinLocalCountryOffset, 8)) {
+            return false;
+        }
+        void* humanArray = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                     kHotjoinHumanArrayOffset);
+        void* humanEnd = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                   kHotjoinHumanArrayOffset + 4);
+        if (!humanArray || !humanEnd ||
+            reinterpret_cast<uintptr_t>(humanEnd) <= reinterpret_cast<uintptr_t>(humanArray) ||
+            reinterpret_cast<uintptr_t>(humanArray) + countryIndex * 4 + 4 >
+                reinterpret_cast<uintptr_t>(humanEnd) ||
+            !RehostReadableBytes(static_cast<char*>(humanArray) + countryIndex * 4, 4)) {
+            return false;
+        }
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(game) + kHotjoinLocalTagOffset) = raw;
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(game) + kHotjoinLocalCountryOffset) =
+            countryIndex;
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(humanArray) + countryIndex * 4) = 1;
+        *reinterpret_cast<unsigned char*>(static_cast<char*>(game) +
+                                          kHotjoinLocalFlagOffset) = 1;
+        uint32_t localId = 0xFFFFFFFFu;
+        void* net = KickNetworkObject();
+        if (net && RehostReadableBytes(static_cast<char*>(net) + kHotjoinMachineIdOffset, 4)) {
+            localId = *reinterpret_cast<uint32_t*>(static_cast<char*>(net) +
+                                                   kHotjoinMachineIdOffset);
+        }
+        void* node = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                kHotjoinPlayerListOffset);
+        uint32_t guard = 0;
+        while (node && guard++ < 128) {
+            if (!RehostReadableBytes(node, kHotjoinPlayerNextOffset + 4)) break;
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+            if (id == localId) {
+                *reinterpret_cast<uint32_t*>(static_cast<char*>(node) +
+                                             kHotjoinPlayerTagOffset) = raw;
+                *reinterpret_cast<uint32_t*>(static_cast<char*>(node) +
+                                             kHotjoinPlayerCountryOffset) = countryIndex;
+            }
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                             kHotjoinPlayerNextOffset);
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    return ok;
+}
+
+uintptr_t g_hotjoinEraseAiTarget = 0;
+uintptr_t g_hotjoinDestroyAiTarget = 0;
+
+extern "C" __declspec(naked) void v2dll_HotjoinEraseAiThunk() {
+    __asm {
+        mov eax, dword ptr [esp + 4]
+        mov edx, dword ptr [esp + 8]
+        call dword ptr [g_hotjoinEraseAiTarget]
+        ret
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinDestroyAiThunk() {
+    __asm {
+        push edi
+        mov edi, dword ptr [esp + 8]
+        call dword ptr [g_hotjoinDestroyAiTarget]
+        pop edi
+        ret
+    }
+}
+
+// Removes the AI controller of a country that is played by a human in the
+// hotjoin session, using the same native cleanup the game runs when a human
+// takes over a country (erase from world+0xA4, destroy, free, clear +0x208).
+void HotjoinRemoveCountryAi(uint32_t country) {
+    if (!g_gameImageBase) return;
+    __try {
+        void* world = RehostAppObject();
+        if (!world || !RehostReadableBytes(static_cast<char*>(world) + 0xA4 + 8, 8)) return;
+        void* countryManager = *reinterpret_cast<void**>(g_gameImageBase + 0xE587E4);
+        if (!countryManager || !RehostReadableBytes(countryManager, 8)) return;
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(countryManager);
+        void* countryArray = *reinterpret_cast<void**>(static_cast<char*>(countryManager) + 4);
+        if (!countryArray || country >= count || country >= kMaxCountrySlots ||
+            !RehostReadableBytes(static_cast<char*>(countryArray) + country * 4, 4)) {
+            return;
+        }
+        void* countryObject = *reinterpret_cast<void**>(static_cast<char*>(countryArray) +
+                                                         country * 4);
+        if (!countryObject || !RehostReadableBytes(static_cast<char*>(countryObject) + 0x208 + 4, 4)) {
+            return;
+        }
+        void* aiObject = *reinterpret_cast<void**>(static_cast<char*>(countryObject) + 0x208);
+        if (!aiObject) return;
+        if (!g_hotjoinEraseAiTarget) g_hotjoinEraseAiTarget = g_gameImageBase + 0x28E9F0;  // FUN_0068E9F0
+        if (!g_hotjoinDestroyAiTarget) g_hotjoinDestroyAiTarget = g_gameImageBase + 0x4BE00; // FUN_0044BE00
+        if (!LooksLikeCodeAddress(g_hotjoinEraseAiTarget) ||
+            !LooksLikeCodeAddress(g_hotjoinDestroyAiTarget)) {
+            return;
+        }
+        uintptr_t aiSlot = reinterpret_cast<uintptr_t>(aiObject);
+        using EraseAiFn = void (__cdecl*)(uintptr_t vectorAddr, uintptr_t slotAddr);
+        using DestroyAiFn = void (__cdecl*)(uintptr_t aiAddr);
+        reinterpret_cast<EraseAiFn>(&v2dll_HotjoinEraseAiThunk)(
+            reinterpret_cast<uintptr_t>(static_cast<char*>(world) + 0xA4),
+            reinterpret_cast<uintptr_t>(&aiSlot));
+        reinterpret_cast<DestroyAiFn>(&v2dll_HotjoinDestroyAiThunk)(
+            reinterpret_cast<uintptr_t>(aiObject));
+        using DeleteFn = void (__cdecl*)(void*);
+        const DeleteFn deleteBlock = reinterpret_cast<DeleteFn>(
+            g_gameImageBase + kOperatorDeleteRva);
+        if (LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(deleteBlock))) {
+            deleteBlock(aiObject);
+        }
+        *reinterpret_cast<void**>(static_cast<char*>(countryObject) + 0x208) = nullptr;
+        if (g_log) {
+            HostJoinLog("hotjoin: removed AI object 0x%08X for human country %u",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(aiObject)),
+                        static_cast<unsigned>(country));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Keeps the human-country table (app+0xAEC, per-country human flags) the same
+// on host and joiner: host's country = 1, joiner's country = 2. The native
+// CSetCountryControllerCommand only marks the local/remote flag on one side in
+// this late-join flow, which made the simulation diverge (out of sync).
+void HotjoinSyncHumanCountries() {
+    if (!g_hotjoin || !g_gameImageBase) return;
+    if (!(g_hotjoinClientEnteredGame || g_hotjoinClientHotjoinGame ||
+          g_hotjoinHostStage != kHjHostIdle || g_hotjoinHostHandoff ||
+          g_hotjoinHostGameSynced)) {
+        return;
+    }
+    const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+    if (mode == 1 && g_hotjoinHostStage == kHjHostIdle &&
+        (!g_hotjoinHostGameSynced || g_hotjoinHostSyncDone)) {
+        return;
+    }
+    void* app = RehostAppObject();
+    if (!app) return;
+    const char* hostName = g_hotjoinHostHeader.hostName[0] ? g_hotjoinHostHeader.hostName
+                                                           : g_hotjoinClientHostName;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(app) + kHotjoinHumanArrayOffset + 8, 8) ||
+            !RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return;
+        }
+        void* humanBegin = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                                     kHotjoinHumanArrayOffset);
+        void* humanEnd = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                                   kHotjoinHumanArrayOffset + 4);
+        if (!humanBegin || !humanEnd || reinterpret_cast<uintptr_t>(humanEnd) <=
+                                           reinterpret_cast<uintptr_t>(humanBegin)) {
+            return;
+        }
+        const uint32_t count = static_cast<uint32_t>(
+            (reinterpret_cast<uintptr_t>(humanEnd) - reinterpret_cast<uintptr_t>(humanBegin)) / 4);
+        if (count == 0 || count > kMaxCountrySlots) return;
+        int32_t localId = -1;
+        if (mode == 1) localId = LocalPlayerId();
+        void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+            const uint32_t tag = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(node) + kHotjoinPlayerTagOffset);
+            const uint32_t country = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(node) + kHotjoinPlayerCountryOffset);
+            const char* name = RehostLegacyStringText(
+                reinterpret_cast<const LegacyEngineString*>(node));
+            const bool isHostNode = mode == 1
+                ? ((localId >= 0 && static_cast<uint32_t>(localId) == id) ||
+                   (hostName && hostName[0] && name && name[0] &&
+                    _stricmp(name, hostName) == 0))
+                : ((g_hotjoinClientHostId && id == g_hotjoinClientHostId) ||
+                   (hostName && hostName[0] && name && name[0] &&
+                    _stricmp(name, hostName) == 0));
+            if (mode == 1) {
+                // On the host only touch its own country while waiting; the
+                // guest country stays as loaded (AI) until the game really
+                // starts, so a kicked guest leaves no half-applied state.
+                if (!isHostNode &&
+                    (!g_hotjoinHostGameSynced || g_hotjoinHostGuestGone)) {
+                    node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                                     kHotjoinPlayerNextOffset);
+                    continue;
+                }
+            }
+            if (name && name[0] && country != 0 && country < count &&
+                (tag & 0x00FFFFFFu) != 0 && (tag & 0x00FFFFFFu) != 0x2D2D2Du &&
+                RehostReadableBytes(static_cast<char*>(humanBegin) + country * 4, 4)) {
+                const uint32_t desired = isHostNode ? 1u : 2u;
+                uint32_t* slot = reinterpret_cast<uint32_t*>(static_cast<char*>(humanBegin) +
+                                                             country * 4);
+                if (*slot != desired) {
+                    *slot = desired;
+                    if (g_log) {
+                        HostJoinLog("hotjoin: human flag for %s (country %u) set to %u",
+                                    name, static_cast<unsigned>(country),
+                                    static_cast<unsigned>(desired));
+                    }
+                }
+                HotjoinRemoveCountryAi(country);
+            }
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                             kHotjoinPlayerNextOffset);
+        }
+        if (mode == 1 && g_hotjoinHostGameSynced) {
+            g_hotjoinHostSyncDone = true;
+        }
+        // Note: app+0x60 is a one-shot UI refresh flag consumed by CGame::Update
+        // (it closes/rebuilds the chat window). Do not keep it forced here.
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Adds the host's own player to the hotjoin client's session player list
+// (app+0x18) right after the save is loaded, before the in-game lobby is built.
+// The native in-game lobby constructor creates one row per player in that list;
+// without the host node the client lobby only showed itself and the host was
+// missing from the game's human player list.
+void* HotjoinClientEnsureHostPlayerNode(void* app) {
+    if (!app || !g_gameImageBase) return nullptr;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return nullptr;
+        }
+        void* head = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        const uint32_t localId = HotjoinLocalMachineId();
+        const uint32_t hostId = g_hotjoinClientHostId;
+        uint32_t hostCountry = g_hotjoinClientHostCountry;
+        uint32_t hostTag = g_hotjoinClientHostTag;
+        char hostName[40] = {};
+        if (g_hotjoinClientHostName[0]) {
+            strncpy_s(hostName, sizeof(hostName), g_hotjoinClientHostName, _TRUNCATE);
+        }
+        void* templateNode = nullptr;
+        void* node = head;
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+            const char* nodeName = RehostLegacyStringText(
+                reinterpret_cast<const LegacyEngineString*>(node));
+            if ((hostId != 0 && id == hostId) ||
+                (hostName[0] && nodeName && strcmp(nodeName, hostName) == 0)) {
+                return node;
+            }
+            if (!templateNode && localId != 0xFFFFFFFFu && id == localId) templateNode = node;
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                             kHotjoinPlayerNextOffset);
+        }
+        if (!templateNode) templateNode = head;
+        if (!hostName[0] || (hostCountry == 0 && hostTag == 0)) {
+            // Fallback to the country the loaded save gave to the local player
+            // (the host's country was the human country stored in the save).
+            if (templateNode && RehostReadableBytes(templateNode, 0x3C)) {
+                const uint32_t saveTag = *reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(templateNode) + kHotjoinPlayerTagOffset);
+                const uint32_t saveCountry = *reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(templateNode) + kHotjoinPlayerCountryOffset);
+                if (hostCountry == 0) hostCountry = saveCountry;
+                if (hostTag == 0) hostTag = saveTag;
+            }
+        }
+        if (!hostName[0]) return nullptr;
+        using AllocateFn = void* (__cdecl*)(size_t);
+        const AllocateFn allocate =
+            reinterpret_cast<AllocateFn>(g_gameImageBase + kOperatorNewRva);
+        if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(allocate))) return nullptr;
+        void* created = allocate(0x40);
+        if (!created) return nullptr;
+        memset(created, 0, 0x40);
+        if (templateNode && RehostReadableBytes(templateNode, 0x3C)) {
+            memcpy(static_cast<char*>(created) + 0x18,
+                   static_cast<char*>(templateNode) + 0x18, 0x3C - 0x18);
+            if (g_log) {
+                const uint32_t* fields = reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(templateNode) + 0x18);
+                HostJoinLog("hotjoin: dbg player node template fields "
+                            "%08X %08X %08X %08X %08X %08X %08X %08X %08X",
+                            fields[0], fields[1], fields[2], fields[3], fields[4],
+                            fields[5], fields[6], fields[7], fields[8]);
+            }
+        }
+        InitLegacyEngineString(reinterpret_cast<LegacyEngineString*>(created), "");
+        RehostSetString(created, 0, hostName);
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(created) + kHotjoinPlayerIdOffset) =
+            hostId ? hostId : 1;
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(created) + kHotjoinPlayerTagOffset) =
+            hostTag;
+        *reinterpret_cast<uint32_t*>(static_cast<char*>(created) +
+                                     kHotjoinPlayerCountryOffset) = hostCountry;
+        *reinterpret_cast<void**>(static_cast<char*>(created) + kHotjoinPlayerNextOffset) = head;
+        *reinterpret_cast<void**>(static_cast<char*>(app) + kHotjoinPlayerListOffset) = created;
+        // Keep the list bookkeeping in sync with the new node: tail at app+0x1C,
+        // player count at app+0x20 (the UI and the Tab panel use that count).
+        if (RehostReadableBytes(static_cast<char*>(app) + 0x1C + 8, 8)) {
+            void** tail = reinterpret_cast<void**>(static_cast<char*>(app) + 0x1C);
+            uint32_t* count = reinterpret_cast<uint32_t*>(static_cast<char*>(app) + 0x20);
+            if (!head) *tail = created;
+            if (*count < 64) *count += 1;
+        }
+        if (g_log) {
+            HostJoinLog("hotjoin: added host player '%s' (id %u, tag 0x%06X, country %u) to the "
+                        "client player list",
+                        hostName, static_cast<unsigned>(hostId ? hostId : 1),
+                        static_cast<unsigned>(hostTag), static_cast<unsigned>(hostCountry));
+        }
+        return created;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// Builds CSetCountryControllerCommand (FUN_007297A0) and sends it through the
+// live session exactly like the native lobby handlers do.
+bool HotjoinSendCountryCommand(void* game, uint32_t raw, uint32_t countryIndex,
+                               uint32_t targetMachineId) {
+    if (!game || !g_gameImageBase) return false;
+    if (countryIndex >= kMaxCountrySlots) return false;
+    void* networkObject = KickNetworkObject();
+    void* session = KickNetworkSessionFrom(networkObject);
+    if (!session) {
+        if (g_log) HostJoinLog("hotjoin: no live network session; country command not sent");
+        return false;
+    }
+    using AllocateFn = void* (__cdecl*)(size_t);
+    const AllocateFn allocate =
+        reinterpret_cast<AllocateFn>(g_gameImageBase + kOperatorNewRva);
+    if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(allocate))) return false;
+    void* command = nullptr;
+    __try {
+        command = allocate(0x50);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        command = nullptr;
+    }
+    if (!command) return false;
+    // FUN_007297A0 ends with "ret 0x18": it is callee-cleanup (stdcall-style)
+    // for its 6 stack arguments (this + 5 fields). Declaring it __cdecl made
+    // the compiler add esp,0x18 on top of the callee's ret 0x18, drifting ESP
+    // 0x18 bytes into the saved registers/SEH record of this frame; that
+    // corrupted EBX/ESI/EDI in the caller (the bogus country index in the log)
+    // and ended in FAST_FAIL_INVALID_EXCEPTION_CHAIN after the next fault.
+    using CtorFn = void* (__stdcall*)(void*, uint32_t, uint32_t, uint32_t, uint32_t,
+                                      uint32_t);
+    const CtorFn ctor =
+        reinterpret_cast<CtorFn>(g_gameImageBase + kHotjoinSetCountryCtorRva);
+    const uint32_t localTag = *reinterpret_cast<const uint32_t*>(
+        static_cast<char*>(game) + kHotjoinLocalTagOffset);
+    const uint32_t localCountry = *reinterpret_cast<const uint32_t*>(
+        static_cast<char*>(game) + kHotjoinLocalCountryOffset);
+    bool built = false;
+    __try {
+        ctor(command, raw, countryIndex, localTag, localCountry, targetMachineId);
+        built = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        built = false;
+    }
+    if (!built) return false;
+    void** sessionVtable = *reinterpret_cast<void***>(session);
+    if (!sessionVtable || !LooksLikeGamePointer(sessionVtable)) return false;
+    const SendNetworkEventFn send = reinterpret_cast<SendNetworkEventFn>(
+        sessionVtable[kSessionSendSlot / sizeof(void*)]);
+    if (!send || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(send))) return false;
+    bool sent = false;
+    __try {
+        send(session, command);
+        sent = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        sent = false;
+    }
+    if (g_log) {
+        HostJoinLog("hotjoin: CSetCountryControllerCommand tag=0x%06X country=%u target=%u sent=%u",
+                    static_cast<unsigned>(raw), static_cast<unsigned>(countryIndex),
+                    static_cast<unsigned>(targetMachineId), sent ? 1u : 0u);
+    }
+    return sent;
+}
+
+bool HotjoinCallStartGame() {
+    if (!g_gameImageBase) return false;
+    using StartExecFn = void (__cdecl*)();
+    const StartExecFn fn =
+        reinterpret_cast<StartExecFn>(g_gameImageBase + kHotjoinStartGameExecRva);
+    bool ok = false;
+    __try {
+        fn();
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (g_log) {
+            HostJoinLog("hotjoin: CStartGame::Execute faulted; will retry entering the lobby");
+        }
+    }
+    return ok;
+}
+
+void HotjoinCloseHostSockets() {
+    if (g_hotjoinHostSocket != INVALID_SOCKET) {
+        closesocket(g_hotjoinHostSocket);
+        g_hotjoinHostSocket = INVALID_SOCKET;
+    }
+    if (g_hotjoinListenSocket != INVALID_SOCKET) {
+        closesocket(g_hotjoinListenSocket);
+        g_hotjoinListenSocket = INVALID_SOCKET;
+    }
+    if (g_hotjoinHostFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hotjoinHostFile);
+        g_hotjoinHostFile = INVALID_HANDLE_VALUE;
+    }
+    if (g_hotjoinHostData) {
+        VirtualFree(g_hotjoinHostData, 0, MEM_RELEASE);
+        g_hotjoinHostData = nullptr;
+    }
+}
+
+// Release the native game pause held during the host flow. Called from
+// HotjoinHostResetFlow; a restarting flow calls HotjoinHostBegin immediately
+// afterwards in the same tick, so the pause never opens between them.
+void HotjoinHostReleasePause() {
+    if (!g_gameImageBase) return;
+    void* app = RehostAppObject();
+    if (!app || !RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+        return;
+    }
+    void* game = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+    HotjoinSetGamePaused(game, false);
+}
+
+void HotjoinHostResetFlow(const char* reason) {
+    HotjoinCloseHostSockets();
+    HotjoinHostReleasePause();
+    if (!g_hotjoinHostGuestCommitted) {
+        HotjoinHostRemoveGuestRow(g_hotjoinHostGuestName);
+    }
+    g_hotjoinHostGuestCommitted = false;
+    void* activeGame = HotjoinActiveGame();
+    if (activeGame) {
+        void* window = HotjoinLobbyWindow(activeGame);
+        if (window) HotjoinSetWindowVisible(window, false);
+    }
+    g_hotjoinHostHeaderDone = false;
+    g_hotjoinHostHeaderSent = 0;
+    g_hotjoinHostSent = 0;
+    g_hotjoinHostRemaining = 0;
+    g_hotjoinHostStage = kHjHostIdle;
+    g_hotjoinHostArrivalSent = false;
+    g_hotjoinHostGuestArrived = false;
+    g_hotjoinHostGuestGone = false;
+    g_hotjoinHostProgressBucket = 0xFFFFFFFFu;
+    g_hotjoinHostUiPhase = 0;
+    g_hotjoinHostPhase4Tick = 0;
+    g_hotjoinHostLobbyShown = false;
+    g_hotjoinHostLobbyHiddenTick = 0;
+    InterlockedExchange(&g_hotjoinHostKickCancel, 0);
+    g_hotjoinHostKickCancelReason[0] = '\0';
+    InterlockedExchange(&g_hotjoinHostPending, 0);
+    InterlockedExchange(&g_hotjoinNativeStartSeen, 0);
+    InterlockedExchange(&g_hotjoinAllowNativeStart, 0);
+    // Once START has been sent the guest owns a normal in-game session; do
+    // not keep the old handoff latch around, or the next late joiner would be
+    // mistaken for the handoff reconnection and ignored.
+    g_hotjoinHostHandoff = false;
+    g_hotjoinHostClientReconnectSeen = false;
+    if (reason && g_log) HostJoinLog("hotjoin: host flow reset (%s)", reason);
+}
+
+// Cancels the hotjoin wait after the guest is kicked from the in-game lobby.
+// The reset is deferred briefly so the native leave/disconnect of the kicked
+// player is processed while the game is still paused in the lobby (avoiding
+// the in-game "player lost" dialog); the host then resumes the game normally.
+void HotjoinHostRequestCancel(const char* reason) {
+    if (g_hotjoinHostStage == kHjHostIdle) return;
+    if (InterlockedCompareExchange(&g_hotjoinHostKickCancel, 1, 0) != 0) return;
+    g_hotjoinHostKickCancelTick = GetTickCount();
+    strncpy_s(g_hotjoinHostKickCancelReason, sizeof(g_hotjoinHostKickCancelReason),
+              reason ? reason : "guest kicked", _TRUNCATE);
+}
+
+bool HotjoinStartListening() {
+    if (!HotjoinWsaStart(true)) return false;
+    if (g_hotjoinListenSocket != INVALID_SOCKET) return true;
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    BOOL reuse = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
+               sizeof(reuse));
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(static_cast<u_short>(g_hotjoinPort));
+    if (bind(s, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
+        listen(s, 4) == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        closesocket(s);
+        if (g_log) {
+            HostJoinLog("hotjoin: cannot listen on TCP port %u (error %d); save cannot be delivered",
+                        static_cast<unsigned>(g_hotjoinPort), error);
+        }
+        return false;
+    }
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+    g_hotjoinListenSocket = s;
+    if (g_log) {
+        HostJoinLog("hotjoin: host listening for the late-joining client on TCP port %u",
+                    static_cast<unsigned>(g_hotjoinPort));
+    }
+    return true;
+}
+
+bool HotjoinSaveHostGame(void* game) {
+    if (!game || !g_gameImageBase) return false;
+    HotjoinResolvePaths();
+    LegacyEngineString path;
+    InitLegacyEngineString(&path, "");
+    RehostSetString(&path, 0, g_hotjoinHostSavePath);
+    using SaveGameFn = void (__thiscall*)(LegacyEngineString* path, void* app);
+    const SaveGameFn saveGame =
+        reinterpret_cast<SaveGameFn>(g_gameImageBase + kHotjoinSaveGameRva);
+    bool called = false;
+    __try {
+        saveGame(&path, game);
+        called = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        called = false;
+    }
+    const DWORD attributesFull = g_hotjoinHostSaveFullPath[0]
+        ? GetFileAttributesA(g_hotjoinHostSaveFullPath) : INVALID_FILE_ATTRIBUTES;
+    const bool existsFull = attributesFull != INVALID_FILE_ATTRIBUTES &&
+                            !(attributesFull & FILE_ATTRIBUTE_DIRECTORY);
+    const DWORD attributesRel = GetFileAttributesA(g_hotjoinHostSavePath);
+    const bool existsRel = attributesRel != INVALID_FILE_ATTRIBUTES &&
+                           !(attributesRel & FILE_ATTRIBUTE_DIRECTORY);
+    const bool exists = existsFull || existsRel;
+    if (g_log) {
+        HostJoinLog("hotjoin: native save '%s' -> '%s' ok=%u exists=%u (full=%u rel=%u)",
+                    g_hotjoinHostSavePath, g_hotjoinHostSaveFullPath,
+                    called ? 1u : 0u, exists ? 1u : 0u,
+                    existsFull ? 1u : 0u, existsRel ? 1u : 0u);
+    }
+    return called && exists;
+}
+
+void HotjoinHostBegin(void* game) {
+    if (!game || !g_gameImageBase) return;
+    HotjoinResolvePaths();
+    // The country is chosen by the joiner in the frontend lobby; the plugin no
+    // longer reserves or forces one. hotjoin_country is kept in the INI only
+    // for backwards compatibility.
+    g_hotjoinHostCountryRaw = 0;
+    g_hotjoinHostCountryIndex = -1;
+    g_hotjoinHostCountryApplied = false;
+    g_hotjoinHostFlowUsed = true;
+    g_hotjoinHostArrivalSent = false;
+    g_hotjoinHostGuestArrived = false;
+    g_hotjoinHostProgressBucket = 0xFFFFFFFFu;
+    g_hotjoinHostUiPhase = 0;
+    g_hotjoinHostGuestId = 0;
+    g_hotjoinHostGuestName[0] = '\0';
+    g_hotjoinHostGuestRow = nullptr;
+    g_hotjoinHostGuestLobby = nullptr;
+    g_hotjoinHostPendingNode = nullptr;
+    g_hotjoinHostFakeNode = nullptr;
+    g_hotjoinHostGuestRowCountry = 0xFFFFFFFFu;
+    g_hotjoinHostGuestCommitted = false;
+    g_hotjoinHostHandoff = false;
+    g_hotjoinHostClientReconnectSeen = false;
+    g_hotjoinHostCommittedCountry = 0;
+    g_hotjoinHostCommittedTag = 0;
+    g_hotjoinHostGuestSeenTick = GetTickCount();
+    g_hotjoinHostGameSynced = false;
+    g_hotjoinHostSyncDone = false;
+    g_hotjoinHostGuestGone = false;
+    g_hotjoinHostPhase4Tick = 0;
+    g_hotjoinHostLobbyShown = false;
+    g_hotjoinHostLobbyHiddenTick = 0;
+    InterlockedExchange(&g_hotjoinHostKickCancel, 0);
+    g_hotjoinHostKickCancelReason[0] = '\0';
+    InterlockedExchange(&g_hotjoinNativeStartSeen, 0);
+    // 1) Pause the simulation (date-bar pause + lock), only for this flow.
+    HotjoinSetGamePaused(game, true);
+    // 2) Reopen the in-game lobby window (shows the joining player). Use the
+    // same native setup the game runs when the lobby is first opened.
+    HotjoinReopenLobbyWindow(game);
+    void* window = HotjoinLobbyWindow(game);
+    if (window) HotjoinSetWindowVisible(window, true);
+    g_hotjoinHostLobbyShown = window != nullptr;
+    g_hotjoinHostLobbyHiddenTick = 0;
+    HotjoinGuestNode(game, &g_hotjoinHostGuestId);  // refresh the guest name
+    if (g_log) {
+        HostJoinLog("hotjoin: host detected the late joiner; paused=1 lobby_window=0x%08X "
+                    "guest='%s' id=%u",
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(window)),
+                    g_hotjoinHostGuestName[0] ? g_hotjoinHostGuestName : "?",
+                    static_cast<unsigned>(g_hotjoinHostGuestId));
+    }
+    // 3) Save the game and start serving it.
+    if (!HotjoinSaveHostGame(game)) {
+        HotjoinHostResetFlow("save failed");
+        return;
+    }
+    if (!HotjoinStartListening()) {
+        HotjoinHostResetFlow("listen failed");
+        return;
+    }
+    g_hotjoinHostStage = kHjHostListening;
+    g_hotjoinHostStageTick = GetTickCount();
+    g_hotjoinHostUiPhase = 1;
+    HotjoinHostChatLine("A player is joining; saving the game for the late joiner...");
+}
+
+// The joining player's save has been loaded on the client. Keep the host
+// paused with the lobby open until the player chooses a country in the
+// frontend lobby (native CSetCountryControllerCommand) and then start.
+void HotjoinHostOnClientReady(void* game) {
+    const DWORD now = GetTickCount();
+    const DWORD elapsed = now - g_hotjoinHostStageTick;
+    uint32_t guestId = 0;
+    HotjoinGuestNode(game, &guestId);
+    g_hotjoinHostGuestId = guestId;
+    g_hotjoinHostStage = kHjHostWaitCountry;
+    g_hotjoinHostStageTick = now;
+    g_hotjoinHostGuestSeenTick = now;
+    g_hotjoinHostUiPhase = 3;
+    if (g_log) {
+        HostJoinLog("hotjoin: client reported READY after %u ms (save loaded); waiting for "
+                    "'%s' (id %u) to choose a country in the lobby (auto=%u)",
+                    static_cast<unsigned>(elapsed),
+                    g_hotjoinHostGuestName[0] ? g_hotjoinHostGuestName : "?",
+                    static_cast<unsigned>(guestId),
+                    g_hotjoinAutoResume ? 1u : 0u);
+    }
+    HotjoinHostChatLine("Savegame transfer done. Waiting for the player to choose a country...");
+}
+
+// Marks the joining player as "arrived" in the native in-game lobby so the
+// pending count reaches zero, ALL_PLAYERS_HERE is posted and the START button
+// becomes usable. Native callback FUN_00694E20 takes (lobby, name std::string,
+// player id) and pops the pending entry that the lobby created for the player.
+void HotjoinHostMarkGuestArrived(void* game) {
+    if (!game || g_hotjoinHostArrivalSent || !g_gameImageBase) return;
+    void* lobby = HotjoinLobbyFromGame(game);
+    if (!lobby) return;
+    uint32_t guestId = 0;
+    uint32_t guestCountry = 0;
+    uint32_t guestTag = 0;
+    void* node = HotjoinGuestCountryNode(game, &guestId, &guestCountry, &guestTag);
+    if (!node || guestId == 0) return;
+    using ArriveFn = void (__stdcall*)(void* lobby, void* nameString, uint32_t id);
+    const ArriveFn arrive = reinterpret_cast<ArriveFn>(
+        g_gameImageBase + kHotjoinLobbyArriveRva);
+    __try {
+        arrive(lobby, node, guestId);
+        g_hotjoinHostArrivalSent = true;
+        g_hotjoinHostGuestId = guestId;
+        g_hotjoinHostPendingNode = nullptr;
+        // The native arrive handler hides the greyed shield (frame 0); apply it
+        // explicitly too so the flag turns bright as soon as the joiner is in.
+        if (g_hotjoinHostGuestRow) HotjoinRowSetFrame(g_hotjoinHostGuestRow, 0);
+        if (g_log) {
+            HostJoinLog("hotjoin: joining player '%s' (id %u) marked as arrived in the "
+                        "in-game lobby",
+                        g_hotjoinHostGuestName[0] ? g_hotjoinHostGuestName : "?",
+                        static_cast<unsigned>(guestId));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void HotjoinHostSendNativeStart(void* game) {
+    if (!game || !g_gameImageBase) return;
+    void* lobby = HotjoinLobbyFromGame(game);
+    if (!lobby) return;
+    using LobbyStartFn = void (__fastcall*)(void* lobby);
+    const LobbyStartFn start = reinterpret_cast<LobbyStartFn>(
+        g_gameImageBase + kHotjoinLobbyStartRva);
+    bool started = false;
+    InterlockedExchange(&g_hotjoinAllowNativeStart, 1);
+    __try {
+        start(lobby);
+        started = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        started = false;
+    }
+    InterlockedExchange(&g_hotjoinAllowNativeStart, 0);
+    if (g_log) {
+        HostJoinLog("hotjoin: native in-game lobby START %s (lobby=0x%08X)",
+                    started ? "sent" : "faulted; using local CStartGame::Execute",
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(lobby)));
+    }
+    if (!started) HotjoinCallStartGame();
+}
+
+// Ends the host flow: optionally sends the native START, clears the pause and
+// the lock, hides the in-game lobby window and resets the state.
+void HotjoinHostFinish(void* game, bool sendStart) {
+    g_hotjoinHostGuestCommitted = true;
+    {
+        uint32_t country = 0;
+        uint32_t tag = 0;
+        if (game && HotjoinGuestCountryNode(game, nullptr, &country, &tag)) {
+            g_hotjoinHostCommittedCountry = country;
+            g_hotjoinHostCommittedTag = tag;
+        }
+    }
+    if (sendStart) HotjoinHostSendNativeStart(game);
+    if (g_hotjoinHostGuestArrived && !g_hotjoinHostGuestGone) HotjoinResetRngForStart();
+
+    if (g_hotjoinHostGuestArrived && !g_hotjoinHostGuestGone) {
+        // Arm the first-comparison RNG/event realign used after a reload so
+        // host and joiner enter the resumed day from the same generator state.
+        cp::features::request_sync_realign();
+    }
+    if (g_hotjoinHostSocket != INVALID_SOCKET && g_hotjoinHostGuestArrived &&
+        !g_hotjoinHostGuestGone) {
+        // Tell the joiner to reset RNG and clear its inherited pause in the
+        // same paused moment, so both peers resume from the same state.
+        const int sent = send(g_hotjoinHostSocket, "GO\n", 3, 0);
+        if (g_log) {
+            HostJoinLog("hotjoin: host resuming; GO %s to the joiner",
+                        sent == 3 ? "sent" : "send failed");
+        }
+    }
+    g_hotjoinHostGameSynced = g_hotjoinHostGuestArrived && !g_hotjoinHostGuestGone;
+    g_hotjoinHostSyncDone = false;
+    HotjoinSetGamePaused(game, false);
+    void* window = HotjoinLobbyWindow(game);
+    if (window) HotjoinSetWindowVisible(window, false);
+    const bool wasNativeStart = InterlockedCompareExchange(&g_hotjoinNativeStartSeen, 0, 0) != 0;
+    HotjoinHostResetFlow(sendStart ? "client loaded the save and chose a country; game resumed"
+                                   : (wasNativeStart
+                                          ? "START pressed by the host; game resumed"
+                                          : "host finished the hotjoin flow; game resumed"));
+}
+
+// Copies the host's own player entry (id, country, tag, name) into the save
+// transfer header so the joining client can add the host to its player list.
+void HotjoinHostFillHeaderIdentity() {
+    g_hotjoinHostHeader.hostId = 0;
+    g_hotjoinHostHeader.hostCountry = 0;
+    g_hotjoinHostHeader.hostTag = 0;
+    g_hotjoinHostHeader.hostName[0] = '\0';
+    void* app = RehostAppObject();
+    if (!app || !g_gameImageBase) return;
+    const uint32_t localId = HotjoinLocalMachineId();
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return;
+        }
+        void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        void* match = nullptr;
+        void* fallback = nullptr;
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+            if (id == localId && localId != 0) {
+                match = node;
+                break;
+            }
+            if (!fallback) fallback = node;
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                             kHotjoinPlayerNextOffset);
+        }
+        if (!match) match = fallback;
+        if (!match) return;
+        const char* name = RehostLegacyStringText(
+            reinterpret_cast<const LegacyEngineString*>(match));
+        if (name && name[0]) {
+            strncpy_s(g_hotjoinHostHeader.hostName, sizeof(g_hotjoinHostHeader.hostName),
+                      name, _TRUNCATE);
+        }
+        g_hotjoinHostHeader.hostId = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(match) + kHotjoinPlayerIdOffset);
+        if (!g_hotjoinHostHeader.hostId) g_hotjoinHostHeader.hostId = localId;
+        g_hotjoinHostHeader.hostTag = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(match) + kHotjoinPlayerTagOffset);
+        g_hotjoinHostHeader.hostCountry = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(match) + kHotjoinPlayerCountryOffset);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void HotjoinHostAcceptTick() {
+    if (g_hotjoinListenSocket == INVALID_SOCKET) return;
+    for (int guard = 0; guard < 4; ++guard) {
+        sockaddr_in peer = {};
+        int peerLength = static_cast<int>(sizeof(peer));
+        const SOCKET accepted = accept(g_hotjoinListenSocket,
+                                       reinterpret_cast<sockaddr*>(&peer), &peerLength);
+        if (accepted == INVALID_SOCKET) return;
+        char ip[64] = {};
+        InetNtopA(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+        HANDLE file = INVALID_HANDLE_VALUE;
+        if (g_hotjoinHostSaveFullPath[0]) {
+            file = CreateFileA(g_hotjoinHostSaveFullPath, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        if (file == INVALID_HANDLE_VALUE) {
+            file = CreateFileA(g_hotjoinHostSavePath, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        LARGE_INTEGER size = {};
+        if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &size) ||
+            size.QuadPart <= 0) {
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            closesocket(accepted);
+            if (g_log) HostJoinLog("hotjoin: accepted %s but the save file is not readable", ip);
+            continue;
+        }
+        // Load the whole save into memory and close the file immediately: the
+        // non-blocking send loop is much simpler and avoids ReadFile/seek
+        // bookkeeping (a partial send used to leave the file pointer ahead of
+        // the unsent data, and a ReadFile failure aborted the transfer right
+        // after the header).
+        const uint64_t fileSize = static_cast<uint64_t>(size.QuadPart);
+        unsigned char* data = static_cast<unsigned char*>(
+            VirtualAlloc(nullptr, static_cast<SIZE_T>(fileSize),
+                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        bool readOk = data != nullptr;
+        uint64_t totalRead = 0;
+        while (readOk && totalRead < fileSize) {
+            const DWORD chunk = static_cast<DWORD>(
+                (fileSize - totalRead) > 0x100000u ? 0x100000u : (fileSize - totalRead));
+            DWORD got = 0;
+            if (!ReadFile(file, data + totalRead, chunk, &got, nullptr) || got == 0) {
+                readOk = false;
+                break;
+            }
+            totalRead += got;
+        }
+        CloseHandle(file);
+        if (!readOk || totalRead != fileSize) {
+            if (data) VirtualFree(data, 0, MEM_RELEASE);
+            closesocket(accepted);
+            if (g_log) {
+                HostJoinLog("hotjoin: accepted %s but reading the save failed (error %lu, "
+                            "read %llu of %llu)", ip, static_cast<unsigned long>(GetLastError()),
+                            static_cast<unsigned long long>(totalRead),
+                            static_cast<unsigned long long>(fileSize));
+            }
+            continue;
+        }
+        u_long nonBlocking = 1;
+        ioctlsocket(accepted, FIONBIO, &nonBlocking);
+        g_hotjoinHostFile = INVALID_HANDLE_VALUE;
+        g_hotjoinHostData = data;
+        g_hotjoinHostFileSize = fileSize;
+        g_hotjoinHostSent = 0;
+        g_hotjoinHostRemaining = g_hotjoinHostFileSize;
+        memset(&g_hotjoinHostHeader, 0, sizeof(g_hotjoinHostHeader));
+        memcpy(g_hotjoinHostHeader.magic, "V2HJ", 4);
+        g_hotjoinHostHeader.fileSize = g_hotjoinHostFileSize;
+        HotjoinHostFillHeaderIdentity();
+        g_hotjoinHostHeaderSent = 0;
+        g_hotjoinHostHeaderDone = false;
+        g_hotjoinHostSocket = accepted;
+        g_hotjoinHostStage = kHjHostSending;
+        g_hotjoinHostStageTick = GetTickCount();
+        g_hotjoinHostProgressBucket = 0xFFFFFFFFu;
+        g_hotjoinHostUiPhase = 1;
+        HotjoinGuestNode(HotjoinActiveGame(), &g_hotjoinHostGuestId);
+        if (g_log) {
+            HostJoinLog("hotjoin: late-joining client %s connected to the save server; "
+                        "sending '%s' (%llu bytes) tag=0x%06X",
+                        ip, g_hotjoinHostSavePath,
+                        static_cast<unsigned long long>(g_hotjoinHostFileSize),
+                        static_cast<unsigned>(g_hotjoinHostHeader.hostTag));
+        }
+        return;
+    }
+}
+
+void HotjoinHostSendTick() {
+    if (g_hotjoinHostSocket == INVALID_SOCKET) {
+        HotjoinHostResetFlow("send socket lost");
+        return;
+    }
+    for (int guard = 0; guard < 64; ++guard) {
+        if (!g_hotjoinHostHeaderDone) {
+            const int headerSize = static_cast<int>(sizeof(g_hotjoinHostHeader));
+            const int headerRemaining = headerSize - g_hotjoinHostHeaderSent;
+            const int sent = send(g_hotjoinHostSocket,
+                                  reinterpret_cast<const char*>(&g_hotjoinHostHeader) +
+                                      g_hotjoinHostHeaderSent,
+                                  headerRemaining, 0);
+            if (sent == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEWOULDBLOCK) return;
+                HotjoinHostResetFlow("header send failed");
+                return;
+            }
+            if (sent <= 0) return;
+            g_hotjoinHostHeaderSent += sent;
+            if (g_hotjoinHostHeaderSent >= headerSize) g_hotjoinHostHeaderDone = true;
+        }
+        if (g_hotjoinHostHeaderDone) {
+            if (g_hotjoinHostRemaining == 0 || !g_hotjoinHostData) {
+                if (g_hotjoinHostData) {
+                    VirtualFree(g_hotjoinHostData, 0, MEM_RELEASE);
+                    g_hotjoinHostData = nullptr;
+                }
+                g_hotjoinHostStage = kHjHostWaitReady;
+                g_hotjoinHostStageTick = GetTickCount();
+                g_hotjoinHostUiPhase = 2;
+                if (g_log) HostJoinLog("hotjoin: save delivered; waiting for the client to load it");
+                HotjoinHostChatLine("Savegame transfer done. Waiting for the client to load the save...");
+                return;
+            }
+            const uint64_t left = g_hotjoinHostRemaining;
+            const int chunk = static_cast<int>(left > 65536u ? 65536u : left);
+            const int sent = send(g_hotjoinHostSocket,
+                                  reinterpret_cast<const char*>(g_hotjoinHostData + g_hotjoinHostSent),
+                                  chunk, 0);
+            if (sent == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEWOULDBLOCK) return;
+                HotjoinHostResetFlow("save send failed");
+                return;
+            }
+            if (sent <= 0) return;
+            g_hotjoinHostSent += static_cast<uint64_t>(sent);
+            g_hotjoinHostRemaining -= static_cast<uint64_t>(sent);
+            if (g_hotjoinHostFileSize > 0) {
+                const uint32_t percent = static_cast<uint32_t>(
+                    (g_hotjoinHostSent * 100u) / g_hotjoinHostFileSize);
+                const uint32_t bucket = (percent / 10u) * 10u;
+                if (bucket != g_hotjoinHostProgressBucket) {
+                    g_hotjoinHostProgressBucket = bucket;
+                    char line[160] = {};
+                    _snprintf_s(line, sizeof(line), _TRUNCATE,
+                                "Save progress: %u %% (%s)", static_cast<unsigned>(percent),
+                                g_hotjoinHostGuestName[0] ? g_hotjoinHostGuestName
+                                                          : "late joiner");
+                    HotjoinHostChatLine(line);
+                }
+            }
+        }
+    }
+}
+
+void HotjoinHostWaitReadyTick(void* game) {
+    if (g_hotjoinHostSocket == INVALID_SOCKET) {
+        HotjoinHostResetFlow("client socket lost before READY");
+        return;
+    }
+    char buffer[32] = {};
+    const int received = recv(g_hotjoinHostSocket, buffer, sizeof(buffer) - 1, 0);
+    if (received > 0) {
+        buffer[received] = '\0';
+        if (strstr(buffer, "RDY") != nullptr) {
+            // Keep the control connection open until GO is sent on finish.
+            HotjoinHostOnClientReady(game);
+        }
+        return;
+    }
+    if (received == 0) {
+        HotjoinHostResetFlow("client closed the connection before READY");
+        return;
+    }
+    const int error = WSAGetLastError();
+    if (error != WSAEWOULDBLOCK && error != WSAEINTR) {
+        HotjoinHostResetFlow("client recv failed");
+    }
+}
+
+void HotjoinHostTick(void* game) {
+    const DWORD now = GetTickCount();
+    if (g_hotjoinHostStage != kHjHostIdle &&
+        InterlockedExchange(&g_hotjoinNativeStartSeen, 0) != 0) {
+        // The host pressed START in the native in-game lobby (the gate let the
+        // call through because the joiner had a country). The native START
+        // already sent CStartGame; just release the pause and close the flow.
+        HotjoinHostFinish(game, false);
+        return;
+    }
+    if (g_hotjoinHostStage != kHjHostIdle &&
+        InterlockedCompareExchange(&g_hotjoinHostKickCancel, 0, 0) != 0) {
+        // The guest was kicked from the in-game lobby. Let the native
+        // disconnect/leave be processed while paused, then cancel the flow.
+        const DWORD cancelElapsed = now - g_hotjoinHostKickCancelTick;
+        uint32_t guestId = 0;
+        void* guestNode = HotjoinGuestNode(game, &guestId);
+        if (!guestNode || cancelElapsed > 900) {
+            char reason[80] = {};
+            strncpy_s(reason, sizeof(reason),
+                      g_hotjoinHostKickCancelReason[0] ? g_hotjoinHostKickCancelReason
+                                                       : "guest kicked",
+                      _TRUNCATE);
+            HotjoinHostResetFlow(reason);
+        }
+        return;
+    }
+    if (g_hotjoinHostStage != kHjHostIdle &&
+        InterlockedCompareExchange(&g_hotjoinHostPending, 0, 0) != 0) {
+        InterlockedExchange(&g_hotjoinHostPending, 0);
+        if ((g_hotjoinHostStage == kHjHostWaitReady ||
+             g_hotjoinHostStage == kHjHostWaitCountry) && g_hotjoinHostGuestGone) {
+            // The previous joiner was kicked/left while the host lobby stayed
+            // open: a new connection starts a fresh save transfer.
+            HotjoinHostResetFlow("new late joiner after the previous guest left");
+            HotjoinHostBegin(game);
+            return;
+        }
+        if (g_hotjoinHostStage == kHjHostWaitReady ||
+            g_hotjoinHostStage == kHjHostWaitCountry) {
+            // The joining client re-created its session after loading the save
+            // and reconnected (new connection id, same player): keep the
+            // current flow and refresh the tracked guest instead of restarting.
+            if (g_log) {
+                HostJoinLog("hotjoin: connection while waiting for the joiner; keeping the "
+                            "current flow");
+            }
+            HotjoinGuestNode(game, &g_hotjoinHostGuestId);
+        } else {
+            // Another late joiner connected while this flow was still waiting
+            // for the first one: restart from a fresh save so the newcomer gets
+            // the current game state. Begin in the same tick so the pause stays
+            // held.
+            HotjoinHostResetFlow("new late joiner; restarting host flow");
+            HotjoinHostBegin(game);
+            return;
+        }
+    }
+    switch (g_hotjoinHostStage) {
+    case kHjHostIdle:
+        if (InterlockedCompareExchange(&g_hotjoinHostPending, 0, 0) != 0) {
+            InterlockedExchange(&g_hotjoinHostPending, 0);
+            HotjoinHostBegin(game);
+        } else if (g_hotjoinHostHandoff) {
+            // The joiner is entering the game with its own in-game session:
+            // keep the lobby row and its persistent node in sync with the new
+            // session player node instead of snapshotting it as a new guest.
+            HotjoinHostEnsureGuestRow(game);
+        } else {
+            // Baseline of players already in the game; the late joiner is any
+            // node whose id is not in this snapshot.
+            HotjoinSnapshotPlayers(game);
+        }
+        break;
+    case kHjHostListening:
+        if ((now - g_hotjoinHostStageTick) > g_hotjoinTimeoutMs) {
+            if (g_log) HostJoinLog("hotjoin: timed out waiting for the client to fetch the save");
+            HotjoinHostChatLine("The late joiner did not connect; resuming the game.");
+            HotjoinHostResetFlow("listen timeout");
+            break;
+        }
+        HotjoinHostAcceptTick();
+        break;
+    case kHjHostSending:
+        if ((now - g_hotjoinHostStageTick) > g_hotjoinTimeoutMs) {
+            if (g_log) HostJoinLog("hotjoin: timed out sending the save");
+            HotjoinHostChatLine("The late joiner did not receive the save; resuming the game.");
+            HotjoinHostResetFlow("send timeout");
+            break;
+        }
+        g_hotjoinHostStageTick = now;
+        HotjoinHostSendTick();
+        break;
+    case kHjHostWaitReady:
+        if ((now - g_hotjoinHostStageTick) > g_hotjoinTimeoutMs) {
+            if (g_log) HostJoinLog("hotjoin: timed out waiting for the client to load the save");
+            HotjoinHostChatLine("The late joiner did not load the save; resuming the game.");
+            HotjoinHostResetFlow("ready timeout");
+            break;
+        }
+        HotjoinHostWaitReadyTick(game);
+        break;
+    case kHjHostWaitCountry: {
+        if (g_hotjoinHostGuestGone) {
+            // Guest kicked/left; keep the lobby open with the host alone so
+            // START works or a new joiner can start a fresh transfer.
+            g_hotjoinHostGuestSeenTick = now;
+            break;
+        }
+        if (g_hotjoinHostGuestArrived) {
+            // The joiner entered its in-game lobby and the native arrive
+            // handler marked its row as arrived (flag bright, pending cleared).
+            if (g_hotjoinHostUiPhase != 5) {
+                g_hotjoinHostUiPhase = 5;
+                if (g_log) {
+                    HostJoinLog("hotjoin: joining player '%s' is in the in-game lobby "
+                                "(flag bright); %s",
+                                g_hotjoinHostGuestName[0] ? g_hotjoinHostGuestName : "?",
+                                g_hotjoinAutoResume ? "resuming"
+                                                    : "waiting for the host to press START");
+                }
+                HotjoinHostChatLine("All players here. Press START to resume the game.");
+                if (g_hotjoinAutoResume) {
+                    HotjoinHostFinish(game, true);
+                    break;
+                }
+            }
+            g_hotjoinHostGuestSeenTick = now;
+            break;
+        }
+        uint32_t tag = 0;
+        uint32_t country = 0;
+        if (HotjoinGuestHasCountry(game, &country, &tag)) {
+            // The joiner picked a country in the frontend lobby; the row shows
+            // that flag greyed until the player actually enters the in-game
+            // lobby (native arrive -> flag bright).
+            if (g_hotjoinHostUiPhase != 4) {
+                g_hotjoinHostUiPhase = 4;
+                g_hotjoinHostPhase4Tick = now;
+                if (g_log) {
+                    char tagText[4] = {
+                        static_cast<char>(tag & 0xFF), static_cast<char>((tag >> 8) & 0xFF),
+                        static_cast<char>((tag >> 16) & 0xFF), '\0'};
+                    HostJoinLog("hotjoin: joining player '%s' chose country %s (index %u); "
+                                "flag updated (grey) until the player enters the lobby",
+                                g_hotjoinHostGuestName[0] ? g_hotjoinHostGuestName : "?",
+                                tagText, static_cast<unsigned>(country));
+                }
+                HotjoinHostChatLine("A country was chosen. Waiting for the player to join the lobby...");
+            }
+        }
+        if (g_hotjoinHostUiPhase == 4 && !g_hotjoinHostGuestArrived &&
+            g_hotjoinHostPhase4Tick && (now - g_hotjoinHostPhase4Tick) > 45000) {
+            // The joiner chose a country but never created its in-game session
+            // (closed the game / crashed): give the game back to the host
+            // instead of leaving it paused forever.
+            if (g_log) {
+                HostJoinLog("hotjoin: the late joiner did not enter the lobby after choosing "
+                            "a country; resuming the game");
+            }
+            HotjoinHostChatLine("The late joiner disconnected. Resuming the game.");
+            HotjoinHostResetFlow("client left after choosing a country");
+            break;
+        }
+        uint32_t guestId = 0;
+        void* guestNode = HotjoinGuestNode(game, &guestId);
+        if (guestNode && guestId != 0) {
+            g_hotjoinHostGuestId = guestId;
+            g_hotjoinHostGuestSeenTick = now;
+        } else if (g_hotjoinHostGuestId != 0 && g_hotjoinHostUiPhase != 4 &&
+                   (now - g_hotjoinHostGuestSeenTick) > 3000) {
+            // (Phase 4 handoff is guarded by the 45 s timer above.)
+            // The joiner closed the game / lost the connection while still in
+            // the lobby: fail fast and give the host the game back unpaused.
+            // Once the joiner picked a country (phase 4) the guest node can
+            // briefly vanish while its in-game session is being created; do not
+            // cancel the flow during that handoff (the normal timeout guards it).
+            if (g_log) {
+                HostJoinLog("hotjoin: the late joiner disconnected before choosing a country; "
+                            "resuming the game");
+            }
+            HotjoinHostChatLine("The late joiner disconnected. Resuming the game.");
+            HotjoinHostResetFlow("client left before choosing a country");
+            break;
+        }
+        if ((now - g_hotjoinHostStageTick) > g_hotjoinTimeoutMs) {
+            if (g_log) {
+                HostJoinLog("hotjoin: timed out waiting for the late joiner to choose a country");
+            }
+            HotjoinHostChatLine("The late joiner did not choose a country; resuming the game.");
+            HotjoinHostResetFlow("country timeout");
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void HotjoinHostBeaconTick() {
+    if (!g_lanScan || !g_hotjoinAdvertiseInGame || !g_gameImageBase) return;
+    LanScanEnsureInstance();
+    if (!LanScanEnsureSocket()) return;
+    const DWORD now = GetTickCount();
+    LanScanReceive(g_frontendManager, true);
+    if ((now - g_lanScanLastBeacon) >= g_lanScanIntervalMs) {
+        g_lanScanLastBeacon = now;
+        LanScanSendBeacon(nullptr, g_frontendManager);
+    }
+}
+
+// The new-connection entry hook: FUN_00A60F40 has stack arguments, so the
+// replacement must preserve every register and the caller's stack untouched.
+extern "C" void __cdecl v2dll_HotjoinNewClientMark() {
+    if (!g_hotjoin || !g_gameImageBase) return;
+    __try {
+        const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+        if (mode != 1) return;
+        void* app = RehostAppObject();
+        if (!app ||
+            !RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+            return;
+        }
+        void* game = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+        if (!game || !RehostReadableBytes(game, 4) ||
+            reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(game)) !=
+                g_gameImageBase + kHotjoinGameVtableRva) {
+            // The active object is not the in-game game (pre-start lobby join).
+            static volatile LONG loggedNotInGame = 0;
+            if (InterlockedIncrement(&loggedNotInGame) == 1 && g_log) {
+                HostJoinLog("hotjoin: new connection before the host game is running; "
+                            "native lobby handling kept");
+            }
+            return;
+        }
+        void* lobby = nullptr;
+        if (RehostReadableBytes(static_cast<char*>(game) + kHotjoinGameLobbyOffset + 4, 4)) {
+            lobby = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                              kHotjoinGameLobbyOffset);
+        }
+        if (!lobby) {
+            static volatile LONG loggedNoLobby = 0;
+            if (InterlockedIncrement(&loggedNoLobby) == 1 && g_log) {
+                HostJoinLog("hotjoin: new connection while the game has no in-game lobby; "
+                            "native handling kept");
+            }
+            return;
+        }
+        if (!g_hotjoinGameSeasoned) {
+            // A normal multiplayer start reconnects the already-present peers
+            // while the game is still loading. Only treat a connection as a
+            // late-join attempt after the host game has really been running.
+            static volatile LONG loggedNotSeasoned = 0;
+            if (InterlockedIncrement(&loggedNotSeasoned) == 1 && g_log) {
+                HostJoinLog("hotjoin: new connection during normal game startup; native "
+                            "handling kept");
+            }
+            return;
+        }
+        // A new connection while the host is idle always starts a fresh
+        // hotjoin flow (including a kicked/crashed player joining again). The
+        // old handoff latch used to swallow that connection forever.
+        if (InterlockedCompareExchange(&g_hotjoinHostPending, 1, 0) == 0) {
+            g_hotjoinHostDetectedTick = GetTickCount();
+            if (g_log) {
+                HostJoinLog("hotjoin: host accepted a new connection while the game is running");
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (g_log) HostJoinLog("hotjoin: new-connection marker faulted; connection left native");
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinNewClientThunk() {
+    __asm {
+        pushfd
+        pushad
+        call v2dll_HotjoinNewClientMark
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinNewClientTrampoline]
+    }
+}
+
+// Resolve the local in-game lobby (app -> active game object -> +0x1D18)
+// when the CPlayerConnected registry lookup comes back empty. The native
+// in-game lobby waits for one CPlayerConnected ("arrived") per pending player
+// before it clears the lobby+0xCC counter and enables START; skipping those
+// commands leaves the host stuck at "Waiting for players...".
+extern "C" void* __cdecl v2dll_HotjoinResolveLobby() {
+    if (!g_gameImageBase) return nullptr;
+    void* lobby = nullptr;
+    __try {
+        void* app = *reinterpret_cast<void**>(g_gameImageBase + kAppGlobalRva);
+        if (app && RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+            void* game = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+            if (game &&
+                RehostReadableBytes(static_cast<char*>(game) + kHotjoinGameLobbyOffset + 4, 4)) {
+                void* candidate = *reinterpret_cast<void**>(static_cast<char*>(game) +
+                                                            kHotjoinGameLobbyOffset);
+                if (candidate && RehostReadableBytes(candidate, 4)) {
+                    void** vtable = *reinterpret_cast<void***>(candidate);
+                    if (reinterpret_cast<uintptr_t>(vtable) ==
+                        g_gameImageBase + kHotjoinLobbyVtableRva) {
+                        lobby = candidate;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        lobby = nullptr;
+    }
+    if (lobby) {
+        static volatile LONG logged = 0;
+        if (InterlockedIncrement(&logged) == 1 && g_log) {
+            HostJoinLog("hotjoin: CPlayerConnected lookup had no lobby; using the local "
+                        "in-game lobby 0x%08X",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(lobby)));
+        }
+    }
+    return lobby;
+}
+
+// CIngameLobby player-list handlers (FUN_00694E20 arrive, FUN_00695950 leave)
+// are cdecl-style functions with three stack arguments: [esp+4] = lobby
+// pointer, [esp+8] = name string, [esp+0xC] = player id, and RET 0xC.
+// When the lobby argument is null the native handlers crash on [lobby+0xDC].
+// Fall back to the local in-game lobby when there is one (so the arrived/left
+// bookkeeping and the ALL_PLAYERS_HERE transition still run); otherwise skip
+// with the native RET 0xC cleanup. Registers are preserved around the helper.
+extern "C" void __cdecl v2dll_HotjoinLogLobbyArrive(void* lobby, void* nameObj, uint32_t id);
+
+extern "C" __declspec(naked) void v2dll_HotjoinLobbyArriveThunk() {
+    __asm {
+        pushfd
+        pushad
+        push dword ptr [esp + 48]
+        push dword ptr [esp + 48]
+        push dword ptr [esp + 48]
+        call v2dll_HotjoinLogLobbyArrive
+        add esp, 12
+        popad
+        popfd
+        cmp dword ptr [esp + 4], 0
+        jne hotjoin_lobby_arrive_go
+        push eax
+        push ecx
+        push edx
+        call v2dll_HotjoinResolveLobby
+        pop edx
+        pop ecx
+        test eax, eax
+        jz hotjoin_lobby_arrive_restore
+        mov dword ptr [esp + 8], eax
+    hotjoin_lobby_arrive_restore:
+        pop eax
+        test eax, eax
+        jz hotjoin_lobby_arrive_skip
+    hotjoin_lobby_arrive_go:
+        jmp dword ptr [g_hotjoinLobbyArriveTrampoline]
+    hotjoin_lobby_arrive_skip:
+        xor eax, eax
+        ret 0xc
+    }
+}
+
+extern "C" int __cdecl v2dll_HotjoinLobbyLeaveGate(void* lobby, void* nameObj, uint32_t id);
+
+extern "C" __declspec(naked) void v2dll_HotjoinLobbyLeaveThunk() {
+    __asm {
+        pushfd
+        pushad
+        push dword ptr [esp + 48]
+        push dword ptr [esp + 48]
+        push dword ptr [esp + 48]
+        call v2dll_HotjoinLobbyLeaveGate
+        add esp, 12
+        test eax, eax
+        jnz hotjoin_lobby_leave_block
+        popad
+        popfd
+        cmp dword ptr [esp + 4], 0
+        jne hotjoin_lobby_leave_go
+        push eax
+        push ecx
+        push edx
+        call v2dll_HotjoinResolveLobby
+        pop edx
+        pop ecx
+        test eax, eax
+        jz hotjoin_lobby_leave_restore
+        mov dword ptr [esp + 8], eax
+    hotjoin_lobby_leave_restore:
+        pop eax
+        test eax, eax
+        jz hotjoin_lobby_leave_skip
+    hotjoin_lobby_leave_go:
+        jmp dword ptr [g_hotjoinLobbyLeaveTrampoline]
+    hotjoin_lobby_leave_block:
+        popad
+        popfd
+    hotjoin_lobby_leave_skip:
+        xor eax, eax
+        ret 0xc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Late-join gates.
+//
+// 1) Country selection in the frontend lobby (CGameSetup): FUN_00770560 (country
+//    list) and FUN_007733A0 (map/shortcut) send CSetCountryControllerCommand.
+//    Both are blocked while this peer is still fetching/loading the host's save,
+//    so the joiner cannot pick a country before the save is loaded.
+// 2) START in the host's in-game lobby (FUN_00697F20): blocked while the late
+//    joiner has not loaded the save and chosen a country yet, so the host cannot
+//    resume into a game with an unassigned joiner.
+// ---------------------------------------------------------------------------
+extern "C" int __cdecl v2dll_HotjoinClientSelectionBlocked() {
+    if (!g_hotjoin) return 0;
+    if (InterlockedCompareExchange(&g_hotjoinClientPending, 0, 0) == 0) return 0;
+    const HotjoinClientStage stage = g_hotjoinClientStage;
+    return (stage == kHjClientConnecting || stage == kHjClientReceiving ||
+            stage == kHjClientLoad) ? 1 : 0;
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinCountryPickListThunk() {
+    __asm {
+        pushfd
+        pushad
+        call v2dll_HotjoinClientSelectionBlocked
+        test eax, eax
+        jnz hotjoin_pick_list_block
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinCountryPickListTrampoline]
+    hotjoin_pick_list_block:
+        popad
+        popfd
+        xor eax, eax
+        ret 4
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinCountryPickMapThunk() {
+    __asm {
+        pushfd
+        pushad
+        call v2dll_HotjoinClientSelectionBlocked
+        test eax, eax
+        jnz hotjoin_pick_map_block
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinCountryPickMapTrampoline]
+    hotjoin_pick_map_block:
+        popad
+        popfd
+        xor eax, eax
+        ret 4
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinPlayButtonThunk() {
+    __asm {
+        pushfd
+        pushad
+        call v2dll_HotjoinClientSelectionBlocked
+        test eax, eax
+        jnz hotjoin_play_block
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinPlayButtonTrampoline]
+    hotjoin_play_block:
         popad
         popfd
         ret
     }
 }
 
-bool InstallAutoRehost(uintptr_t imageBase) {
-    if (!imageBase) return false;
-    g_gameImageBase = imageBase;
-    if (g_autoRehost) {
-        g_originalPlayerLostWindow =
-            reinterpret_cast<PlayerLostWindowFn>(imageBase + kPlayerLostWindowRva);
-        if (!PatchVtableAbsolute(imageBase, kPlayerLostWindowSlotRva,
-                                 imageBase + kPlayerLostWindowRva,
-                                 reinterpret_cast<uintptr_t>(&v2dll_PlayerLostWindowHook),
-                                 "auto_rehost")) {
-            if (g_log) {
-                HostJoinLog("auto_rehost: vtable slot RVA 0x%06X does not hold the player-lost "
-                      "window builder; native behavior retained", kPlayerLostWindowSlotRva);
+extern "C" __declspec(naked) void v2dll_HotjoinSessionDtorThunk() {
+    __asm {
+        mov eax, dword ptr [g_hotjoinAdoptedSession]
+        test eax, eax
+        jz hotjoin_session_dtor_normal
+        cmp ecx, eax
+        jne hotjoin_session_dtor_normal
+        mov eax, ecx
+        ret 4
+    hotjoin_session_dtor_normal:
+        jmp dword ptr [g_hotjoinSessionDtorTrampoline]
+    }
+}
+
+extern "C" int __stdcall v2dll_HotjoinClosesocketGate(SOCKET socketHandle) {
+    if (g_hotjoin && g_gameImageBase && g_hotjoinClientReuseSession && g_hotjoinClosesocketOriginal) {
+        __try {
+            const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+            static volatile LONG logged = 0;
+            if (g_log && InterlockedIncrement(&logged) <= 12) {
+                HostJoinLog("hotjoin: dbg closesocket socket=%u mode=%d",
+                            static_cast<unsigned>(socketHandle), mode);
             }
-            g_originalPlayerLostWindow = nullptr;
-            return false;
+            if (mode == 2) {
+                return 0;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
+        return g_hotjoinClosesocketOriginal(socketHandle);
+    }
+    if (g_hotjoinClosesocketOriginal) return g_hotjoinClosesocketOriginal(socketHandle);
+    return 0;
+}
+
+extern "C" void __cdecl v2dll_HotjoinLogLobbyArrive(void* lobby, void* nameObj, uint32_t id) {
+    if (!g_hotjoin) return;
+    const char* name = RehostLegacyStringText(
+        reinterpret_cast<const LegacyEngineString*>(nameObj));
+    __try {
+        if (g_gameImageBase &&
+            *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva) == 1 &&
+            g_hotjoinHostStage == kHjHostWaitCountry && id != 0 && id != 0xFFFFFFFFu &&
+            id != HotjoinLocalMachineId()) {
+            // The late joiner arrived in the host's in-game lobby. Accept the
+            // arrival even if the in-game session picked a slightly different
+            // display name than the frontend session row.
+            g_hotjoinHostGuestArrived = true;
+            // Rebind the manual lobby row to the row's live player node before
+            // the native arrive handler writes the session id through row+0x2C.
+            if (g_hotjoinHostGuestRow && g_hotjoinHostGuestLobby &&
+                (!lobby || lobby == g_hotjoinHostGuestLobby)) {
+                void* app = RehostAppObject();
+                if (app && RehostReadableBytes(static_cast<char*>(app) +
+                                                   kHotjoinPlayerListOffset + 4, 4)) {
+                    void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                                           kHotjoinPlayerListOffset);
+                    void* match = nullptr;
+                    for (int guard = 0; node && guard < 64; ++guard) {
+                        if (!RehostReadableBytes(static_cast<char*>(node) +
+                                                     kHotjoinPlayerNextOffset + 4, 4)) {
+                            break;
+                        }
+                        const uint32_t nodeId = *reinterpret_cast<const uint32_t*>(
+                            static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+                        const char* nodeName = RehostLegacyStringText(
+                            reinterpret_cast<const LegacyEngineString*>(node));
+                        if (nodeId == id ||
+                            (name && name[0] && nodeName && nodeName[0] &&
+                             _stricmp(nodeName, name) == 0)) {
+                            match = node;
+                            if (nodeId == id) break;
+                        }
+                        node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                                         kHotjoinPlayerNextOffset);
+                    }
+                    if (match && RehostReadableBytes(static_cast<char*>(g_hotjoinHostGuestRow) +
+                                                         kHotjoinLobbyItemNodeOffset + 4, 4)) {
+                        *reinterpret_cast<void**>(static_cast<char*>(g_hotjoinHostGuestRow) +
+                                                  kHotjoinLobbyItemNodeOffset) = match;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (g_log) {
+        HostJoinLog("hotjoin: dbg lobby ARRIVE pid=%lu name='%s' id=%u lobby=0x%08X",
+                    GetCurrentProcessId(), name ? name : "?", static_cast<unsigned>(id),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(lobby)));
+    }
+}
+
+extern "C" int __cdecl v2dll_HotjoinLobbyLeaveGate(void* lobby, void* nameObj, uint32_t id) {
+    if (!g_hotjoin) return 0;
+    const char* name = RehostLegacyStringText(
+        reinterpret_cast<const LegacyEngineString*>(nameObj));
+    if (g_log) {
+        HostJoinLog("hotjoin: dbg lobby LEAVE pid=%lu name='%s' id=%u lobby=0x%08X",
+                    GetCurrentProcessId(), name ? name : "?", static_cast<unsigned>(id),
+                    static_cast<unsigned>(reinterpret_cast<uintptr_t>(lobby)));
+    }
+    // When the joiner launches the loaded game into its in-game lobby, the
+    // frontend lobby teardown sends a transient "player left" for the joiner
+    // to the host. While the host's hotjoin flow is still active, keep the
+    // guest's row and player node: the joiner is entering the same session,
+    // not leaving the game.
+    __try {
+        if (g_gameImageBase &&
+            *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva) == 1 &&
+            g_hotjoinHostStage != kHjHostIdle && name && name[0] &&
+            g_hotjoinHostGuestName[0] &&
+            _stricmp(name, g_hotjoinHostGuestName) == 0) {
+            if (!g_hotjoinHostGuestArrived && !g_hotjoinHostGuestGone) {
+                if (g_log) {
+                    HostJoinLog("hotjoin: suppressed transient leave of hotjoin guest '%s' "
+                                "(id %u) while the player enters the lobby",
+                                name, static_cast<unsigned>(id));
+                }
+                return 1;
+            }
+            // The joiner was in the in-game lobby and really left (Abandon
+            // Game / kicked): let the native leave handler remove the row and
+            // pending entry, and forget its node so START works alone.
+            if (g_log) {
+                HostJoinLog("hotjoin: guest '%s' (id %u) left the in-game lobby; "
+                            "removing it from the host lobby", name,
+                            static_cast<unsigned>(id));
+            }
+            HotjoinHostForgetGuestAfterKick(id, name);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return 0;
+}
+
+extern "C" __declspec(naked) int __stdcall v2dll_HotjoinNetConnectedStub(void*, void*) {
+    __asm {
+        xor eax, eax
+        inc eax
+        ret 8
+    }
+}
+
+// The in-game lobby tick of a joining client calls net->vtable+8 (Connect)
+// 5 seconds after the lobby is built. On the reused live lobby session the
+// connection already exists, so a second Connect would open a duplicate
+// connection to the host. Give the session's network object a private copy of
+// its vtable whose slot +8 returns "already connected" instead of connecting
+// again; all other network slots stay intact.
+void HotjoinMarkReusedSessionNet(void* session) {
+    if (!session || !g_gameImageBase) return;
+    if (!RehostReadableBytes(static_cast<char*>(session) + 0x38 + 4, 4)) return;
+    void* net = *reinterpret_cast<void**>(static_cast<char*>(session) + 0x38);
+    if (!net || !RehostReadableBytes(net, 4)) return;
+    void** vtable = *reinterpret_cast<void***>(net);
+    if (!vtable || !LooksLikeGamePointer(vtable)) return;
+    static void* privateVtable[160] = {};
+    static void* sourceVtable = nullptr;
+    const void* stub = reinterpret_cast<const void*>(&v2dll_HotjoinNetConnectedStub);
+    if (sourceVtable != vtable) {
+        if (!RehostReadableBytes(vtable, sizeof(privateVtable))) return;
+        memcpy(privateVtable, vtable, sizeof(privateVtable));
+        privateVtable[8 / sizeof(void*)] = const_cast<void*>(stub);
+        sourceVtable = vtable;
         if (g_log) {
-            HostJoinLog("auto_rehost active at player-lost vtable slot RVA 0x%06X; the host gets a "
-                  "Rehost button that saves '%s' and returns to the lobby",
-                  kPlayerLostWindowSlotRva, g_rehostSavePath);
+            HostJoinLog("hotjoin: reused session network 0x%08X keeps its live connection "
+                        "(Connect call slot +8 answered locally)",
+                        static_cast<unsigned>(reinterpret_cast<uintptr_t>(net)));
         }
     }
+    if (*reinterpret_cast<void***>(net) != privateVtable) {
+        *reinterpret_cast<void***>(net) = privateVtable;
+    }
+}
 
-    g_gotoFrontendScreenTarget = imageBase + kGotoFrontendScreenRva;
+// Removes dangling observers from the reused session's observer list
+// (session+4, nodes: +0 observer, +4 prev, +8 next, +C flag). Frontend
+// observers registered before the save load may already be destroyed when the
+// client enters the game; the native session tick calls their vtable and would
+// crash. Only unlinks entries whose observer/vtable is no longer valid code.
+void HotjoinSanitizeSessionObservers(void* session) {
+    if (!session || !g_gameImageBase) return;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(session) + 4, 0x10)) return;
+        char** head = reinterpret_cast<char**>(static_cast<char*>(session) + 4);
+        char** tail = reinterpret_cast<char**>(static_cast<char*>(session) + 8);
+        uint32_t* count = reinterpret_cast<uint32_t*>(static_cast<char*>(session) + 0xC);
+        char* node = *head;
+        int guard = 0;
+        while (node && guard++ < 128) {
+            if (!RehostReadableBytes(node, 0x10)) break;
+            void* observer = *reinterpret_cast<void**>(node);
+            char* next = *reinterpret_cast<char**>(node + 8);
+            bool valid = false;
+            if (observer && RehostReadableBytes(observer, 4)) {
+                void** vt = *reinterpret_cast<void***>(observer);
+                if (vt && LooksLikeGamePointer(vt) &&
+                    RehostReadableBytes(vt, 8) &&
+                    LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(vt[1]))) {
+                    valid = true;
+                }
+            }
+            if (!valid) {
+                char* prev = *reinterpret_cast<char**>(node + 4);
+                if (prev) {
+                    *reinterpret_cast<char**>(prev + 8) = next;
+                } else {
+                    *head = next;
+                }
+                if (next) {
+                    *reinterpret_cast<char**>(next + 4) = prev;
+                } else {
+                    *tail = prev;
+                }
+                if (count && *count > 0) *count -= 1;
+                if (g_log) {
+                    static volatile LONG dropped = 0;
+                    if (InterlockedIncrement(&dropped) <= 8) {
+                        HostJoinLog("hotjoin: dropped stale session observer 0x%08X",
+                                    static_cast<unsigned>(
+                                        reinterpret_cast<uintptr_t>(observer)));
+                    }
+                }
+                node = next;
+                continue;
+            }
+            node = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
-    // Detect the vanilla "host disconnected" path (0x1D22) so clients only
-    // auto-join when the session really ended, not when they quit on purpose.
-    {
-        static const unsigned char sessionEndExpected[7] = {
-            0xC6, 0x83, 0x22, 0x1D, 0x00, 0x00, 0x01};
-        unsigned char sessionEndReplacement[7] = {
-            0xE8, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90};
-        const uintptr_t sessionEndTarget =
-            reinterpret_cast<uintptr_t>(&v2dll_MpSessionEndThunk);
-        const int64_t sessionEndDelta = static_cast<int64_t>(sessionEndTarget) -
-            static_cast<int64_t>(imageBase + kMpSessionEndFlagRva + 5);
-        if (sessionEndDelta < INT32_MIN || sessionEndDelta > INT32_MAX) {
+// Csession constructor filter: when CIngameLobby is constructed on the hotjoin
+// client, return the live lobby session captured before the save load instead
+// of creating/connecting a second session (which the host would ban/kick).
+extern "C" void* __cdecl v2dll_HotjoinSessionCtorFilter(void* returnAddress) {
+    g_hotjoinSessionCtorResult = nullptr;
+    if (!g_hotjoin || !g_gameImageBase) return nullptr;
+    void* live = g_hotjoinClientReuseSession;
+    if (!live) return nullptr;
+    const uintptr_t base = g_gameImageBase;
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(returnAddress);
+    if (ret < base + kHotjoinLobbyCtorRva ||
+        ret > base + kHotjoinLobbyCtorRva + kHotjoinLobbyCtorSpan) {
+        return nullptr;
+    }
+    if (!RehostReadableBytes(live, 0x70)) return nullptr;
+    void** vt = *reinterpret_cast<void***>(live);
+    if (reinterpret_cast<uintptr_t>(vt) != base + kHotjoinSessionVtableRva) return nullptr;
+    static volatile LONG loggedReuse = 0;
+    if (InterlockedIncrement(&loggedReuse) == 1 && g_log) {
+        HostJoinLog("hotjoin: in-game lobby reuses the live lobby session 0x%08X "
+                    "(no duplicate connection)", static_cast<unsigned>(
+                        reinterpret_cast<uintptr_t>(live)));
+    }
+    g_hotjoinSessionCtorResult = live;
+    return live;
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinSessionCtorThunk() {
+    __asm {
+        cmp dword ptr [g_hotjoinClientReuseSession], 0
+        jne hotjoin_session_ctor_check
+        jmp dword ptr [g_hotjoinSessionCtorTrampoline]
+    hotjoin_session_ctor_check:
+        pushfd
+        pushad
+        push dword ptr [esp + 36]
+        call v2dll_HotjoinSessionCtorFilter
+        add esp, 4
+        popad
+        popfd
+        mov eax, dword ptr [g_hotjoinSessionCtorResult]
+        test eax, eax
+        jnz hotjoin_session_ctor_reuse
+        jmp dword ptr [g_hotjoinSessionCtorTrampoline]
+    hotjoin_session_ctor_reuse:
+        ret 0xa8
+    }
+}
+
+extern "C" void __cdecl v2dll_HotjoinCaptureNewGame(void* game) {
+    if (InterlockedCompareExchange(&g_hotjoinClientCaptureArmed, 0, 0) != 0 && game) {
+        g_hotjoinCapturedNewGame = game;
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinNewGameCtorAThunk() {
+    __asm {
+        pushfd
+        pushad
+        push dword ptr [esp + 40]
+        call v2dll_HotjoinCaptureNewGame
+        add esp, 4
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinNewGameCtorATrampoline]
+    }
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinNewGameCtorBThunk() {
+    __asm {
+        pushfd
+        pushad
+        push ecx
+        call v2dll_HotjoinCaptureNewGame
+        add esp, 4
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinNewGameCtorBTrampoline]
+    }
+}
+
+extern "C" int __cdecl v2dll_HotjoinStartGate() {
+    if (!g_hotjoin || !g_gameImageBase) return 1;
+    if (InterlockedCompareExchange(&g_hotjoinAllowNativeStart, 0, 0) != 0) {
+        // Our own START call from HotjoinHostSendNativeStart.
+        InterlockedExchange(&g_hotjoinNativeStartSeen, 1);
+        return 1;
+    }
+    const HotjoinHostStage stage = g_hotjoinHostStage;
+    if (stage == kHjHostIdle) return 1;  // not a hotjoin waiting state
+    if (InterlockedCompareExchange(&g_hotjoinHostKickCancel, 0, 0) != 0) {
+        // The guest was just kicked; the flow is about to reset and resume the
+        // game by itself. Ignore START during that brief window.
+        return 0;
+    }
+    void* game = HotjoinActiveGame();
+    if (g_hotjoinHostGuestGone) {
+        // The joiner was kicked/left and its grey lobby row is gone: there is
+        // no pending player anymore, so START is allowed for the host alone.
+        InterlockedExchange(&g_hotjoinNativeStartSeen, 1);
+        return 1;
+    }
+    if (stage == kHjHostWaitCountry && game && g_hotjoinHostGuestArrived) {
+        // The host pressed START; the joiner chose a country and is actually in
+        // the in-game lobby (native arrive received, flag bright).
+        InterlockedExchange(&g_hotjoinNativeStartSeen, 1);
+        return 1;
+    }
+    if (stage == kHjHostWaitCountry && game && !HotjoinGuestHasCountry(game, nullptr, nullptr)) {
+        // A pending joiner that disappeared (dropped/crashed before picking a
+        // country) must not keep START blocked; only a visible joiner without a
+        // country or with the grey flag keeps the gate closed.
+        uint32_t guestId = 0;
+        void* guestNode = HotjoinGuestNode(game, &guestId);
+        if (!guestNode) {
+            InterlockedExchange(&g_hotjoinNativeStartSeen, 1);
+            return 1;
+        }
+    }
+    if (g_log) {
+        static volatile LONG loggedBlocked = 0;
+        const LONG count = InterlockedIncrement(&loggedBlocked);
+        if (count == 1 || (count % 40) == 0) {
+            const bool hasCountry =
+                game && HotjoinGuestHasCountry(game, nullptr, nullptr);
+            HostJoinLog("hotjoin: START ignored; waiting for the late joiner to %s",
+                        !hasCountry ? "load the save and choose a country"
+                                    : "enter the in-game lobby (flag still grey)");
+        }
+    }
+    static DWORD lastChatTick = 0;
+    const DWORD now = GetTickCount();
+    if ((now - lastChatTick) > 1500) {
+        lastChatTick = now;
+        HotjoinHostChatLine("Waiting for the late joiner to join the lobby...");
+    }
+    return 0;
+}
+
+extern "C" __declspec(naked) void v2dll_HotjoinStartThunk() {
+    __asm {
+        pushfd
+        pushad
+        call v2dll_HotjoinStartGate
+        test eax, eax
+        jz hotjoin_start_block
+        popad
+        popfd
+        jmp dword ptr [g_hotjoinStartTrampoline]
+    hotjoin_start_block:
+        popad
+        popfd
+        ret
+    }
+}
+
+void HotjoinClientResetFlow(const char* reason);
+void HotjoinClientTick();
+
+void HotjoinTickFrontend(void* manager) {
+    (void)manager;
+    if (!g_hotjoin || !g_gameImageBase) return;
+    g_lanScanBeaconHotjoin = false;
+    __try {
+        HotjoinClientTick();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (g_log) {
+            HostJoinLog("hotjoin: guarded exception in the frontend tick; client flow reset");
+        }
+        HotjoinClientResetFlow("frontend fault");
+    }
+}
+
+void HotjoinClientResetFlow(const char* reason) {
+    if (g_hotjoinClientSock != INVALID_SOCKET) {
+        closesocket(g_hotjoinClientSock);
+        g_hotjoinClientSock = INVALID_SOCKET;
+    }
+    if (g_hotjoinClientFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hotjoinClientFile);
+        g_hotjoinClientFile = INVALID_HANDLE_VALUE;
+    }
+    g_hotjoinClientStage = kHjClientIdle;
+    g_hotjoinClientConnecting = false;
+    g_hotjoinClientHeaderHave = 0;
+    g_hotjoinClientRemaining = 0;
+    g_hotjoinClientProgressBucket = 0xFFFFFFFFu;
+    g_hotjoinClientUiPhase = 0;
+    g_hotjoinClientRefreshPending = false;
+    g_hotjoinClientLiveSession = nullptr;
+    g_hotjoinClientReuseSession = nullptr;
+    g_hotjoinClientArrivedLobby = nullptr;
+    g_hotjoinClientEnteredGame = false;
+    g_hotjoinClientAwaitGo = false;
+    g_hotjoinClientGoReceived = false;
+    g_hotjoinClientHostId = 0;
+    g_hotjoinClientHostCountry = 0;
+    g_hotjoinClientHostTag = 0;
+    g_hotjoinClientHostName[0] = '\0';
+    InterlockedExchange(&g_hotjoinClientPending, 0);
+    if (reason) HotjoinClientSetLobbyProgress("");
+    // Note: g_hotjoinAdoptedSession is intentionally kept until the next join
+    // starts (the destructor guard protects it while the loaded game runs).
+    if (reason && g_log) HostJoinLog("hotjoin: client flow reset (%s)", reason);
+}
+
+void HotjoinClientBegin(const char* ip, uint16_t port) {
+    if (!g_hotjoin || !ip || !ip[0]) return;
+    HotjoinClientResetFlow(nullptr);
+    strncpy_s(g_hotjoinClientHostIp, sizeof(g_hotjoinClientHostIp), ip, _TRUNCATE);
+    g_hotjoinClientPort = port ? port : static_cast<uint16_t>(g_hotjoinPort);
+    g_hotjoinClientStage = kHjClientConnecting;
+    g_hotjoinClientStageTick = GetTickCount();
+    g_hotjoinClientFlowStart = g_hotjoinClientStageTick;
+    g_hotjoinClientAssignPending = false;
+    g_hotjoinClientCountrySent = false;
+    g_hotjoinClientLoaded = false;
+    g_hotjoinClientRefreshPending = false;
+    g_hotjoinClientReuseSession = nullptr;
+    g_hotjoinClientArrivedLobby = nullptr;
+    g_hotjoinClientEnteredGame = false;
+    g_hotjoinClientAbandonRequested = false;
+    g_hotjoinClientHotjoinGame = false;
+    g_hotjoinClientAwaitGo = false;
+    g_hotjoinClientGoReceived = false;
+    g_hotjoinAdoptedSession = nullptr;
+    g_hotjoinClientHostId = 0;
+    g_hotjoinClientHostCountry = 0;
+    g_hotjoinClientHostTag = 0;
+    g_hotjoinClientHostName[0] = '\0';
+    memset(&g_hotjoinClientHeader, 0, sizeof(g_hotjoinClientHeader));
+    g_hotjoinClientProgressBucket = 0xFFFFFFFFu;
+    g_hotjoinClientUiPhase = 0;
+    InterlockedExchange(&g_hotjoinClientPending, 1);
+    HotjoinClientSetLobbyProgress("Save progress: 0 %");
+    if (g_log) {
+        HostJoinLog("hotjoin: client will fetch the save from %s:%u after the native join",
+                    g_hotjoinClientHostIp, static_cast<unsigned>(g_hotjoinClientPort));
+    }
+}
+
+void HotjoinNoteJoinByEndpoint(const char* ip, uint16_t port) {
+    if (!g_hotjoin || !ip || !ip[0] || !g_lanScan) return;
+    int index = LanScanFindEntryByEndpoint(ip, port);
+    if (index < 0) {
+        // The row port is the lobby port (1638) in the frontend, but a host
+        // already in a game advertises its in-game session port (1633); a
+        // typed direct join does not know that port, so fall back to the IP.
+        for (int i = 0; i < g_lanScanEntryCount; ++i) {
+            if (g_lanScanEntries[i].hotjoin &&
+                strcmp(g_lanScanEntries[i].ip, ip) == 0) {
+                index = i;
+                break;
+            }
+        }
+    }
+    if (index < 0) return;
+    const LanScanEntry entry = g_lanScanEntries[index];
+    if (!entry.hotjoin) return;
+    HotjoinClientBegin(entry.ip[0] ? entry.ip : ip, entry.hotjoinPort);
+}
+
+void HotjoinNoteJoinFromView(void* view) {
+    if (!g_hotjoin || !view || !g_lanScan) return;
+    void* config = LanScanSelectedConfig(view);
+    if (config) {
+        char ip[64] = {};
+        strncpy_s(ip, sizeof(ip),
+                  RehostLegacyStringText(reinterpret_cast<const LegacyEngineString*>(
+                      static_cast<char*>(config) + kLanEntryAddressOffset)),
+                  _TRUNCATE);
+        const uint16_t port = static_cast<uint16_t>(*reinterpret_cast<uint32_t*>(
+            static_cast<char*>(config) + kLanEntryPortOffset));
+        HotjoinNoteJoinByEndpoint(ip, port);
+        return;
+    }
+    // The listbox selection layout is not always readable (the join gate logs
+    // "selected row label unavailable; using native password flow" on real
+    // installs). When the list holds exactly one in-game (hotjoin) host, use
+    // it so clicking Join on that row still starts the save fetch.
+    const LanScanEntry* only = nullptr;
+    int count = 0;
+    for (int i = 0; i < g_lanScanEntryCount; ++i) {
+        if (!g_lanScanEntries[i].hotjoin) continue;
+        only = &g_lanScanEntries[i];
+        ++count;
+    }
+    if (count == 1 && only && only->ip[0]) {
+        HotjoinClientBegin(only->ip, only->hotjoinPort);
+    }
+}
+
+bool HotjoinClientLoadSave(void* game) {
+    if (!game || !g_gameImageBase) return false;
+    LegacyEngineString path;
+    InitLegacyEngineString(&path, "");
+    RehostSetString(&path, 0, g_hotjoinClientSavePath);
+    // FUN_0067F1D0 ends with "ret 8": callee-cleanup for its two stack
+    // arguments, so it must not be called through a __cdecl pointer.
+    using LoadSaveFn = int (__stdcall*)(void*, LegacyEngineString*);
+    const LoadSaveFn load =
+        reinterpret_cast<LoadSaveFn>(g_gameImageBase + kHotjoinLoadGameRva);
+    unsigned char* loadingFlag =
+        reinterpret_cast<unsigned char*>(g_gameImageBase + kHotjoinLoadingFlagRva);
+    bool called = false;
+    __try {
+        *loadingFlag = 0;
+        load(game, &path);
+        *loadingFlag = 1;
+        called = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        called = false;
+    }
+    if (g_log) {
+        HostJoinLog("hotjoin: native load of '%s' ('%s') ok=%u", g_hotjoinClientSavePath,
+                    g_hotjoinClientSaveFullPath, called ? 1u : 0u);
+    }
+    return called;
+}
+
+bool HotjoinGameRunning() {
+    if (!g_gameImageBase) return false;
+    void* app = RehostAppObject();
+    if (!app || !RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+        return false;
+    }
+    void* game = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+    if (!game || !RehostReadableBytes(game, 4)) return false;
+    return reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(game)) ==
+           g_gameImageBase + kHotjoinGameVtableRva;
+}
+
+void HotjoinApplyLocalCountryTick() {
+    if (!g_hotjoinClientAssignPending || !g_hotjoin || !g_gameImageBase) return;
+    void* game = RehostAppObject();
+    if (!game || !HotjoinGameRunning()) return;
+    const uint32_t raw = HotjoinTagFromText(g_hotjoinCountry);
+    const int index = HotjoinFindCountryByTag(raw);
+    if (index < 0) {
+        if (g_log && g_hotjoinClientAssignTicks == 0) {
+            HostJoinLog("hotjoin: country '%s' not found in the loaded game; no country assigned",
+                        g_hotjoinCountry);
+        }
+        ++g_hotjoinClientAssignTicks;
+        if (g_hotjoinClientAssignTicks > 180) g_hotjoinClientAssignPending = false;
+        return;
+    }
+    const bool applied = HotjoinApplyLocalCountry(game, raw, static_cast<uint32_t>(index));
+    if (!g_hotjoinClientCountrySent) {
+        uint32_t localId = 0xFFFFFFFFu;
+        void* net = KickNetworkObject();
+        if (net && RehostReadableBytes(static_cast<char*>(net) + kHotjoinMachineIdOffset, 4)) {
+            localId = *reinterpret_cast<uint32_t*>(static_cast<char*>(net) +
+                                                   kHotjoinMachineIdOffset);
+        }
+        const bool sent = HotjoinSendCountryCommand(game, raw, static_cast<uint32_t>(index),
+                                                    localId);
+        g_hotjoinClientCountrySent = true;
+        if (g_log) {
+            HostJoinLog("hotjoin: country %s (index %d) applied locally=%u command sent=%u "
+                        "(local id %u)", g_hotjoinCountry, index, applied ? 1u : 0u,
+                        sent ? 1u : 0u, static_cast<unsigned>(localId));
+        }
+    }
+    ++g_hotjoinClientAssignTicks;
+    if (g_hotjoinClientAssignTicks > 180) g_hotjoinClientAssignPending = false;
+}
+
+// Removes the stale frontend player node left behind after the native
+// in-game session connected (same local name, unassigned "---", old id).
+void HotjoinClientRemoveStalePlayerNodes(void* game) {
+    if (!g_hotjoin || !g_gameImageBase || !game) return;
+    __try {
+        void* lobby = HotjoinLobbyFromGame(game);
+        if (!lobby) return;
+        void* lobbySession = nullptr;
+        if (RehostReadableBytes(static_cast<char*>(lobby) + kHotjoinLobbySessionOffset + 4, 4)) {
+            lobbySession = *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                                     kHotjoinLobbySessionOffset);
+        }
+        uint32_t sessionLocalId = 0;
+        if (lobbySession && RehostReadableBytes(static_cast<char*>(lobbySession) + 0x70, 4)) {
+            sessionLocalId = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(lobbySession) + 0x6C);
+        }
+        if (sessionLocalId == 0) return;
+        void* app = RehostAppObject();
+        if (!app || !RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return;
+        }
+        const char* localName = nullptr;
+        void* scan0 = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                                kHotjoinPlayerListOffset);
+        for (int guard = 0; scan0 && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(scan0) +
+                                         kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            if (*reinterpret_cast<const uint32_t*>(static_cast<char*>(scan0) +
+                                                   kHotjoinPlayerIdOffset) == sessionLocalId) {
+                localName = RehostLegacyStringText(
+                    reinterpret_cast<const LegacyEngineString*>(scan0));
+                break;
+            }
+            scan0 = *reinterpret_cast<void**>(static_cast<char*>(scan0) +
+                                              kHotjoinPlayerNextOffset);
+        }
+        (void)localName;
+        void** link = reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        char* prev = nullptr;
+        int guard = 0;
+        bool bookkeeping = RehostReadableBytes(static_cast<char*>(app) + 0x1C + 8, 8);
+        void** tail = bookkeeping ? reinterpret_cast<void**>(static_cast<char*>(app) + 0x1C)
+                                  : nullptr;
+        uint32_t* count = bookkeeping
+            ? reinterpret_cast<uint32_t*>(static_cast<char*>(app) + 0x20)
+            : nullptr;
+        while (*link && guard++ < 64) {
+            char* cur = static_cast<char*>(*link);
+            if (!RehostReadableBytes(cur, kHotjoinPlayerNextOffset + 4)) break;
+            const uint32_t curId = *reinterpret_cast<const uint32_t*>(
+                cur + kHotjoinPlayerIdOffset);
+            const uint32_t curTag = *reinterpret_cast<const uint32_t*>(
+                cur + kHotjoinPlayerTagOffset);
+            const uint32_t curCountry = *reinterpret_cast<const uint32_t*>(
+                cur + kHotjoinPlayerCountryOffset);
+            const char* curName = RehostLegacyStringText(
+                reinterpret_cast<const LegacyEngineString*>(cur));
+            if (curId != sessionLocalId && curId != 1 && curName && curName[0] &&
+                (curTag & 0x00FFFFFFu) == 0x2D2D2Du && curCountry == 0) {
+                *link = *reinterpret_cast<void**>(cur + kHotjoinPlayerNextOffset);
+                if (tail && *tail == cur) *tail = prev;
+                if (count && *count > 0) *count -= 1;
+                if (g_log) {
+                    HostJoinLog("hotjoin: removed stale player node '%s' (id %u) from the "
+                                "client player list", curName, static_cast<unsigned>(curId));
+                }
+                continue;
+            }
+            prev = cur;
+            link = reinterpret_cast<void**>(cur + kHotjoinPlayerNextOffset);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Marks the client's in-game lobby rows as arrived (native handler
+// FUN_00694E20): clears the pending counter and switches every player_shield
+// to frame 0 so the host and client flags are bright instead of grey.
+void HotjoinClientMarkLobbyArrived(void* game) {
+    if (!g_hotjoin || !g_gameImageBase || !game) return;
+    __try {
+        void* lobby = HotjoinLobbyFromGame(game);
+        if (!lobby) return;
+        if (g_hotjoinClientArrivedLobby == lobby) return;
+        void* app = RehostAppObject();
+        if (!app || !RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            return;
+        }
+        HotjoinClientRemoveStalePlayerNodes(game);
+        using ArriveFn = void (__stdcall*)(void* lobby, void* nameString, uint32_t id);
+        const ArriveFn arrive = reinterpret_cast<ArriveFn>(
+            g_gameImageBase + kHotjoinLobbyArriveRva);
+        void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                               kHotjoinPlayerListOffset);
+        int marked = 0;
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerNextOffset + 4, 4)) {
+                break;
+            }
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+            const char* name = RehostLegacyStringText(
+                reinterpret_cast<const LegacyEngineString*>(node));
+            if (name && name[0] && id != 0 && id != 0xFFFFFFFFu) {
+                arrive(lobby, node, id);
+                ++marked;
+            }
+            node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                             kHotjoinPlayerNextOffset);
+        }
+        if (marked > 0) {
+            g_hotjoinClientArrivedLobby = lobby;
             if (g_log) {
-                HostJoinLog("auto_rehost: session-end hook is out of call range "
-                      "(delta=%lld); clients will not auto-join",
-                      static_cast<long long>(sessionEndDelta));
+                HostJoinLog("hotjoin: client lobby rows marked as arrived (%d rows, flags bright)",
+                            marked);
+            }
+            // Tell the host that this client is in the in-game lobby: build the
+            // native CPlayerConnected (FUN_0072C420, 0x88 bytes, connected=1)
+            // for the local player and send it through the live session.
+            void* localNode = nullptr;
+            char localName[64] = {};
+            const uint32_t localId = HotjoinLocalMachineId();
+            void* scan = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                                   kHotjoinPlayerListOffset);
+            for (int guard = 0; scan && guard < 64; ++guard) {
+                if (!RehostReadableBytes(static_cast<char*>(scan) +
+                                             kHotjoinPlayerNextOffset + 4, 4)) {
+                    break;
+                }
+                if (*reinterpret_cast<const uint32_t*>(static_cast<char*>(scan) +
+                                                       kHotjoinPlayerIdOffset) == localId) {
+                    localNode = scan;
+                    const char* text = RehostLegacyStringText(
+                        reinterpret_cast<const LegacyEngineString*>(scan));
+                    if (text && text[0]) {
+                        strncpy_s(localName, sizeof(localName), text, _TRUNCATE);
+                    }
+                    break;
+                }
+                scan = *reinterpret_cast<void**>(static_cast<char*>(scan) +
+                                                 kHotjoinPlayerNextOffset);
+            }
+            void* lobbySession = nullptr;
+            if (RehostReadableBytes(static_cast<char*>(lobby) + kHotjoinLobbySessionOffset + 4, 4)) {
+                lobbySession = *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                                         kHotjoinLobbySessionOffset);
+            }
+            if (g_hotjoinClientReuseSession && lobbySession && localNode && localName[0]) {
+                using AllocateFn = void* (__cdecl*)(size_t);
+                const AllocateFn allocate = reinterpret_cast<AllocateFn>(
+                    g_gameImageBase + kOperatorNewRva);
+                using ConnectedCtorFn = void* (__stdcall*)(void*, void*, uint32_t,
+                                                           int, void*);
+                const ConnectedCtorFn ctor = reinterpret_cast<ConnectedCtorFn>(
+                    g_gameImageBase + 0x32C420);  // FUN_0072C420 CPlayerConnected
+                void* command = nullptr;
+                if (LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(allocate))) {
+                    command = allocate(0x88);
+                }
+                if (command) {
+                    ctor(command, localNode, localId, 1, lobby);
+                    void* net = *reinterpret_cast<void**>(
+                        static_cast<char*>(lobbySession) + 0x38);
+                    if (net && RehostReadableBytes(net, 4)) {
+                        void** netVtable = *reinterpret_cast<void***>(net);
+                        using NetSendFn = void (__thiscall*)(void*, void*);
+                        const NetSendFn send = reinterpret_cast<NetSendFn>(
+                            netVtable[0x18 / sizeof(void*)]);
+                        if (LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(send))) {
+                            send(net, command);
+                            if (g_log) {
+                                HostJoinLog("hotjoin: client sent CPlayerConnected for '%s' "
+                                            "(id %u) to the host",
+                                            localName, static_cast<unsigned>(localId));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void HotjoinClientReceiveTick() {
+    for (int guard = 0; guard < 64; ++guard) {
+        const int headerSize = static_cast<int>(sizeof(g_hotjoinClientHeader));
+        if (g_hotjoinClientHeaderHave < headerSize) {
+            const int received = recv(
+                g_hotjoinClientSock,
+                reinterpret_cast<char*>(&g_hotjoinClientHeader) + g_hotjoinClientHeaderHave,
+                headerSize - g_hotjoinClientHeaderHave, 0);
+            if (received == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEWOULDBLOCK) return;
+                HotjoinClientResetFlow("header recv failed");
+                return;
+            }
+            if (received == 0) {
+                HotjoinClientResetFlow("host closed before sending the header");
+                return;
+            }
+            g_hotjoinClientHeaderHave += received;
+            if (g_hotjoinClientHeaderHave < headerSize) continue;
+            if (memcmp(g_hotjoinClientHeader.magic, "V2HJ", 4) != 0) {
+                HotjoinClientResetFlow("bad save header magic");
+                return;
+            }
+            if (g_hotjoinClientHeader.fileSize == 0 ||
+                g_hotjoinClientHeader.fileSize > 0xFFFFFFFFull) {
+                HotjoinClientResetFlow("unsupported save size");
+                return;
+            }
+            const uint32_t sizeLow = static_cast<uint32_t>(g_hotjoinClientHeader.fileSize);
+            g_hotjoinClientSavedTag = g_hotjoinClientHeader.hostTag;
+            g_hotjoinClientHostId = g_hotjoinClientHeader.hostId;
+            g_hotjoinClientHostCountry = g_hotjoinClientHeader.hostCountry;
+            g_hotjoinClientHostTag = g_hotjoinClientHeader.hostTag;
+            memset(g_hotjoinClientHostName, 0, sizeof(g_hotjoinClientHostName));
+            memcpy(g_hotjoinClientHostName, g_hotjoinClientHeader.hostName,
+                   sizeof(g_hotjoinClientHostName) - 1);
+            g_hotjoinClientSaveSize = sizeLow;
+            g_hotjoinClientRemaining = sizeLow;
+            HotjoinResolvePaths();
+            const char* fullPath = g_hotjoinClientSaveFullPath[0]
+                ? g_hotjoinClientSaveFullPath : g_hotjoinClientSavePath;
+            g_hotjoinClientFile = CreateFileA(fullPath, GENERIC_WRITE, 0,
+                                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                              nullptr);
+            if (g_hotjoinClientFile == INVALID_HANDLE_VALUE) {
+                HotjoinClientResetFlow("cannot create the local save file");
+                return;
+            }
+            if (g_log) {
+                HostJoinLog("hotjoin: receiving '%s' (%u bytes) from host '%s' "
+                            "(id %u, tag 0x%06X, country %u)",
+                            fullPath, static_cast<unsigned>(sizeLow),
+                            g_hotjoinClientHostName[0] ? g_hotjoinClientHostName : "?",
+                            static_cast<unsigned>(g_hotjoinClientHostId),
+                            static_cast<unsigned>(g_hotjoinClientHostTag),
+                            static_cast<unsigned>(g_hotjoinClientHostCountry));
+            }
+            g_hotjoinClientProgressBucket = 0xFFFFFFFFu;
+            g_hotjoinClientUiPhase = 1;
+        }
+        if (g_hotjoinClientRemaining == 0) return;
+        char buffer[65536];
+        const DWORD want = g_hotjoinClientRemaining > sizeof(buffer)
+            ? static_cast<DWORD>(sizeof(buffer))
+            : static_cast<DWORD>(g_hotjoinClientRemaining);
+        const int received = recv(g_hotjoinClientSock, buffer, static_cast<int>(want), 0);
+        if (received == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEWOULDBLOCK) return;
+            HotjoinClientResetFlow("save recv failed");
+            return;
+        }
+        if (received == 0) {
+            HotjoinClientResetFlow("host closed while sending the save");
+            return;
+        }
+        DWORD written = 0;
+        if (!WriteFile(g_hotjoinClientFile, buffer, static_cast<DWORD>(received), &written,
+                       nullptr) || written != static_cast<DWORD>(received)) {
+            HotjoinClientResetFlow("cannot write the local save file");
+            return;
+        }
+        g_hotjoinClientRemaining -= static_cast<uint64_t>(received);
+        if (g_hotjoinClientSaveSize > 0) {
+            const uint64_t receivedTotal =
+                static_cast<uint64_t>(g_hotjoinClientSaveSize) - g_hotjoinClientRemaining;
+            const uint32_t percent = static_cast<uint32_t>(
+                (receivedTotal * 100u) / g_hotjoinClientSaveSize);
+            const uint32_t bucket = (percent / 5u) * 5u;
+            if (bucket != g_hotjoinClientProgressBucket) {
+                g_hotjoinClientProgressBucket = bucket;
+                char line[64] = {};
+                _snprintf_s(line, sizeof(line), _TRUNCATE, "Save progress: %u %%",
+                            static_cast<unsigned>(percent));
+                HotjoinClientSetLobbyProgress(line);
+            }
+        }
+        if (g_hotjoinClientRemaining == 0) {
+            CloseHandle(g_hotjoinClientFile);
+            g_hotjoinClientFile = INVALID_HANDLE_VALUE;
+            g_hotjoinClientStage = kHjClientLoad;
+            g_hotjoinClientStageTick = GetTickCount();
+            return;
+        }
+    }
+}
+
+void HotjoinClientTick() {
+    if (!g_hotjoin || !g_gameImageBase) return;
+    const DWORD now = GetTickCount();
+    if (g_hotjoinClientStage != kHjClientIdle && g_hotjoinClientFlowStart &&
+        (now - g_hotjoinClientFlowStart) > g_hotjoinTimeoutMs) {
+        HotjoinClientResetFlow("timeout");
+        return;
+    }
+    HotjoinTryAdoptPendingSession(now);
+    if (g_hotjoinClientRefreshPending) {
+        const DWORD elapsed = now - g_hotjoinClientRefreshStart;
+        if (elapsed > 250) {
+            if (HotjoinFindGameSetupScreen()) {
+                HotjoinClientRefreshLobbyCountries();
+                g_hotjoinClientRefreshPending = false;
+            } else if (elapsed > 8000) {
+                g_hotjoinClientRefreshPending = false;
+            }
+        }
+    }
+    if (g_hotjoinClientLoaded && !g_hotjoinClientEnteredGame &&
+        g_hotjoinClientStage == kHjClientIdle &&
+        InterlockedCompareExchange(&g_hotjoinClientPending, 0, 0) == 0 &&
+        HotjoinFindGameSetupScreen()) {
+        // The joiner already loaded the host's save and chose a country in the
+        // frontend lobby: launch the loaded game into the in-game lobby now
+        // (instead of waiting for the host's START), so the joiner appears in
+        // the same room as the host before the host presses START.
+        static DWORD chosenSince = 0;
+        bool chosen = false;
+        uint32_t chosenTag = 0;
+        uint32_t chosenCountry = 0;
+        void* app = RehostAppObject();
+        if (app && RehostReadableBytes(static_cast<char*>(app) + kHotjoinPlayerListOffset + 4, 4)) {
+            const uint32_t localId = HotjoinLocalMachineId();
+            void* node = *reinterpret_cast<void**>(static_cast<char*>(app) +
+                                                   kHotjoinPlayerListOffset);
+            for (int guard = 0; node && guard < 64; ++guard) {
+                if (!RehostReadableBytes(static_cast<char*>(node) +
+                                             kHotjoinPlayerNextOffset + 4, 4)) {
+                    break;
+                }
+                const uint32_t id = *reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+                if (id == localId) {
+                    chosenTag = *reinterpret_cast<const uint32_t*>(
+                        static_cast<char*>(node) + kHotjoinPlayerTagOffset);
+                    chosenCountry = *reinterpret_cast<const uint32_t*>(
+                        static_cast<char*>(node) + kHotjoinPlayerCountryOffset);
+                    const uint32_t tag24 = chosenTag & 0x00FFFFFFu;
+                    chosen = chosenCountry > 0 && chosenCountry < kMaxCountrySlots &&
+                             tag24 != 0 && tag24 != 0x2D2D2Du;
+                    break;
+                }
+                node = *reinterpret_cast<void**>(static_cast<char*>(node) +
+                                                 kHotjoinPlayerNextOffset);
+            }
+        }
+        if (chosen) {
+            if (!chosenSince) chosenSince = now;
+            if ((now - chosenSince) >= 600) {
+                static DWORD lastStartAttempt = 0;
+                if (lastStartAttempt && (now - lastStartAttempt) < 1200) {
+                    // wait before retrying a faulted local CStartGame::Execute
+                } else {
+                    lastStartAttempt = now;
+                    if (g_log) {
+                        HostJoinLog("hotjoin: client chose country 0x%06X (index %u); entering "
+                                    "the in-game lobby",
+                                    static_cast<unsigned>(chosenTag & 0x00FFFFFFu),
+                                    static_cast<unsigned>(chosenCountry));
+                    }
+                    if (HotjoinCallStartGame()) {
+                        g_hotjoinClientEnteredGame = true;
+                        chosenSince = 0;
+                    } else {
+                        chosenSince = now;  // retry shortly
+                    }
+                }
             }
         } else {
-            const int32_t delta32 = static_cast<int32_t>(sessionEndDelta);
-            memcpy(sessionEndReplacement + 1, &delta32, sizeof(delta32));
-            if (PatchBytes(imageBase, kMpSessionEndFlagRva, sessionEndExpected,
-                           sessionEndReplacement, sizeof(sessionEndReplacement),
-                           "auto_rehost_session_end")) {
-                if (g_log) {
-                    HostJoinLog("auto_rehost: client session-end hook active at RVA 0x%06X",
-                          kMpSessionEndFlagRva);
+            chosenSince = 0;
+        }
+    }
+    if (InterlockedCompareExchange(&g_hotjoinClientPending, 0, 0) == 0) return;
+    switch (g_hotjoinClientStage) {
+    case kHjClientConnecting:
+        if (g_hotjoinClientSock == INVALID_SOCKET) {
+            if ((now - g_hotjoinClientStageTick) < 400) break;
+            g_hotjoinClientStageTick = now;
+            if (!HotjoinWsaStart(false)) break;
+            const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET) break;
+            u_long nonBlocking = 1;
+            ioctlsocket(s, FIONBIO, &nonBlocking);
+            sockaddr_in address = {};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(static_cast<u_short>(g_hotjoinClientPort));
+            if (InetPtonA(AF_INET, g_hotjoinClientHostIp, &address.sin_addr) != 1) {
+                closesocket(s);
+                HotjoinClientResetFlow("bad host ip");
+                return;
+            }
+            const int result = connect(s, reinterpret_cast<const sockaddr*>(&address),
+                                       sizeof(address));
+            if (result == 0) {
+                g_hotjoinClientSock = s;
+                g_hotjoinClientConnecting = false;
+                g_hotjoinClientStage = kHjClientReceiving;
+                g_hotjoinClientHeaderHave = 0;
+                g_hotjoinClientRemaining = 0;
+                g_hotjoinClientStageTick = now;
+            } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                g_hotjoinClientSock = s;
+                g_hotjoinClientConnecting = true;
+            } else {
+                closesocket(s);
+            }
+        } else if (g_hotjoinClientConnecting) {
+            fd_set writable;
+            fd_set failed;
+            FD_ZERO(&writable);
+            FD_ZERO(&failed);
+            FD_SET(g_hotjoinClientSock, &writable);
+            FD_SET(g_hotjoinClientSock, &failed);
+            timeval timeout = {};
+            if (select(0, nullptr, &writable, &failed, &timeout) > 0) {
+                if (FD_ISSET(g_hotjoinClientSock, &failed)) {
+                    closesocket(g_hotjoinClientSock);
+                    g_hotjoinClientSock = INVALID_SOCKET;
+                    g_hotjoinClientConnecting = false;
+                    g_hotjoinClientStageTick = now;
+                } else if (FD_ISSET(g_hotjoinClientSock, &writable)) {
+                    g_hotjoinClientConnecting = false;
+                    g_hotjoinClientStage = kHjClientReceiving;
+                    g_hotjoinClientHeaderHave = 0;
+                    g_hotjoinClientRemaining = 0;
+                    g_hotjoinClientStageTick = now;
+                    if (g_log) {
+                        HostJoinLog("hotjoin: connected to the host save server at %s:%u",
+                                    g_hotjoinClientHostIp,
+                                    static_cast<unsigned>(g_hotjoinClientPort));
+                    }
                 }
-            } else if (g_log) {
-                HostJoinLog("auto_rehost: session-end flag at RVA 0x%06X not patched; "
-                      "clients will not auto-join", kMpSessionEndFlagRva);
             }
         }
+        break;
+    case kHjClientReceiving:
+        if (g_hotjoinClientSock != INVALID_SOCKET) HotjoinClientReceiveTick();
+        break;
+    case kHjClientLoad: {
+        HotjoinClientSetLobbyProgress("Loading savegame...");
+        void* app = RehostAppObject();
+        if (!app) {
+            HotjoinClientResetFlow("no game object to load the save into");
+            break;
+        }
+        void* liveSession = HotjoinCurrentLobbySession();
+        InterlockedExchange(&g_hotjoinClientCaptureArmed, 1);
+        g_hotjoinCapturedNewGame = nullptr;
+        const bool loadOk = HotjoinClientLoadSave(app);
+        InterlockedExchange(&g_hotjoinClientCaptureArmed, 0);
+        if (!loadOk) {
+            HotjoinClientResetFlow("native load failed");
+            break;
+        }
+        // The save was taken while the host was paused: drop the pause and the
+        // lock on the freshly loaded game so the client is not stuck in the
+        // native "Paused by <host>" state once the host presses START.
+        void* loadedGame = g_hotjoinCapturedNewGame;
+        if (!loadedGame) loadedGame = HotjoinFindLoadedGameByScan(liveSession);
+        if (loadedGame) {
+            const bool isGame = RehostReadableBytes(loadedGame, 4) &&
+                reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(loadedGame)) ==
+                    g_gameImageBase + kHotjoinGameVtableRva;
+            if (!isGame) loadedGame = nullptr;
+        }
+        // Keep the inherited pause until the host sends GO: the joiner must
+        // not simulate ahead of the paused host during the handoff.
+        (void)loadedGame;
+        // Do NOT wire the loaded game to the frontend lobby session: when the
+        // joiner enters the in-game lobby the native CIngameLobby creates and
+        // connects its own session (real connection to the host), and the
+        // host binds the joiner's CPlayerConnected to the lobby row.
+        (void)liveSession;
+        HotjoinClientEnsureHostPlayerNode(app);
+        g_hotjoinClientLoaded = true;
+        g_hotjoinClientHotjoinGame = true;
+        g_hotjoinClientAssignPending = false;
+        g_hotjoinClientCountrySent = false;
+        g_hotjoinClientUiPhase = 2;
+        HotjoinClientSetLobbyProgress("");
+        g_hotjoinClientRefreshPending = true;
+        g_hotjoinClientRefreshStart = now;
+        g_hotjoinClientStage = kHjClientReady;
+        g_hotjoinClientStageTick = now;
+        break;
     }
-
-    g_originalGameUpdate = reinterpret_cast<GameUpdateFn>(imageBase + kGameUpdateRva);
-    g_originalFrontendUpdate =
-        reinterpret_cast<FrontendUpdateFn>(imageBase + kFrontendUpdateRva);
-    if (PatchVtableAbsolute(imageBase, kGameUpdateSlotRva,
-                            imageBase + kGameUpdateRva,
-                            reinterpret_cast<uintptr_t>(&v2dll_GameUpdateHook),
-                            "auto_rehost_game_tick")) {
+    case kHjClientReady: {
+        const bool sent = send(g_hotjoinClientSock, "RDY\n", 4, 0) == 4;
+        if (!sent && WSAGetLastError() == WSAEWOULDBLOCK) break;
+        // Keep the control connection open: the host sends GO when it resumes
+        // the game, and only then the joiner resets RNG and clears the pause.
+        g_hotjoinClientAwaitGo = g_hotjoinClientSock != INVALID_SOCKET;
+        g_hotjoinClientGoReceived = false;
+        g_hotjoinClientStage = kHjClientIdle;
+        InterlockedExchange(&g_hotjoinClientPending, 0);
         if (g_log) {
-            HostJoinLog("auto_rehost: game-object frame hook active at vtable slot RVA 0x%06X",
-                  kGameUpdateSlotRva);
+            HostJoinLog("hotjoin: client loaded the save and notified the host; waiting for "
+                        "the host to resume the game");
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+bool HotjoinChatWindowVisible(void* game) {
+    if (!game || !g_gameImageBase) return false;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(game) + kUiManagerOffset + 4, 4)) return false;
+        void* uiMgr = *reinterpret_cast<void**>(static_cast<char*>(game) + kUiManagerOffset);
+        if (!uiMgr) return false;
+        void* control = FindNamedControl(uiMgr, 0x6C, "chat_window");
+        if (!control || !RehostReadableBytes(static_cast<char*>(control) + 0x67 + 1, 1)) {
+            return false;
+        }
+        return *reinterpret_cast<const unsigned char*>(static_cast<char*>(control) + 0x67) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void HotjoinCloseChatWindow(void* game) {
+    if (!game || !g_gameImageBase) return;
+    using HideChatFn = void (__fastcall*)(void*);
+    const HideChatFn hide = reinterpret_cast<HideChatFn>(g_gameImageBase + 0x251300);  // FUN_00651300
+    if (!LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(hide))) return;
+    __try {
+        hide(game);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void HotjoinClientAwaitGoTick() {
+    if (!g_hotjoin || !g_hotjoinClientAwaitGo || g_hotjoinClientSock == INVALID_SOCKET) return;
+    char buffer[16] = {};
+    const int received = recv(g_hotjoinClientSock, buffer, sizeof(buffer) - 1, 0);
+    if (received > 0) {
+        buffer[received] = '\0';
+        if (strstr(buffer, "GO") != nullptr) {
+            closesocket(g_hotjoinClientSock);
+            g_hotjoinClientSock = INVALID_SOCKET;
+            g_hotjoinClientAwaitGo = false;
+            g_hotjoinClientGoReceived = true;
+            // Both peers are still paused at the same date: reset the RNG to
+            // the deterministic resume seed and unpause together with the host.
+            HotjoinResetRngForStart();
+            cp::features::request_sync_realign();
+            void* game = HotjoinActiveGame();
+            if (game) HotjoinSetGamePaused(game, false);
+            if (g_log) {
+                HostJoinLog("hotjoin: GO received from the host (RNG reset and pause cleared)");
+            }
+        }
+        return;
+    }
+    if (received == 0) {
+        closesocket(g_hotjoinClientSock);
+        g_hotjoinClientSock = INVALID_SOCKET;
+        g_hotjoinClientAwaitGo = false;
+        if (g_log) HostJoinLog("hotjoin: host closed the control connection without GO");
+        return;
+    }
+    const int error = WSAGetLastError();
+    if (error != WSAEWOULDBLOCK && error != WSAEINTR) {
+        closesocket(g_hotjoinClientSock);
+        g_hotjoinClientSock = INVALID_SOCKET;
+        g_hotjoinClientAwaitGo = false;
+    }
+}
+
+void HotjoinTrackHostGameSeason(void* self) {
+    if (!self || !g_gameImageBase) return;
+    const DWORD now = GetTickCount();
+    void* app = RehostAppObject();
+    uint32_t date = 0;
+    bool haveDate = false;
+    if (app && RehostReadableBytes(static_cast<char*>(app) + 0xB0C, 4)) {
+        date = *reinterpret_cast<const uint32_t*>(static_cast<char*>(app) + 0xB0C);
+        haveDate = true;
+    }
+    if (self != g_hotjoinSeasonGame) {
+        g_hotjoinSeasonGame = self;
+        g_hotjoinSeasonDate = date;
+        g_hotjoinSeasonFirstTick = now;
+        g_hotjoinSeasonDayAdvanced = false;
+        g_hotjoinGameSeasoned = false;
+        return;
+    }
+    if (haveDate && g_hotjoinSeasonDate != 0 && date != g_hotjoinSeasonDate) {
+        g_hotjoinSeasonDayAdvanced = true;
+    }
+    if (!g_hotjoinGameSeasoned && g_hotjoinSeasonDayAdvanced &&
+        (now - g_hotjoinSeasonFirstTick) >= 5000) {
+        g_hotjoinGameSeasoned = true;
+        if (g_log) {
+            HostJoinLog("hotjoin: host game running (day advanced); late-join connections "
+                        "are accepted from now on");
+        }
+    }
+}
+
+void __fastcall v2dll_HotjoinGameUpdateHook(void* self, void* edx, int arg) {
+    if (g_hotjoin && g_gameImageBase) HotjoinClientAwaitGoTick();
+    if (g_hotjoin && g_gameImageBase && self) {
+        __try {
+            const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+            if (mode == 1) {
+                HotjoinTrackHostGameSeason(self);
+            } else {
+                g_hotjoinSeasonGame = nullptr;
+                g_hotjoinGameSeasoned = false;
+                g_hotjoinSeasonDayAdvanced = false;
+            }
+
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_hotjoin && g_gameImageBase && self) {
+        __try {
+            const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+            if (mode == 2 &&
+                reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(self)) ==
+                    g_gameImageBase + kHotjoinGameVtableRva &&
+                RehostReadableBytes(static_cast<char*>(self) +
+                                        kHotjoinGameLobbyOffset + 4, 4)) {
+                void* lobbyPtr = *reinterpret_cast<void**>(static_cast<char*>(self) +
+                                                           kHotjoinGameLobbyOffset);
+                if (lobbyPtr && RehostReadableBytes(lobbyPtr, kHotjoinLobbySessionOffset + 4)) {
+                    void* lobbySession = *reinterpret_cast<void**>(
+                        static_cast<char*>(lobbyPtr) + kHotjoinLobbySessionOffset);
+                    if (lobbySession && RehostReadableBytes(static_cast<char*>(lobbySession) +
+                                                                0x2C + 4, 4)) {
+                        const int state = *reinterpret_cast<const int*>(
+                            static_cast<char*>(lobbySession) + 0x2C);
+                        if (state == 9) {
+                            // Kicked or banned by the host: behave exactly like
+                            // the native Abandon Game button (same flag it sets)
+                            // so the client leaves this game cleanly instead of
+                            // staying stuck on the "banned" lobby screen. Keep
+                            // the flag set while the banned state persists.
+                            *reinterpret_cast<unsigned char*>(static_cast<char*>(self) +
+                                                              0x1D21) = 1;
+                            if (!g_hotjoinClientAbandonRequested) {
+                                g_hotjoinClientAbandonRequested = true;
+                                HotjoinSetWindowVisible(HotjoinLobbyWindow(self), false);
+                                if (g_log) {
+                                    HostJoinLog("hotjoin: client kicked/banned by the host; "
+                                                "leaving via the native Abandon Game flow");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_hotjoinClientLiveSession && g_gameImageBase && self) {
+        __try {
+            if (reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(self)) ==
+                g_gameImageBase + kHotjoinGameVtableRva) {
+                HotjoinClientAdoptLobbySession(self, g_hotjoinClientLiveSession);
+                g_hotjoinClientLiveSession = nullptr;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_hotjoinAdoptedSession && g_gameImageBase && self) {
+        HotjoinEnsureAdoptedSession(self);
+    }
+    if (g_hotjoin && g_gameImageBase && self) {
+        __try {
+            if (*reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva) == 2 &&
+                reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(self)) ==
+                    g_gameImageBase + kHotjoinGameVtableRva) {
+                if (g_hotjoinClientReuseSession) {
+                    HotjoinSanitizeSessionObservers(g_hotjoinClientReuseSession);
+                    HotjoinMarkReusedSessionNet(g_hotjoinClientReuseSession);
+                }
+                if (g_hotjoinClientReuseSession || g_hotjoinClientEnteredGame) {
+                    HotjoinClientMarkLobbyArrived(self);
+                }
+                if (g_hotjoinClientHotjoinGame) {
+                    HotjoinClientRemoveStalePlayerNodes(self);
+                }
+                if (!g_hotjoinClientReuseSession) {
+                    // New native in-game session: nothing else to do here.
+                } else {
+                static DWORD lastDbg = 0;
+                const DWORD nowDbg = GetTickCount();
+                if (g_log && (nowDbg - lastDbg) > 3000) {
+                    lastDbg = nowDbg;
+                    void* holder = *reinterpret_cast<void**>(
+                        static_cast<char*>(self) + kHotjoinGameNetworkHolderOffset);
+                    void* gameLobby = *reinterpret_cast<void**>(
+                        static_cast<char*>(self) + kHotjoinGameLobbyOffset);
+                    uint32_t h12c = 0;
+                    uint32_t lobbySess = 0;
+                    if (holder && RehostReadableBytes(static_cast<char*>(holder) + 0x130, 4)) {
+                        h12c = *reinterpret_cast<const uint32_t*>(
+                            static_cast<char*>(holder) + kHotjoinHolderSessionOffset);
+                    }
+                    if (gameLobby && RehostReadableBytes(static_cast<char*>(gameLobby) + 0xE0, 4)) {
+                        lobbySess = *reinterpret_cast<const uint32_t*>(
+                            static_cast<char*>(gameLobby) + kHotjoinLobbySessionOffset);
+                    }
+                    void* dbgNet = nullptr;
+                    uint32_t netB8 = 0, net100 = 0, net1c = 0, netF0 = 0;
+                    if (RehostReadableBytes(static_cast<char*>(g_hotjoinClientReuseSession) + 0x38 + 4, 4)) {
+                        dbgNet = *reinterpret_cast<void**>(
+                            static_cast<char*>(g_hotjoinClientReuseSession) + 0x38);
+                        if (dbgNet && RehostReadableBytes(dbgNet, 0x110)) {
+                            netB8 = *reinterpret_cast<const uint32_t*>(
+                                static_cast<char*>(dbgNet) + 0xB8);
+                            netF0 = *reinterpret_cast<const uint8_t*>(
+                                static_cast<char*>(dbgNet) + 0xF0);
+                            net100 = *reinterpret_cast<const uint32_t*>(
+                                static_cast<char*>(dbgNet) + 0x100);
+                            net1c = *reinterpret_cast<const uint32_t*>(
+                                static_cast<char*>(dbgNet) + 0x1C);
+                        }
+                    }
+                    HostJoinLog("hotjoin: dbg client updates: holder=0x%08X h12c=0x%08X "
+                                "lobby=0x%08X lobbySess=0x%08X adopted=0x%08X reuse=0x%08X "
+                                "net=0x%08X b8=0x%X f0=%u c100=0x%08X c1c=0x%08X",
+                                static_cast<unsigned>(reinterpret_cast<uintptr_t>(holder)),
+                                static_cast<unsigned>(h12c),
+                                static_cast<unsigned>(reinterpret_cast<uintptr_t>(gameLobby)),
+                                static_cast<unsigned>(lobbySess),
+                                static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                                    g_hotjoinAdoptedSession)),
+                                static_cast<unsigned>(reinterpret_cast<uintptr_t>(
+                                    g_hotjoinClientReuseSession)),
+                                static_cast<unsigned>(reinterpret_cast<uintptr_t>(dbgNet)),
+                                static_cast<unsigned>(netB8), static_cast<unsigned>(netF0),
+                                static_cast<unsigned>(net100), static_cast<unsigned>(net1c));
+                }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    // Once the joining player is actually in the in-game lobby (flag bright),
+    // lift the forced pause lock so the host can resume the game with the
+    // normal pause button/Space even if the lobby overlay is covered by an
+    // event popup. If the host unpauses manually, finish the hotjoin flow; if
+    // the host presses START, the START gate/HotjoinHostTick finish it.
+    bool hostPauseHeld = false;
+    if (g_hotjoin && g_gameImageBase && self && g_hotjoinHostStage == kHjHostWaitCountry &&
+        g_hotjoinHostGuestArrived && !g_hotjoinHostGuestGone) {
+        __try {
+            const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+            if (mode == 1 && RehostReadableBytes(static_cast<char*>(self) +
+                                                     kHotjoinGamePauseOffset, 2)) {
+                uint16_t* pauseWord = reinterpret_cast<uint16_t*>(
+                    static_cast<char*>(self) + kHotjoinGamePauseOffset);
+                if ((*pauseWord & 1u) == 0) {
+                    if (g_log) {
+                        HostJoinLog("hotjoin: host unpaused the game with the joiner in "
+                                    "the lobby; closing the hotjoin flow");
+                    }
+                    HotjoinHostFinish(self, false);
+                } else if (*pauseWord != 0x0001u) {
+                    *pauseWord = 0x0001u;  // paused but no longer locked
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        hostPauseHeld = true;
+    }
+    // Keep the native game pause (date-bar pause + lock: word 0x0101 at
+    // game+0x1538) held while the host waits for a late joiner. It is forced
+    // only while the host flow is active (a player joined through hotjoin) and
+    // before the native update, so pressing pause/space or sending a normal
+    // unpause cannot resume the simulation. The flow releases it when the
+    // joiner has loaded the save and chosen a country and START is sent.
+    if (g_hotjoin && g_gameImageBase && self && g_hotjoinHostStage != kHjHostIdle &&
+        !hostPauseHeld) {
+        __try {
+            const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+            if (mode == 1) {
+                *reinterpret_cast<uint16_t*>(static_cast<char*>(self) +
+                                             kHotjoinGamePauseOffset) = 0x0101u;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_hotjoin && g_gameImageBase && self && g_hotjoinHostStage != kHjHostIdle) {
+        __try {
+            const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+            if (mode == 1) HotjoinHostEnsureGuestRow(self);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (g_hotjoin && g_gameImageBase) HotjoinSyncHumanCountries();
+    if (g_hotjoinOriginalGameUpdate) g_hotjoinOriginalGameUpdate(self, edx, arg);
+    if (g_hotjoin && g_gameImageBase) HotjoinWireLobbyRows(self);
+    if (!g_hotjoin || !g_gameImageBase || !self) return;
+    __try {
+        const int mode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+        if (mode == 1) {
+            g_lanScanBeaconHotjoin = true;
+            HotjoinHostBeaconTick();
+            HotjoinHostTick(self);
+        } else if (mode == 2) {
+            g_lanScanBeaconHotjoin = false;
+            HotjoinClientTick();
+        } else {
+            g_lanScanBeaconHotjoin = false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (g_hotjoinHostStateLogged == 0) {
+            g_hotjoinHostStateLogged = 1;
+            if (g_log) HostJoinLog("hotjoin: guarded exception in the game tick; hotjoin idled");
+        }
+        g_hotjoinHostStage = kHjHostIdle;
+        HotjoinCloseHostSockets();
+        HotjoinHostReleasePause();
+        InterlockedExchange(&g_hotjoinHostPending, 0);
+    }
+}
+
+bool InstallHotjoin(uintptr_t imageBase) {
+    if (!imageBase) return false;
+    g_gameImageBase = imageBase;
+    HotjoinResolvePaths();
+    bool ok = false;
+    g_hotjoinOriginalGameUpdate =
+        reinterpret_cast<GameUpdateFn>(imageBase + kHotjoinGameUpdateRva);
+    if (PatchVtableAbsolute(imageBase, kHotjoinGameUpdateSlotRva,
+                            imageBase + kHotjoinGameUpdateRva,
+                            reinterpret_cast<uintptr_t>(&v2dll_HotjoinGameUpdateHook),
+                            "hotjoin_game_tick")) {
+        ok = true;
+        if (g_log) {
+            HostJoinLog("hotjoin: CGame::Update hook active at vtable slot RVA 0x%06X",
+                        kHotjoinGameUpdateSlotRva);
         }
     } else {
-        g_originalGameUpdate = nullptr;
+        g_hotjoinOriginalGameUpdate = nullptr;
         if (g_log) {
-            HostJoinLog("auto_rehost: game-object frame slot RVA 0x%06X does not hold the "
-                  "native update; automatic host flow disabled", kGameUpdateSlotRva);
+            HostJoinLog("hotjoin: vtable slot RVA 0x%06X does not hold the native update; "
+                        "hotjoin disabled", kHotjoinGameUpdateSlotRva);
         }
     }
+    // FUN_00A60F40 prologue: push ebp; mov ebp,esp; and esp,-8; push -1;
+    // push imm32 (image-relative, relocated by the loader). 13 bytes.
+    unsigned char expected[13] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8,
+                                  0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+    const uint32_t pushOperand =
+        static_cast<uint32_t>(imageBase + kHotjoinNewClientPushRva);
+    memcpy(expected + 9, &pushOperand, sizeof(pushOperand));
+    if (InstallEntryHook(imageBase, kHotjoinNewClientRva, expected, sizeof(expected),
+                         reinterpret_cast<void*>(&v2dll_HotjoinNewClientThunk),
+                         &g_hotjoinNewClientTrampoline)) {
+        ok = true;
+        if (g_log) {
+            HostJoinLog("hotjoin: new-connection hook active at RVA 0x%06X (VA 0x%08X)",
+                        kHotjoinNewClientRva,
+                        static_cast<unsigned>(imageBase + kHotjoinNewClientRva));
+        }
+    } else {
+        if (g_log) {
+            HostJoinLog("hotjoin: prologue at RVA 0x%06X does not match; new connections "
+                        "keep the native behavior", kHotjoinNewClientRva);
+        }
+    }
+    {
+        unsigned char lostExpected[13] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8,
+                                          0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+        const uint32_t lostPush = static_cast<uint32_t>(imageBase + 0x78C5A9);
+        memcpy(lostExpected + 9, &lostPush, sizeof(lostPush));
+        if (InstallEntryHook(imageBase, 0x2491D0, lostExpected, sizeof(lostExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinPlayerLostThunk),
+                             reinterpret_cast<unsigned char**>(&g_hotjoinPlayerLostTrampoline))) {
+            ok = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: transient player-lost dialog gate active at RVA 0x2491D0");
+            }
+        } else if (g_log) {
+            HostJoinLog("hotjoin: player-lost gate prologue at RVA 0x2491D0 differs; "
+                        "native dialog retained");
+        }
+    }
+    // Null-lobby guards for the two CIngameLobby player-list callbacks called by
+    // CPlayerConnected::Execute. The registry lookup returns null on a peer that
+    // has no CIngameLobby yet (the late joiner that has just loaded the save),
+    // and the native handlers dereference the lobby (lobby+0xDC / lobby+0x34):
+    // the crash dump of the first hotjoin test was an access violation at
+    // 0x00694F95 (FUN_00694E20, [lobby+0xDC] with lobby=0). Both prologues are
+    // the same 13-byte SEH form as the new-client hook.
+    unsigned char lobbyExpected[13] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8,
+                                       0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+    {
+        const uint32_t arrivePush =
+            static_cast<uint32_t>(imageBase + kHotjoinLobbyArrivePushRva);
+        memcpy(lobbyExpected + 9, &arrivePush, sizeof(arrivePush));
+        if (InstallEntryHook(imageBase, kHotjoinLobbyArriveRva, lobbyExpected,
+                             sizeof(lobbyExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinLobbyArriveThunk),
+                             &g_hotjoinLobbyArriveTrampoline)) {
+            ok = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: null-lobby guard active for player-arrived RVA 0x%06X",
+                            kHotjoinLobbyArriveRva);
+            }
+        } else if (g_log) {
+            HostJoinLog("hotjoin: player-arrived prologue at RVA 0x%06X does not match; "
+                        "null-lobby guard not installed", kHotjoinLobbyArriveRva);
+        }
+    }
+    {
+        const uint32_t leavePush =
+            static_cast<uint32_t>(imageBase + kHotjoinLobbyLeavePushRva);
+        memcpy(lobbyExpected + 9, &leavePush, sizeof(leavePush));
+        if (InstallEntryHook(imageBase, kHotjoinLobbyLeaveRva, lobbyExpected,
+                             sizeof(lobbyExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinLobbyLeaveThunk),
+                             &g_hotjoinLobbyLeaveTrampoline)) {
+            ok = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: null-lobby guard active for player-left RVA 0x%06X",
+                            kHotjoinLobbyLeaveRva);
+            }
+        } else if (g_log) {
+            HostJoinLog("hotjoin: player-left prologue at RVA 0x%06X does not match; "
+                        "null-lobby guard not installed", kHotjoinLobbyLeaveRva);
+        }
+    }
+    // Country selection lock on the joiner (frontend lobby handlers).
+    {
+        unsigned char pickExpected[13] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8,
+                                          0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+        const uint32_t pickPush =
+            static_cast<uint32_t>(imageBase + kHotjoinCountryPickListPushRva);
+        memcpy(pickExpected + 9, &pickPush, sizeof(pickPush));
+        if (InstallEntryHook(imageBase, kHotjoinCountryPickListRva, pickExpected,
+                             sizeof(pickExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinCountryPickListThunk),
+                             &g_hotjoinCountryPickListTrampoline)) {
+            ok = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: country selection gate active (list) at RVA 0x%06X",
+                            kHotjoinCountryPickListRva);
+            }
+        } else if (g_log) {
+            HostJoinLog("hotjoin: country list handler prologue at RVA 0x%06X does not match; "
+                        "selection stays native", kHotjoinCountryPickListRva);
+        }
+    }
+    {
+        unsigned char pickExpected[19] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x64, 0xA1,
+                                          0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68,
+                                          0, 0, 0, 0};
+        const uint32_t pickPush =
+            static_cast<uint32_t>(imageBase + kHotjoinCountryPickMapPushRva);
+        memcpy(pickExpected + 15, &pickPush, sizeof(pickPush));
+        if (InstallEntryHook(imageBase, kHotjoinCountryPickMapRva, pickExpected,
+                             sizeof(pickExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinCountryPickMapThunk),
+                             &g_hotjoinCountryPickMapTrampoline)) {
+            ok = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: country selection gate active (map) at RVA 0x%06X",
+                            kHotjoinCountryPickMapRva);
+            }
+        } else if (g_log) {
+            HostJoinLog("hotjoin: country map handler prologue at RVA 0x%06X does not match; "
+                        "selection stays native", kHotjoinCountryPickMapRva);
+        }
+    }
+    {
+        unsigned char playExpected[19] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x64, 0xA1,
+                                          0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68,
+                                          0, 0, 0, 0};
+        const uint32_t playPush =
+            static_cast<uint32_t>(imageBase + kHotjoinPlayButtonPushRva);
+        memcpy(playExpected + 15, &playPush, sizeof(playPush));
+        if (InstallEntryHook(imageBase, kHotjoinPlayButtonRva, playExpected,
+                             sizeof(playExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinPlayButtonThunk),
+                             &g_hotjoinPlayButtonTrampoline)) {
+            ok = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: Play button gate active at RVA 0x%06X",
+                            kHotjoinPlayButtonRva);
+            }
+        } else if (g_log) {
+            HostJoinLog("hotjoin: Play button handler prologue at RVA 0x%06X does not match; "
+                        "Play stays native", kHotjoinPlayButtonRva);
+        }
+    }
+    // START gate in the host's in-game lobby.
+    {
+        unsigned char startExpected[10] = {0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68,
+                                           0, 0, 0, 0};
+        const uint32_t startPush =
+            static_cast<uint32_t>(imageBase + kHotjoinLobbyStartPushRva);
+        memcpy(startExpected + 6, &startPush, sizeof(startPush));
+        if (InstallEntryHook(imageBase, kHotjoinLobbyStartRva, startExpected,
+                             sizeof(startExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinStartThunk),
+                             &g_hotjoinStartTrampoline)) {
+            ok = true;
+            if (g_log) {
+                HostJoinLog("hotjoin: in-game lobby START gate active at RVA 0x%06X",
+                            kHotjoinLobbyStartRva);
+            }
+        } else if (g_log) {
+            HostJoinLog("hotjoin: START handler prologue at RVA 0x%06X does not match; "
+                        "START stays native", kHotjoinLobbyStartRva);
+        }
+    }
+    // CGame constructor capture (used by the joiner to re-attach the live host
+    // session to the freshly loaded game).
+    {
+        unsigned char ctorA[10] = {0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+        const uint32_t pushA =
+            static_cast<uint32_t>(imageBase + kHotjoinNewGameCtorAPushRva);
+        memcpy(ctorA + 6, &pushA, sizeof(pushA));
+        if (InstallEntryHook(imageBase, kHotjoinNewGameCtorARva, ctorA, sizeof(ctorA),
+                             reinterpret_cast<void*>(&v2dll_HotjoinNewGameCtorAThunk),
+                             &g_hotjoinNewGameCtorATrampoline)) {
+            ok = true;
+            if (g_log) HostJoinLog("hotjoin: CGame load constructor hook active at RVA 0x%06X",
+                                   kHotjoinNewGameCtorARva);
+        } else if (g_log) {
+            HostJoinLog("hotjoin: CGame load constructor prologue at RVA 0x%06X does not match",
+                        kHotjoinNewGameCtorARva);
+        }
+    }
+    {
+        unsigned char ctorB[10] = {0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+        const uint32_t pushB =
+            static_cast<uint32_t>(imageBase + kHotjoinNewGameCtorBPushRva);
+        memcpy(ctorB + 6, &pushB, sizeof(pushB));
+        if (InstallEntryHook(imageBase, kHotjoinNewGameCtorBRva, ctorB, sizeof(ctorB),
+                             reinterpret_cast<void*>(&v2dll_HotjoinNewGameCtorBThunk),
+                             &g_hotjoinNewGameCtorBTrampoline)) {
+            ok = true;
+            if (g_log) HostJoinLog("hotjoin: CGame constructor hook active at RVA 0x%06X",
+                                   kHotjoinNewGameCtorBRva);
+        } else if (g_log) {
+            HostJoinLog("hotjoin: CGame constructor prologue at RVA 0x%06X does not match",
+                        kHotjoinNewGameCtorBRva);
+        }
+    }
+    {
+        static const unsigned char sessionDtorPrologue[6] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0xF1};
+        if (InstallEntryHook(imageBase, kHotjoinSessionDtorRva, sessionDtorPrologue,
+                             sizeof(sessionDtorPrologue),
+                             reinterpret_cast<void*>(&v2dll_HotjoinSessionDtorThunk),
+                             &g_hotjoinSessionDtorTrampoline)) {
+            ok = true;
+            if (g_log) HostJoinLog("hotjoin: adopted-session destructor guard active at RVA 0x%06X",
+                                   kHotjoinSessionDtorRva);
+        } else if (g_log) {
+            HostJoinLog("hotjoin: session destructor prologue at RVA 0x%06X does not match",
+                        kHotjoinSessionDtorRva);
+        }
+    }
+    // Csession constructor hook: CIngameLobby on a hotjoin client reuses the
+    // live host session instead of opening a duplicate connection.
+    {
+        unsigned char ctorExpected[10] = {0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+        const uint32_t pushCtor = static_cast<uint32_t>(imageBase + 0x7576BE);
+        memcpy(ctorExpected + 6, &pushCtor, sizeof(pushCtor));
+        if (InstallEntryHook(imageBase, kHotjoinSessionCtorRva, ctorExpected,
+                             sizeof(ctorExpected),
+                             reinterpret_cast<void*>(&v2dll_HotjoinSessionCtorThunk),
+                             &g_hotjoinSessionCtorTrampoline)) {
+            ok = true;
+            if (g_log) HostJoinLog("hotjoin: session constructor hook active at RVA 0x%06X",
+                                   kHotjoinSessionCtorRva);
+        } else if (g_log) {
+            HostJoinLog("hotjoin: session constructor prologue at RVA 0x%06X does not match",
+                        kHotjoinSessionCtorRva);
+        }
+        void** closesocketSlot = reinterpret_cast<void**>(imageBase + kHotjoinClosesocketIatRva);
+        if (RehostReadableBytes(closesocketSlot, 4) && *closesocketSlot) {
+            g_hotjoinClosesocketOriginal =
+                reinterpret_cast<HotjoinCloseSocketFn>(*closesocketSlot);
+            DWORD oldProtect = 0;
+            if (VirtualProtect(closesocketSlot, sizeof(void*), PAGE_EXECUTE_READWRITE,
+                               &oldProtect)) {
+                *closesocketSlot = reinterpret_cast<void*>(&v2dll_HotjoinClosesocketGate);
+                DWORD ignored = 0;
+                VirtualProtect(closesocketSlot, sizeof(void*), oldProtect, &ignored);
+                if (g_log) HostJoinLog("hotjoin: closesocket guard active (IAT RVA 0x%06X)",
+                                       kHotjoinClosesocketIatRva);
+            }
+        }
+        g_hotjoinItemCtorAddr = reinterpret_cast<void*>(imageBase + kHotjoinLobbyItemCtorRva);
+        g_hotjoinCountryTextureAddr =
+            reinterpret_cast<void*>(imageBase + kHotjoinCountryTextureRva);
+        g_hotjoinSetTextObjAddr = reinterpret_cast<void*>(imageBase + kHotjoinSetTextObjRva);
+    }
+    if (ok && g_log) {
+        HostJoinLog("hotjoin active: port=%u country=joiner-choice timeout=%u ms "
+                    "auto_resume=%u in_game_beacon=%u; saves '%s' / '%s'",
+                    static_cast<unsigned>(g_hotjoinPort),
+                    static_cast<unsigned>(g_hotjoinTimeoutMs),
+                    g_hotjoinAutoResume ? 1u : 0u, g_hotjoinAdvertiseInGame ? 1u : 0u,
+                    g_hotjoinHostSavePath, g_hotjoinClientSavePath);
+    }
+    return ok;
+}
+
+// Installs the frontend per-frame hook (used by lan_scan and the LAN host
+// password field) and the player-lost dialog AI guard. The old auto_rehost
+// installer also hooked game-update, main-menu and session-end; those patches
+// are removed.
+bool InstallMpFrontendHooks(uintptr_t imageBase) {
+    if (!imageBase) return false;
+    g_gameImageBase = imageBase;
+    bool ok = false;
+    g_originalPlayerLostWindow =
+        reinterpret_cast<PlayerLostWindowFn>(imageBase + kPlayerLostWindowRva);
+    if (PatchVtableAbsolute(imageBase, kPlayerLostWindowSlotRva,
+                            imageBase + kPlayerLostWindowRva,
+                            reinterpret_cast<uintptr_t>(&v2dll_PlayerLostWindowHook),
+                            "player_lost_ai_guard")) {
+        ok = true;
+    } else {
+        g_originalPlayerLostWindow = nullptr;
+        if (g_log) {
+            HostJoinLog("player_lost_ai_guard: vtable slot RVA 0x%06X does not hold the "
+                  "player-lost window builder; native dialog retained", kPlayerLostWindowSlotRva);
+        }
+    }
+    g_originalFrontendUpdate =
+        reinterpret_cast<FrontendUpdateFn>(imageBase + kFrontendUpdateRva);
     if (PatchVtableAbsolute(imageBase, kFrontendUpdateSlotRva,
                             imageBase + kFrontendUpdateRva,
                             reinterpret_cast<uintptr_t>(&v2dll_FrontendUpdateHook),
-                            "auto_rehost_frontend_tick")) {
+                            "lan_frontend_tick")) {
+        ok = true;
         if (g_log) {
-            HostJoinLog("auto_rehost: frontend frame hook active at vtable slot RVA 0x%06X",
+            HostJoinLog("lan_scan: frontend frame hook active at vtable slot RVA 0x%06X",
                   kFrontendUpdateSlotRva);
         }
     } else {
         g_originalFrontendUpdate = nullptr;
         if (g_log) {
-            HostJoinLog("auto_rehost: frontend frame slot RVA 0x%06X does not hold the "
-                  "native update; automatic client flow disabled", kFrontendUpdateSlotRva);
+            HostJoinLog("lan_scan: frontend frame slot RVA 0x%06X does not hold the "
+                  "native update; LAN discovery disabled", kFrontendUpdateSlotRva);
         }
     }
-    // Safety net: if the host lands on the single-player main menu (vtable
-    // 0x00E04CFC) instead of the multiplayer frontend, this hook restores the
-    // temporary 0x1D21 patch and ends the flow instead of leaving it hanging.
-    g_originalMainMenuUpdate =
-        reinterpret_cast<GameUpdateFn>(imageBase + kMainMenuUpdateRva);
-    if (PatchVtableAbsolute(imageBase, kMainMenuUpdateSlotRva,
-                            imageBase + kMainMenuUpdateRva,
-                            reinterpret_cast<uintptr_t>(&v2dll_MainMenuUpdateHook),
-                            "auto_rehost_main_menu")) {
-        if (g_log) {
-            HostJoinLog("auto_rehost: single-player main-menu safety hook active at "
-                  "vtable slot RVA 0x%06X", kMainMenuUpdateSlotRva);
+    return ok;
+}
+void SendRowKickEvent(RowKickTarget* target);
+void __fastcall v2dll_LobbyKickClicked(void* self, void* unusedEdx);
+void __fastcall v2dll_LobbyBanClicked(void* self, void* unusedEdx);
+int32_t LocalPlayerId();
+bool KickMarkPlayerForRemoval(void* networkObject, uint32_t playerId);
+void* g_inGameLobbyKickTrampoline = nullptr;
+
+// True when `node` is the host's own player node (id, node pointer, or
+// session local id). Used to keep both lobby row buttons hidden on the local
+// row; LocalPlayerId() alone can be stale right after entering the lobby.
+bool HotjoinIsLocalPlayerNode(void* node) {
+    if (!node || !g_gameImageBase) return false;
+    __try {
+        if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerIdOffset + 4, 4)) {
+            return false;
         }
-    } else {
-        g_originalMainMenuUpdate = nullptr;
-        if (g_log) {
-            HostJoinLog("auto_rehost: main-menu slot RVA 0x%06X does not hold the native "
-                  "update; a rehost that lands on the single-player menu will time out",
-                  kMainMenuUpdateSlotRva);
+        const uint32_t nodeId = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+        const int32_t localId = LocalPlayerId();
+        if (localId >= 0 && static_cast<uint32_t>(localId) == nodeId) return true;
+        void* playerList = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
+        if (!playerList) return false;
+        using GetLocalPlayerFn = void* (__stdcall*)(void* list);  // FUN_0068B610 ends with ret 4
+        const GetLocalPlayerFn getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
+            g_gameImageBase + kGetLocalPlayerRva);
+        if (getLocalPlayer && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getLocalPlayer))) {
+            void* localNode = getLocalPlayer(playerList);
+            if (localNode == static_cast<char*>(playerList) + 0x28) localNode = nullptr;
+            if (localNode && localNode == node) return true;
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    return true;
+    return false;
+}
+
+// Unlinks one player node from the host player list (app+0x18). Used when the
+// hotjoin guest is kicked from the open in-game lobby before the game starts:
+// the row/pending entry and the node go away so the host can press START alone
+// or accept a fresh late joiner without a player-lost dialog.
+bool HotjoinUnlinkHostPlayerNode(uint32_t playerId, const char* name) {
+    if (!g_gameImageBase) return false;
+    void* app = RehostAppObject();
+    if (!app || !RehostReadableBytes(static_cast<char*>(app) +
+                                         kHotjoinPlayerListOffset + 4, 4)) {
+        return false;
+    }
+    void** link = reinterpret_cast<void**>(static_cast<char*>(app) +
+                                           kHotjoinPlayerListOffset);
+    char* prev = nullptr;
+    char* tail = RehostReadableBytes(static_cast<char*>(app) + 0x1C + 8, 8)
+        ? *reinterpret_cast<char**>(static_cast<char*>(app) + 0x1C) : nullptr;
+    uint32_t* count = RehostReadableBytes(static_cast<char*>(app) + 0x1C + 8, 8)
+        ? reinterpret_cast<uint32_t*>(static_cast<char*>(app) + 0x20) : nullptr;
+    int guard = 0;
+    while (*link && guard++ < 64) {
+        char* cur = static_cast<char*>(*link);
+        if (!RehostReadableBytes(cur, kHotjoinPlayerNextOffset + 4)) break;
+        const uint32_t curId = *reinterpret_cast<const uint32_t*>(
+            cur + kHotjoinPlayerIdOffset);
+        const char* curName = RehostLegacyStringText(
+            reinterpret_cast<const LegacyEngineString*>(cur));
+        const int32_t localId = LocalPlayerId();
+        const bool isLocalNode = localId >= 0 && curId == static_cast<uint32_t>(localId);
+        const bool idMatch = playerId != 0 && playerId != 0xFFFFFFFFu && curId == playerId;
+        // Match by id first so a duplicate player name never removes the host's
+        // own node; only fall back to the name when no id was supplied.
+        const bool nameMatch = (playerId == 0 || playerId == 0xFFFFFFFFu) &&
+                               name && name[0] && curName && curName[0] &&
+                               _stricmp(curName, name) == 0;
+        if (!isLocalNode && (idMatch || nameMatch)) {
+            char* next = *reinterpret_cast<char**>(cur + kHotjoinPlayerNextOffset);
+            *link = next;
+            if (tail && tail == cur) {
+                *reinterpret_cast<char**>(static_cast<char*>(app) + 0x1C) = prev;
+            }
+            if (count && *count > 0) *count -= 1;
+            if (g_log) {
+                KickLog("unlinked hotjoin guest player node '%s' (id %u, count=%u)",
+                        curName ? curName : "?", static_cast<unsigned>(curId),
+                        static_cast<unsigned>(count ? *count : 0));
+            }
+            return true;
+        }
+        prev = cur;
+        link = reinterpret_cast<void**>(cur + kHotjoinPlayerNextOffset);
+    }
+    return false;
+}
+
+void HotjoinHostForgetGuestAfterKick(uint32_t playerId, const char* name) {
+    if (g_hotjoinHostStage == kHjHostIdle) return;
+    HotjoinHostRemoveGuestRow(name && name[0] ? name : g_hotjoinHostGuestName);
+    HotjoinUnlinkHostPlayerNode(playerId, name);
+    g_hotjoinHostGuestGone = true;
+    g_hotjoinHostPendingNode = nullptr;
+}
+
+// Removes a player row from the active CIngameLobby listbox and its pending
+// entry by name/id, for any player (not only the hotjoin guest). Used by
+// Kick/Ban so the removed player disappears from the room list instead of
+// remaining greyed out.
+void HotjoinLobbyRemovePlayerRow(void* lobby, uint32_t playerId, const char* name) {
+    if (!lobby) return;
+    __try {
+        if (name && name[0]) HotjoinHostRemovePendingByName(lobby, name);
+        void* listbox = HotjoinLobbyListbox(lobby);
+        if (!listbox || !RehostReadableBytes(listbox, 4)) return;
+        void** listVtable = *reinterpret_cast<void***>(listbox);
+        if (!listVtable || !LooksLikeGamePointer(listVtable)) return;
+        using RemoveFn = void (__thiscall*)(void*, void*, int);
+        const RemoveFn removeItem = reinterpret_cast<RemoveFn>(
+            listVtable[0x20 / sizeof(void*)]);
+        using HeadFn = void** (__thiscall*)(void*);
+        const HeadFn headFn = reinterpret_cast<HeadFn>(
+            listVtable[0x2c / sizeof(void*)]);
+        if (!removeItem || !headFn ||
+            !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removeItem)) ||
+            !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(headFn))) {
+            return;
+        }
+        for (int outer = 0; outer < 8; ++outer) {
+            void** head = headFn(listbox);
+            if (!head || !RehostReadableBytes(head, 4)) break;
+            char* node = reinterpret_cast<char*>(*head);
+            bool removed = false;
+            for (int guard = 0; node && guard < 64; ++guard) {
+                if (!RehostReadableBytes(node, 12)) break;
+                void* item = *reinterpret_cast<void**>(node);
+                char* next = *reinterpret_cast<char**>(node + 8);
+                bool match = false;
+                bool skipLocalRow = false;
+                const int32_t localId = LocalPlayerId();
+                void* playerNode = nullptr;
+                if (item && RehostReadableBytes(static_cast<char*>(item) +
+                                                    kHotjoinLobbyItemNodeOffset + 4, 4)) {
+                    playerNode = *reinterpret_cast<void**>(
+                        static_cast<char*>(item) + kHotjoinLobbyItemNodeOffset);
+                }
+                uint32_t rowId = 0;
+                if (playerNode &&
+                    RehostReadableBytes(static_cast<char*>(playerNode) +
+                                            kHotjoinPlayerIdOffset + 4, 4)) {
+                    rowId = *reinterpret_cast<const uint32_t*>(
+                        static_cast<char*>(playerNode) + kHotjoinPlayerIdOffset);
+                }
+                if (localId >= 0 && rowId == static_cast<uint32_t>(localId)) {
+                    skipLocalRow = true;
+                }
+                if (!skipLocalRow && item) {
+                    if (playerId != 0 && playerId != 0xFFFFFFFFu && rowId != 0) {
+                        match = (rowId == playerId);
+                    } else if ((playerId == 0 || playerId == 0xFFFFFFFFu) && name &&
+                               name[0] &&
+                               RehostReadableBytes(static_cast<char*>(item) +
+                                                       kHotjoinLobbyItemNameOffset + 0x18,
+                                                   0x18)) {
+                        const char* itemName = RehostLegacyStringText(
+                            reinterpret_cast<const LegacyEngineString*>(
+                                static_cast<char*>(item) + kHotjoinLobbyItemNameOffset));
+                        match = itemName && itemName[0] && _stricmp(itemName, name) == 0;
+                    }
+                }
+                if (match) {
+                    if (item == g_hotjoinHostGuestRow) {
+                        g_hotjoinHostGuestRow = nullptr;
+                        g_hotjoinHostGuestLobby = nullptr;
+                        g_hotjoinHostPendingNode = nullptr;
+                        g_hotjoinHostGuestRowCountry = 0xFFFFFFFFu;
+                    }
+                    removeItem(listbox, item, 1);
+                    removed = true;
+                    break;
+                }
+                node = next;
+            }
+            if (!removed) break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Clean in-game lobby Kick/Ban. The vanilla button callback FUN_00696360
+// destroys the row, bans the player (FUN_009B1100), disconnects, and also
+// broadcasts CAddPlayer(0) + CStartAICommand, which makes the client enter the
+// BANNED state. Replace it with two explicit systems:
+//   Kick: disconnect only (net vtable+0x40) â€” the player can hotjoin again.
+//   Ban : add the connection to the session ban list (FUN_009B1100) and then
+//         disconnect â€” the player is rejected on the next join attempt.
+// The native leave handler removes the lobby row and clears the pending entry.
+void HotjoinInGameLobbyKick(void* lobby, void* node, bool ban) {
+    if (!g_gameImageBase || !lobby || !node) return;
+    __try {
+        if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 1) return;
+        if (!RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerCountryOffset + 4, 4)) {
+            return;
+        }
+        const uint32_t playerId = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+        if (playerId == 0 || playerId == 0xFFFFFFFFu) return;
+        if (HotjoinIsLocalPlayerNode(node)) return;
+        static DWORD lastKickTick = 0;
+        static uint32_t lastKickPlayer = 0;
+        const DWORD nowTick = GetTickCount();
+        if (playerId == lastKickPlayer && (nowTick - lastKickTick) < 400) return;
+        lastKickTick = nowTick;
+        lastKickPlayer = playerId;
+        char playerName[64] = {};
+        const char* text = RehostLegacyStringText(
+            reinterpret_cast<const LegacyEngineString*>(node));
+        if (text && text[0]) strncpy_s(playerName, sizeof(playerName), text, _TRUNCATE);
+        void* session = nullptr;
+        if (RehostReadableBytes(static_cast<char*>(lobby) + kHotjoinLobbySessionOffset + 4, 4)) {
+            session = *reinterpret_cast<void**>(static_cast<char*>(lobby) +
+                                                kHotjoinLobbySessionOffset);
+        }
+        void* net = nullptr;
+        if (session && RehostReadableBytes(session, 4) &&
+            RehostReadableBytes(static_cast<char*>(session) + 0x38 + 4, 4)) {
+            net = *reinterpret_cast<void**>(static_cast<char*>(session) + 0x38);
+        }
+        if (!session || !net || !RehostReadableBytes(net, 4)) {
+            KickLog("lobby %s ignored: no live lobby network", ban ? "ban" : "kick");
+            return;
+        }
+        void** netVtable = *reinterpret_cast<void***>(net);
+        if (!netVtable || !LooksLikeGamePointer(netVtable)) {
+            KickLog("lobby %s ignored: no network vtable", ban ? "ban" : "kick");
+            return;
+        }
+        using RemovePlayerFn = void (__thiscall*)(void*, uint32_t);
+        const RemovePlayerFn removePlayer = reinterpret_cast<RemovePlayerFn>(
+            netVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
+        if (!removePlayer || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removePlayer))) {
+            KickLog("lobby %s ignored: no disconnect slot", ban ? "ban" : "kick");
+            return;
+        }
+        bool banned = false;
+        if (ban) {
+            banned = KickMarkPlayerForRemoval(session, playerId);
+        }
+        KickLog("lobby action=%s player '%s' (id %u, banned-list=%u, session=0x%08X net=0x%08X)",
+                ban ? "BAN" : "KICK", playerName[0] ? playerName : "?",
+                static_cast<unsigned>(playerId), static_cast<unsigned>(banned ? 1u : 0u),
+                static_cast<unsigned>(reinterpret_cast<uintptr_t>(session)),
+                static_cast<unsigned>(reinterpret_cast<uintptr_t>(net)));
+        removePlayer(net, playerId);
+        // Remove the kicked/banned player from the room list and the local
+        // player table right away so it does not stay as a grey row.
+        HotjoinLobbyRemovePlayerRow(lobby, playerId, playerName);
+        HotjoinUnlinkHostPlayerNode(playerId, playerName);
+        KickLog("lobby %s done: '%s' (id %u, banned=%u)", ban ? "ban" : "kick",
+                playerName[0] ? playerName : "?", static_cast<unsigned>(playerId),
+                static_cast<unsigned>(banned ? 1u : 0u));
+        if (g_hotjoinHostStage != kHjHostIdle && playerName[0] &&
+            g_hotjoinHostGuestName[0] &&
+            _stricmp(playerName, g_hotjoinHostGuestName) == 0) {
+            // Keep the host lobby open with the host alone: remove the guest
+            // row/node now so START works immediately and a new joiner starts
+            // a fresh transfer.
+            HotjoinHostForgetGuestAfterKick(playerId, playerName);
+            KickLog("hotjoin guest removed from the open lobby (%s); lobby kept "
+                    "open for START/new join", ban ? "ban" : "kick");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+extern "C" void __cdecl v2dll_LobbyKickEntryAction(void* lobby, void* node) {
+    HotjoinInGameLobbyKick(lobby, node, false);
+}
+
+extern "C" __declspec(naked) void v2dll_LobbyKickEntryThunk() {
+    __asm {
+        pushfd
+        pushad
+        push dword ptr [esp + 44]
+        push dword ptr [esp + 44]
+        call v2dll_LobbyKickEntryAction
+        add esp, 8
+        popad
+        popfd
+        ret 8
+    }
+}
+
+bool InstallInGameLobbyKickBan(uintptr_t imageBase) {
+    bool ok = true;
+    unsigned char kickExpected[13] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8,
+                                      0x6A, 0xFF, 0x68, 0, 0, 0, 0};
+    const uint32_t pushOperand = static_cast<uint32_t>(imageBase + 0x76F2AF);
+    memcpy(kickExpected + 9, &pushOperand, sizeof(pushOperand));
+    if (!InstallEntryHook(imageBase, 0x296360, kickExpected, sizeof(kickExpected),
+                          reinterpret_cast<void*>(&v2dll_LobbyKickEntryThunk),
+                          reinterpret_cast<unsigned char**>(&g_inGameLobbyKickTrampoline))) {
+        ok = false;
+        if (g_log) KickLog("in-game lobby kick hook rejected at RVA 0x296360");
+    }
+    if (ok && g_log) {
+        KickLog("in-game lobby kick/ban replacement active at RVA 0x296360 "
+                "(kick=disconnect, ban=ban-list+disconnect)");
+    }
+    return ok;
 }
 
 // Replacement for the CLobbyHumanItem secondary-vtable slot (FUN_00693D20).
@@ -9571,11 +13429,70 @@ void __fastcall v2dll_LobbyEntryUpdateHook(void* self) {
         }
     }
     // The native per-row button_kick stays at its vanilla position from
-    // interface/ingamelobby.gui (205,2). It used to be moved onto the player
-    // flag at (23,5), which is why it looked like it was drawn over the flag
-    // instead of beside the row. The in-game per-player buttons are the
-    // separate `v2dll_kick` controls in menubar.gui.
+    // interface/ingamelobby.gui (205,2). Its click callback FUN_00696360 is
+    // replaced by the non-banning Kick hook above. The extra v2dll_ban control
+    // in ingamelobby.gui is wired here on the host for every non-local row.
     if (g_originalLobbyEntryUpdate) g_originalLobbyEntryUpdate(self);
+    if (g_hostOnlyKick && g_gameImageBase) {
+        __try {
+            char* entry = static_cast<char*>(self) - 0x1C;
+            void* wrapper = *reinterpret_cast<void**>(entry + kHotjoinLobbyItemWrapperOffset);
+            void* node = *reinterpret_cast<void**>(entry + kHotjoinLobbyItemNodeOffset);
+            if (wrapper && node && RehostReadableBytes(wrapper, 0x38) &&
+                RehostReadableBytes(static_cast<char*>(node) + kHotjoinPlayerCountryOffset + 4, 4)) {
+                const int sessionMode = *reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva);
+                const uint32_t nodeId = *reinterpret_cast<const uint32_t*>(
+                    static_cast<char*>(node) + kHotjoinPlayerIdOffset);
+                const bool isHost = sessionMode == 1;
+                const bool isLocal = HotjoinIsLocalPlayerNode(node);
+                static const char* const kLobbyControls[2] = {"button_kick", "v2dll_ban"};
+                RowKickTarget* const kTargetArrays[2] = {g_lobbyKickTargets, g_lobbyBanTargets};
+                GuiCallbackDelegate* const kDelegateArrays[2] = {g_lobbyKickDelegates,
+                                                                 g_lobbyBanDelegates};
+                void** const kControlArrays[2] = {g_lobbyKickControls, g_lobbyBanControls};
+                const uint32_t kTargetCounts[2] = {kMaxLobbyKickTargets, kMaxLobbyBanTargets};
+                for (uint32_t action = 0; action < 2; ++action) {
+                    void* control = FindRowControl(wrapper, kLobbyControls[action], nullptr);
+                    if (!control) continue;
+                    SetControlVisible(control, isHost && !isLocal);
+                    if (!isHost || isLocal) continue;
+                    RowKickTarget* targets = kTargetArrays[action];
+                    GuiCallbackDelegate* delegates = kDelegateArrays[action];
+                    void** controls = kControlArrays[action];
+                    RowKickTarget* target = nullptr;
+                    for (uint32_t i = 0; i < kTargetCounts[action]; ++i) {
+                        if (targets[i].gameObject == entry && targets[i].player == node) {
+                            target = &targets[i];
+                            break;
+                        }
+                        if (!target && !targets[i].gameObject) target = &targets[i];
+                    }
+                    if (!target) continue;
+                    const long slot = static_cast<long>(target - &targets[0]);
+                    target->gameObject = entry;
+                    target->player = node;
+                    target->playerId = nodeId;
+                    target->tag = *reinterpret_cast<const uint32_t*>(
+                        static_cast<char*>(node) + kHotjoinPlayerTagOffset);
+                    target->country = *reinterpret_cast<const uint32_t*>(
+                        static_cast<char*>(node) + kHotjoinPlayerCountryOffset);
+                    target->action = action;  // 0 = kick, 1 = ban
+                    GuiCallbackDelegate& delegate = delegates[slot];
+                    delegate.vtable = reinterpret_cast<void*>(
+                        g_gameImageBase + kGuiCallbackVtableRva);
+                    delegate.self = target;
+                    delegate.handler = reinterpret_cast<void*>(
+                        reinterpret_cast<uintptr_t>(action == 0 ? &v2dll_LobbyKickClicked
+                                                               : &v2dll_LobbyBanClicked));
+                    if (!ControlHasListener(control, &delegate)) {
+                        RegisterGuiCallback(control, &delegate);
+                    }
+                    controls[slot] = control;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
 }
 
 bool InstallHostOnlyKick(uintptr_t imageBase) {
@@ -9605,15 +13522,40 @@ bool InstallHostOnlyKick(uintptr_t imageBase) {
 // hides the control; a client that still reaches the handler (stale layout,
 // another UI path, or a modified client) must not disconnect anyone. The native
 // function is __stdcall and returns with RET 8.
+extern "C" void __cdecl v2dll_NativeKickHostAction(void* context, void* playerNode) {
+    (void)context;
+    if (!g_hostOnlyKick || !g_gameImageBase || !playerNode) return;
+    __try {
+        if (*reinterpret_cast<int*>(g_gameImageBase + kMpSessionModeRva) != 1) return;
+        if (!RehostReadableBytes(static_cast<char*>(playerNode) + kHotjoinPlayerCountryOffset + 4,
+                                 4)) {
+            return;
+        }
+        RowKickTarget target = {};
+        target.gameObject = playerNode;
+        target.player = playerNode;
+        target.playerId = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(playerNode) + kHotjoinPlayerIdOffset);
+        target.tag = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(playerNode) + kHotjoinPlayerTagOffset);
+        target.country = *reinterpret_cast<const uint32_t*>(
+            static_cast<char*>(playerNode) + kHotjoinPlayerCountryOffset);
+        target.action = 0;  // lobby button_kick = kick without ban
+        SendRowKickEvent(&target);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 extern "C" __declspec(naked) void v2dll_NativeKickHostGuard() {
     __asm {
-        mov eax, dword ptr [g_gameImageBase]
-        test eax, eax
-        jz block_kick
-        cmp dword ptr [eax + 0E589ACh], 1
-        jne block_kick
-        jmp dword ptr [g_nativeKickTrampoline]
-    block_kick:
+        pushfd
+        pushad
+        push dword ptr [esp + 44]
+        push dword ptr [esp + 44]
+        call v2dll_NativeKickHostAction
+        add esp, 8
+        popad
+        popfd
         ret 8
     }
 }
@@ -11046,6 +14988,13 @@ static V2PhysfsFileLengthFn g_physfsFileLengthOrig = nullptr;
 static V2PhysfsFlushFn g_physfsFlushOrig = nullptr;
 static V2PhysfsSetBufferFn g_physfsSetBufferOrig = nullptr;
 static V2PhysfsWrite64Fn g_physfsWriteOrig = nullptr;
+// PHYSFS_eof is called directly by native code (the savegame/file checksum
+// wrapper FUN_009939A0 and the savegame/lobby checksum path call it on the
+// handle returned by PHYSFS_openRead). With the fast VFS that handle is a
+// V2VfsHandle, so the native PHYSFS_eof would read it as a PHYSFS_file and
+// crash (AV at the bogus ops pointer 0x56324648 = 'V2FH'). Hook it like the
+// other PHYSFS entries and answer for our handles.
+static V2PhysfsEofFn g_physfsEofOrig = nullptr;
 static std::vector<std::string> g_vfsRoots;
 static volatile LONG g_vfsRootsState = 0;  // 0=uninit, 1=initializing, 2=done
 static volatile LONG g_vfsFastUsable = 0;
@@ -11579,9 +15528,18 @@ static int64_t __cdecl V2FastPhysfsWrite(void* handle, const void* buffer,
     return -1;  // our handles are read-only, like native read handles
 }
 
+static int __cdecl V2FastPhysfsEof(void* handle) {
+    if (!V2VfsIsOurs(handle)) {
+        return g_physfsEofOrig ? g_physfsEofOrig(handle) : 0;
+    }
+    const V2VfsHandle* vf = static_cast<const V2VfsHandle*>(handle);
+    return vf->pos >= vf->size ? 1 : 0;
+}
+
 static bool InstallFastFileIo(uintptr_t imageBase) {
     if (g_physfsOpenReadOrig) return true;
     static const unsigned char readPrologue[7] = {0x55, 0x8B, 0xEC, 0x57, 0x8B, 0x7D, 0x08};
+    static const unsigned char eofPrologue[6] = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08};
     static const unsigned char closePrologue[8] = {0x55, 0x8B, 0xEC, 0xA1, 0xA0, 0x0A, 0xF2, 0x00};
     static const unsigned char seekPrologue[8] = {0x55, 0x8B, 0xEC, 0x53, 0x56, 0x8B, 0x75, 0x08};
     static const unsigned char lenPrologue[6] = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08};
@@ -11641,6 +15599,9 @@ static bool InstallFastFileIo(uintptr_t imageBase) {
     if (!install(imageBase, 0x7222F0u, writePrologue, sizeof(writePrologue),
                  reinterpret_cast<void*>(&V2FastPhysfsWrite),
                  reinterpret_cast<void**>(&g_physfsWriteOrig))) return false;
+    if (!install(imageBase, 0x720740u, eofPrologue, sizeof(eofPrologue),
+                 reinterpret_cast<void*>(&V2FastPhysfsEof),
+                 reinterpret_cast<void**>(&g_physfsEofOrig))) return false;
     static const unsigned char getRealDirPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C};
     static const unsigned char isDirPrologue[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};
     if (!install(imageBase, 0x721460u, getRealDirPrologue, sizeof(getRealDirPrologue),
@@ -11982,7 +15943,7 @@ int32_t LocalPlayerId() {
     }
     // Fallback: FUN_0068B610 returns the local player node (or list+0x28 when
     // the local player is not in the list).
-    using GetLocalPlayerFn = void* (__cdecl*)(void* list);
+    using GetLocalPlayerFn = void* (__stdcall*)(void* list);  // FUN_0068B610 ends with ret 4
     const GetLocalPlayerFn getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
         g_gameImageBase + kGetLocalPlayerRva);
     if (!getLocalPlayer) return -1;
@@ -12216,10 +16177,9 @@ void HidePlayerLostWindow(void* window) {
     }
 }
 
-// Build a fresh player-lost dialog through the native slot 0x108 (which also
-// runs the Rehost hook when auto_rehost is on). A previous dialog is hidden
-// first: the native builder always allocates a new object, so reusing it would
-// keep the names of earlier kicks in the list.
+// Build a fresh player-lost dialog through the native slot 0x108. A previous
+// dialog is hidden first: the native builder always allocates a new object, so
+// reusing it would keep the names of earlier kicks in the list.
 void* RebuildPlayerLostWindow(void* idler) {
     if (!idler || !g_gameImageBase) return nullptr;
     void** vtable = *reinterpret_cast<void***>(idler);
@@ -12600,85 +16560,349 @@ void SendRowKickEvent(RowKickTarget* target) {
             static_cast<unsigned>(target->tag),
             static_cast<unsigned>(target->country));
 
-    // Step 1: queue the connection for closing. The vanilla kick does this
-    // *before* the session removal (FUN_007746F0 at 0x77472E -> 0x77474C); the
-    // queue is what makes the network layer actually tear the socket down. It
-    // runs before the lost-queue mark so the player-id -> connection-id lookup
-    // still sees an untouched connection node.
-    using RemovePlayerFn = void (__thiscall*)(void* session, uint32_t playerId);
-    const RemovePlayerFn removePlayer = reinterpret_cast<RemovePlayerFn>(
-        sessionVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
-    KickLog("network object=0x%08X vtable=0x%08X; session=0x%08X vtable=0x%08X; "
-            "send=0x%08X remove=0x%08X connection-id=0x%08X",
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(networkObject)),
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(
-                *reinterpret_cast<void**>(networkObject))),
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(session)),
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(sessionVtable)),
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(send)),
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(removePlayer)),
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(
-                sessionVtable[kSessionConnectionIdSlot / sizeof(void*)])));
+    // net vtable+0x40 (FUN_00A613A0): sends the disconnect notification to the
+    // player, marks the connection lost and queues the native player-lost
+    // dialog on the host. Ban only adds the player to the session ban list
+    // (FUN_009B1100) before the same disconnect; Kick must NOT call it.
+    using RemovePlayerFn = void (__thiscall*)(void* net, uint32_t playerId);
+    void** netVtable = *reinterpret_cast<void***>(networkObject);
+    RemovePlayerFn removePlayer = nullptr;
+    if (netVtable && LooksLikeGamePointer(netVtable)) {
+        removePlayer = reinterpret_cast<RemovePlayerFn>(
+            netVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
+    }
+    if (!removePlayer || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removePlayer))) {
+        removePlayer = reinterpret_cast<RemovePlayerFn>(
+            sessionVtable[kSessionRemovePlayerSlot / sizeof(void*)]);
+    }
     const bool canRemove =
         removePlayer && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(removePlayer));
-    const bool marked = canRemove && KickMarkPlayerForRemoval(networkObject, target->playerId);
+    const bool ban = target->action == 1;
+    bool banned = false;
+    if (ban) {
+        banned = KickMarkPlayerForRemoval(networkObject, target->playerId);
+    }
     const int connectionId = SessionConnectionIdForPlayer(session, target->playerId);
-    KickLog("removing player id %u (tag 0x%X, country %u, "
-            "connection queued=%u, connection id=%d, net=0x%08X session=0x%08X "
-            "slot=0x%08X)",
+    KickLog("action=%s player id %u (tag 0x%X, country %u, banned-list=%u, "
+            "connection id=%d, net=0x%08X session=0x%08X slot=0x%08X)",
+            ban ? "BAN" : "KICK",
             static_cast<unsigned>(target->playerId),
             static_cast<unsigned>(target->tag),
             static_cast<unsigned>(target->country),
-            static_cast<unsigned>(marked ? 1u : 0u),
+            static_cast<unsigned>(banned ? 1u : 0u),
             connectionId,
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(networkObject)),
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(session)),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(networkObject)),
             static_cast<unsigned>(reinterpret_cast<uintptr_t>(removePlayer)));
-
-    // Step 2: queue the player in the native lost list (FUN_009B0F50). This is
-    // the same handler the engine runs when a client resigns or disconnects, and
-    // it is what the host's player-lost dialog consumes.
-    void* idler = KickIdlerObject();
-    const bool queued = KickQueueLostPlayer(networkObject, target->playerId);
-    const bool inQueue = PlayerIdInLostQueue(networkObject, target->playerId);
-    KickLog("lost queue: queued=%u in-queue=%u idler=0x%08X",
-            static_cast<unsigned>(queued ? 1u : 0u),
-            static_cast<unsigned>(inQueue ? 1u : 0u),
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(idler)));
-
-    // Step 3: build and show the player-lost dialog *before* the removal, so the
-    // native mode-5 handler can still resolve the player in the session list.
-    // It sends the CAddPlayer that drops the player from every client's lists
-    // and fills the {tag,country} list used by the native CONT_AI button.
-    bool dialogShown = false;
-    if (idler && inQueue) {
-        dialogShown = KickShowPlayerLostDialog(idler, target->playerId);
-    }
-    KickLog("player-lost dialog shown=%u for '%s' (id %u, tag 0x%X, country %u)",
-            static_cast<unsigned>(dialogShown ? 1u : 0u),
-            playerName[0] ? playerName : "?",
-            static_cast<unsigned>(target->playerId),
-            static_cast<unsigned>(target->tag),
-            static_cast<unsigned>(target->country));
-
-    // Step 4: remove the player from the session. This makes the kicked client
-    // return to the frontend, exactly like pressing Resign. The country is *not*
-    // handed to the AI here: the host decides with the native CONT_AI button.
     if (canRemove) {
-        removePlayer(session, target->playerId);
-        KickLog("after removal, player id %u still listed=%u",
+        removePlayer(networkObject, target->playerId);
+        KickLog("after %s, player id %u still listed=%u",
+                ban ? "ban" : "kick",
                 static_cast<unsigned>(target->playerId),
                 static_cast<unsigned>(PlayerIdStillInSession(target->playerId) ? 1u : 0u));
     } else {
-        KickLog("no session remove slot; the client may stay connected");
+        KickLog("no disconnect slot; the client may stay connected");
     }
-    KickLog("kick done: '%s' (id %u, tag 0x%X, country %u); lost dialog=%u, "
-            "connection closed; AI left to the host (CONT_AI)",
+    KickLog("%s done: '%s' (id %u, tag 0x%X, country %u, banned=%u)",
+            ban ? "ban" : "kick",
             playerName[0] ? playerName : "?",
             static_cast<unsigned>(target->playerId),
             static_cast<unsigned>(target->tag),
             static_cast<unsigned>(target->country),
-            static_cast<unsigned>(dialogShown ? 1u : 0u));
+            static_cast<unsigned>(banned ? 1u : 0u));
+    // If the hotjoin guest was kicked while still joining (its row was grey and
+    // it had not arrived yet), cancel the waiting flow so the host can resume
+    // the game immediately. Once the guest arrived, keep the lobby so the host
+    // can press START (the START gate allows it even if the guest is gone).
+    // Remove the kicked/banned player row and node even outside the hotjoin
+    // flow so the room list really loses the player instead of greying it.
+    void* activeLobby = nullptr;
+    void* appObj = RehostAppObject();
+    if (appObj && RehostReadableBytes(static_cast<char*>(appObj) + kAppIdlerOffset + 4, 4)) {
+        void* activeGame = *reinterpret_cast<void**>(static_cast<char*>(appObj) +
+                                                      kAppIdlerOffset);
+        if (activeGame) activeLobby = HotjoinLobbyFromGame(activeGame);
+    }
+    if (activeLobby) HotjoinLobbyRemovePlayerRow(activeLobby, target->playerId, playerName);
+    HotjoinUnlinkHostPlayerNode(target->playerId, playerName);
+    if (g_hotjoinHostStage != kHjHostIdle && playerName[0] && g_hotjoinHostGuestName[0] &&
+        _stricmp(playerName, g_hotjoinHostGuestName) == 0) {
+        HotjoinHostForgetGuestAfterKick(target->playerId, playerName);
+        KickLog("hotjoin guest removed from the open lobby (%s)",
+                ban ? "Tab ban" : "Tab kick");
+    }
+}
+
+void __fastcall v2dll_LobbyBanClicked(void* self, void* unusedEdx) {
+    (void)unusedEdx;
+    if (!self || !g_gameImageBase) return;
+    __try {
+        RowKickTarget* target = static_cast<RowKickTarget*>(self);
+        void* lobby = nullptr;
+        void* app = RehostAppObject();
+        if (app && RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+            void* game = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+            if (game) lobby = HotjoinLobbyFromGame(game);
+        }
+        if (lobby && target->player) {
+            HotjoinInGameLobbyKick(lobby, target->player, true);
+            return;
+        }
+        SendRowKickEvent(target);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall v2dll_LobbyKickClicked(void* self, void* unusedEdx) {
+    (void)unusedEdx;
+    if (!self || !g_gameImageBase) return;
+    __try {
+        RowKickTarget* target = static_cast<RowKickTarget*>(self);
+        void* lobby = nullptr;
+        void* app = RehostAppObject();
+        if (app && RehostReadableBytes(static_cast<char*>(app) + kAppIdlerOffset + 4, 4)) {
+            void* game = *reinterpret_cast<void**>(static_cast<char*>(app) + kAppIdlerOffset);
+            if (game) lobby = HotjoinLobbyFromGame(game);
+        }
+        if (lobby && target->player) {
+            HotjoinInGameLobbyKick(lobby, target->player, false);
+            return;
+        }
+        SendRowKickEvent(target);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+struct HotjoinOwnWindowSearch {
+    DWORD pid;
+    HWND best;
+    LONG bestArea;
+};
+BOOL CALLBACK HotjoinOwnWindowProc(HWND hwnd, LPARAM param) {
+    HotjoinOwnWindowSearch* search = reinterpret_cast<HotjoinOwnWindowSearch*>(param);
+    if (!search || !IsWindowVisible(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != search->pid) return TRUE;
+    RECT rc = {};
+    if (!GetClientRect(hwnd, &rc)) return TRUE;
+    const LONG area = (rc.right - rc.left) * (rc.bottom - rc.top);
+    if (area > search->bestArea) {
+        search->best = hwnd;
+        search->bestArea = area;
+    }
+    return TRUE;
+}
+HWND HotjoinOwnGameWindow() {
+    HotjoinOwnWindowSearch search = {GetCurrentProcessId(), nullptr, 0};
+    EnumWindows(&HotjoinOwnWindowProc, reinterpret_cast<LPARAM>(&search));
+    return search.best;
+}
+
+// Wires/hides the per-row Kick (button_kick) and Ban (v2dll_ban) buttons of
+// every visible in-game lobby row on host and client. The rows built by the
+// hotjoin flow are created through the item constructor only (without the
+// native row event glue), so their buttons need our GUI callbacks explicitly;
+// this scan also keeps the client rows and the host's own row free of stale
+// default-visible template buttons.
+void HotjoinWireLobbyRows(void* game) {
+    if (!g_hotjoin || !g_hostOnlyKick || !g_gameImageBase || !game) return;
+    int sessionMode = 0;
+    __try {
+        sessionMode = *reinterpret_cast<const int*>(g_gameImageBase + kMpSessionModeRva);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (sessionMode != 1 && sessionMode != 2) return;
+    void* lobby = HotjoinLobbyFromGame(game);
+    if (!lobby) return;
+    void* listbox = HotjoinLobbyListbox(lobby);
+    if (!listbox || !RehostReadableBytes(listbox, 4)) return;
+    void** listVtable = *reinterpret_cast<void***>(listbox);
+    if (!listVtable || !LooksLikeGamePointer(listVtable)) return;
+    using HeadFn = void** (__thiscall*)(void*);
+    const HeadFn headFn = reinterpret_cast<HeadFn>(listVtable[0x2c / sizeof(void*)]);
+    if (!headFn || !LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(headFn))) return;
+    const bool isHost = sessionMode == 1;
+    static DWORD lastWiredLogTick = 0;
+    int rows = 0;
+    int wiredKick = 0;
+    int wiredBan = 0;
+    __try {
+        // Clear target slots whose row item has been destroyed.
+        for (uint32_t i = 0; i < kMaxLobbyKickTargets; ++i) {
+            void* entry = g_lobbyKickTargets[i].gameObject;
+            bool valid = false;
+            if (entry && RehostReadableBytes(entry, 4)) {
+                valid = reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(entry)) ==
+                        g_gameImageBase + kHotjoinLobbyItemVtableRva;
+            }
+            if (!valid) {
+                g_lobbyKickTargets[i].gameObject = nullptr;
+                g_lobbyKickTargets[i].player = nullptr;
+                g_lobbyKickControls[i] = nullptr;
+            }
+        }
+        for (uint32_t i = 0; i < kMaxLobbyBanTargets; ++i) {
+            void* entry = g_lobbyBanTargets[i].gameObject;
+            bool valid = false;
+            if (entry && RehostReadableBytes(entry, 4)) {
+                valid = reinterpret_cast<uintptr_t>(*reinterpret_cast<void***>(entry)) ==
+                        g_gameImageBase + kHotjoinLobbyItemVtableRva;
+            }
+            if (!valid) {
+                g_lobbyBanTargets[i].gameObject = nullptr;
+                g_lobbyBanTargets[i].player = nullptr;
+                g_lobbyBanControls[i] = nullptr;
+            }
+        }
+        // Direct left-click detection for the row Kick/Ban icons while the
+        // hotjoin lobby is open on the host. The lobby list rows are custom
+        // items whose buttons do not always receive the engine mouse event, so
+        // poll the click and map it to the very same button rectangles.
+        static bool s_prevLButtonDown = false;
+        static DWORD s_lastClickTick = 0;
+        bool rowClick = false;
+        POINT rowClickPoint = {};
+        int rowLeft = 0;
+        int rowTop0 = 0;
+        if (isHost && g_hotjoinHostStage != kHjHostIdle) {
+            const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (down && !s_prevLButtonDown) {
+                const DWORD nowTick = GetTickCount();
+                if ((nowTick - s_lastClickTick) > 250) {
+                    POINT cursor = {};
+                    if (GetCursorPos(&cursor)) {
+                        HWND under = WindowFromPoint(cursor);
+                        DWORD underPid = 0;
+                        if (under) GetWindowThreadProcessId(under, &underPid);
+                        HWND ownWindow = underPid == GetCurrentProcessId()
+                            ? HotjoinOwnGameWindow() : nullptr;
+                        if (ownWindow) {
+                            RECT clientRect = {};
+                            if (GetClientRect(ownWindow, &clientRect)) {
+                                const int cw = clientRect.right - clientRect.left;
+                                const int ch = clientRect.bottom - clientRect.top;
+                                POINT clientPt = cursor;
+                                ScreenToClient(ownWindow, &clientPt);
+                                if (cw > 0 && ch > 0) {
+                                    // Lobby window is centered: position -276,-158;
+                                    // listbox at +10,+33; first row starts ~+35.
+                                    rowLeft = cw / 2 - 276 + 11;
+                                    rowTop0 = ch / 2 - 158 + 35;
+                                    rowClickPoint = clientPt;
+                                    rowClick = true;
+                                    s_lastClickTick = nowTick;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            s_prevLButtonDown = down;
+        } else {
+            s_prevLButtonDown = false;
+        }
+        void** head = headFn(listbox);
+        if (!head || !RehostReadableBytes(head, 4)) return;
+        char* node = reinterpret_cast<char*>(*head);
+        static const char* const kControls[2] = {"button_kick", "v2dll_ban"};
+        RowKickTarget* const kTargets[2] = {g_lobbyKickTargets, g_lobbyBanTargets};
+        GuiCallbackDelegate* const kDelegates[2] = {g_lobbyKickDelegates,
+                                                    g_lobbyBanDelegates};
+        void** const kControlsStore[2] = {g_lobbyKickControls, g_lobbyBanControls};
+        const uint32_t kCounts[2] = {kMaxLobbyKickTargets, kMaxLobbyBanTargets};
+        int rowIndex = 0;
+        for (int guard = 0; node && guard < 64; ++guard) {
+            if (!RehostReadableBytes(node, 12)) break;
+            char* item = *reinterpret_cast<char**>(node);
+            char* next = *reinterpret_cast<char**>(node + 8);
+            if (item && RehostReadableBytes(item + kHotjoinLobbyItemWrapperOffset + 8, 8)) {
+                void* wrapper = *reinterpret_cast<void**>(item +
+                                                          kHotjoinLobbyItemWrapperOffset);
+                void* playerNode = *reinterpret_cast<void**>(item +
+                                                             kHotjoinLobbyItemNodeOffset);
+                if (wrapper && RehostReadableBytes(wrapper, 0x38)) {
+                    ++rows;
+                    if (rowClick) {
+                        const int rowTop = rowTop0 + rowIndex * 32;
+                        const int rx = rowClickPoint.x - rowLeft;
+                        const int ry = rowClickPoint.y - rowTop;
+                        if (ry >= 0 && ry < 26 && rx >= 203 && rx < 245 &&
+                            playerNode &&
+                            RehostReadableBytes(static_cast<char*>(playerNode) +
+                                                    kHotjoinPlayerCountryOffset + 4, 4) &&
+                            !HotjoinIsLocalPlayerNode(playerNode)) {
+                            const bool ban = rx >= 224;
+                            HotjoinInGameLobbyKick(lobby, playerNode, ban);
+                        }
+                    }
+                    ++rowIndex;
+                    const bool nodeValid =
+                        playerNode && RehostReadableBytes(static_cast<char*>(playerNode) +
+                                                              kHotjoinPlayerCountryOffset + 4, 4);
+                    const bool isLocal = !nodeValid || HotjoinIsLocalPlayerNode(playerNode);
+                    const bool visible = isHost && !isLocal;
+                    for (uint32_t action = 0; action < 2; ++action) {
+                        void* control = FindRowControl(wrapper, kControls[action], nullptr);
+                        if (!control) continue;
+                        SetControlVisible(control, visible);
+                        if (!visible) continue;
+                        RowKickTarget* targets = kTargets[action];
+                        RowKickTarget* target = nullptr;
+                        for (uint32_t i = 0; i < kCounts[action]; ++i) {
+                            if (targets[i].gameObject == item &&
+                                targets[i].player == playerNode) {
+                                target = &targets[i];
+                                break;
+                            }
+                            if (!target && !targets[i].gameObject) target = &targets[i];
+                        }
+                        if (!target) continue;
+                        const long slot = static_cast<long>(target - &targets[0]);
+                        target->gameObject = item;
+                        target->player = playerNode;
+                        target->playerId = *reinterpret_cast<const uint32_t*>(
+                            static_cast<char*>(playerNode) + kHotjoinPlayerIdOffset);
+                        target->tag = *reinterpret_cast<const uint32_t*>(
+                            static_cast<char*>(playerNode) + kHotjoinPlayerTagOffset);
+                        target->country = *reinterpret_cast<const uint32_t*>(
+                            static_cast<char*>(playerNode) + kHotjoinPlayerCountryOffset);
+                        target->action = action;
+                        GuiCallbackDelegate& delegate = kDelegates[action][slot];
+                        delegate.vtable = reinterpret_cast<void*>(
+                            g_gameImageBase + kGuiCallbackVtableRva);
+                        delegate.self = target;
+                        delegate.handler = reinterpret_cast<void*>(
+                            reinterpret_cast<uintptr_t>(action == 0 ? &v2dll_LobbyKickClicked
+                                                                   : &v2dll_LobbyBanClicked));
+                        if (!ControlHasListener(control, &delegate)) {
+                            RegisterGuiCallback(control, &delegate);
+                        }
+                        kControlsStore[action][slot] = control;
+                        if (action == 0) ++wiredKick; else ++wiredBan;
+                    }
+                }
+            }
+            node = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if ((wiredKick > 0 || wiredBan > 0 || rows > 0) && g_log) {
+        const DWORD now = GetTickCount();
+        static int lastLoggedRows = -1, lastLoggedKick = -1, lastLoggedBan = -1;
+        if (rows != lastLoggedRows || wiredKick != lastLoggedKick ||
+            wiredBan != lastLoggedBan) {
+            if (now - lastWiredLogTick > 500) {
+                lastWiredLogTick = now;
+                lastLoggedRows = rows;
+                lastLoggedKick = wiredKick;
+                lastLoggedBan = wiredBan;
+                KickLog("lobby rows wired: rows=%d kick=%d ban=%d (host=%d)",
+                        rows, wiredKick, wiredBan, isHost ? 1 : 0);
+            }
+        }
+    }
 }
 
 // GUI callback: the delegate is {vtable 0x00E0A560, self = RowKickTarget*,
@@ -12710,9 +16934,37 @@ void __fastcall v2dll_RowKickClicked(void* self, void* unusedEdx) {
     }
 }
 
-// Called after FUN_0064F850 rebuilt the player rows. Walks the rows and the
-// session players in parallel and registers one `v2dll_kick` delegate per row.
-// The button is shown only on the host and never on the host's own row.
+// Reads the player name displayed by a Tab/chat player row using its `name`
+// (button) or `name_label` control.
+bool ReadRowPlayerName(void* rowWindow, char* out, size_t outSize) {
+    if (!rowWindow || !out || outSize == 0) return false;
+    out[0] = '\0';
+    static const char* const kNameControls[2] = {"name", "name_label"};
+    for (int i = 0; i < 2; ++i) {
+        uint32_t slot = 0;
+        void* control = FindRowControl(rowWindow, kNameControls[i], &slot);
+        if (!control || !LooksLikeGuiControl(control)) continue;
+        if (ReadControlText(control, out, outSize) && out[0]) return true;
+    }
+    return false;
+}
+
+void* FindSessionPlayerByName(void* playerList, const char* name) {
+    if (!playerList || !name || !name[0]) return nullptr;
+    void* node = *reinterpret_cast<void**>(static_cast<char*>(playerList) + kPlayerListOffset);
+    for (int guard = 0; node && guard < 64; ++guard) {
+        if (!RehostReadableBytes(node, kPlayerCountryOffset + 4)) return nullptr;
+        const char* nodeName = RehostLegacyStringText(
+            reinterpret_cast<const LegacyEngineString*>(node));
+        if (nodeName && strcmp(nodeName, name) == 0) return node;
+        node = *reinterpret_cast<void**>(static_cast<char*>(node) + kPlayerNextOffset);
+    }
+    return nullptr;
+}
+
+// Called after FUN_0064F850 rebuilt the player rows. Maps each row to its
+// player by the displayed name and registers the kick/ban delegates. Both
+// buttons are shown only on the host and never on the host's own row.
 void RegisterRowKickButtonsUnsafe(void* gameObject) {
     g_rowKickCount = 0;
     void* playerList = *reinterpret_cast<void**>(g_gameImageBase + kPlayerListGlobalRva);
@@ -12726,7 +16978,7 @@ void RegisterRowKickButtonsUnsafe(void* gameObject) {
     const int32_t localId = LocalPlayerId();
     void* localNode = nullptr;
     {
-        using GetLocalPlayerFn = void* (__cdecl*)(void* list);
+        using GetLocalPlayerFn = void* (__stdcall*)(void* list);  // FUN_0068B610 ends with ret 4
         const GetLocalPlayerFn getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
             g_gameImageBase + kGetLocalPlayerRva);
         if (getLocalPlayer && LooksLikeCodeAddress(reinterpret_cast<uintptr_t>(getLocalPlayer))) {
@@ -12745,30 +16997,47 @@ void RegisterRowKickButtonsUnsafe(void* gameObject) {
     // the log for the first few rebuilds only so the file stays readable.
     const bool logMapping = InterlockedIncrement(&g_rowKickMappingLogs) <= 12;
     uint32_t index = 0;
-    while (row && player && index < kMaxRowKickTargets) {
-        if (!RehostReadableBytes(row, 0x10) ||
-            !RehostReadableBytes(player, kPlayerCountryOffset + 4)) {
-            break;
-        }
+    void* sequentialPlayer = player;
+    while (row && index < kMaxRowKickTargets) {
+        if (!RehostReadableBytes(row, 0x10)) break;
         void* rowWindow = *reinterpret_cast<void**>(row);
-        // The button is a guiButtonType, so it is fetched with the button
-        // getter (+0x38). +0x48 only finds checkboxes; +0x34 is create-or-find
-        // and faults while the row is still being built.
-        uint32_t buttonSlot = 0;
-        void* button = (rowWindow && RehostReadableBytes(rowWindow, 0x38))
-            ? FindRowControl(rowWindow, "v2dll_kick", &buttonSlot)
-            : nullptr;
+        char rowName[64] = {};
+        void* matched = nullptr;
+        if (ReadRowPlayerName(rowWindow, rowName, sizeof(rowName))) {
+            matched = FindSessionPlayerByName(playerList, rowName);
+        }
+        if (!matched) {
+            matched = sequentialPlayer;
+            if (sequentialPlayer) {
+                sequentialPlayer = *reinterpret_cast<void**>(
+                    static_cast<char*>(sequentialPlayer) + kPlayerNextOffset);
+            }
+        }
+        if (!matched || !RehostReadableBytes(matched, kPlayerCountryOffset + 4)) {
+            row = *reinterpret_cast<void**>(
+                static_cast<char*>(row) + kTabEntryListNextOffset);
+            continue;
+        }
+        player = matched;
+        // Both controls are guiButtonType, fetched with the button getter (+0x38).
         const uint32_t playerId = *reinterpret_cast<uint32_t*>(
             static_cast<char*>(player) + kPlayerIdOffset);
         const bool isLocal =
             (localNode != nullptr && player == localNode) ||
             (localId >= 0 && static_cast<int32_t>(playerId) == localId);
-        if (button) {
-            // Flag only: the row list is being walked inside the engine's own
-            // rebuild, so the Show/Hide virtuals (which notify the parent
-            // window) must not run here.
-            SetControlVisibleInternal(button, isHost && !isLocal, false);
-            if (isHost && !isLocal) {
+        static const char* const kRowActionControls[2] = {"v2dll_kick", "v2dll_ban"};
+        bool anyControl = false;
+        for (uint32_t action = 0; action < 2; ++action) {
+            uint32_t buttonSlot = 0;
+            void* button = (rowWindow && RehostReadableBytes(rowWindow, 0x38))
+                ? FindRowControl(rowWindow, kRowActionControls[action], &buttonSlot)
+                : nullptr;
+            if (!button) continue;
+            anyControl = true;
+            // Show()/Hide() notifications keep the client rows and the local
+            // host row free of stale template buttons.
+            SetControlVisible(button, isHost && !isLocal);
+            if (isHost && !isLocal && index < kMaxRowKickTargets) {
                 RowKickTarget& target = g_rowKickTargets[index];
                 target.gameObject = gameObject;
                 target.player = player;
@@ -12777,6 +17046,7 @@ void RegisterRowKickButtonsUnsafe(void* gameObject) {
                     static_cast<char*>(player) + kPlayerTagOffset);
                 target.country = *reinterpret_cast<uint32_t*>(
                     static_cast<char*>(player) + kPlayerCountryOffset);
+                target.action = action;
                 g_rowKickDelegates[index].vtable =
                     reinterpret_cast<void*>(g_gameImageBase + kGuiCallbackVtableRva);
                 g_rowKickDelegates[index].self = &g_rowKickTargets[index];
@@ -12788,41 +17058,33 @@ void RegisterRowKickButtonsUnsafe(void* gameObject) {
                 g_rowKickControls[index] = button;
                 if (logMapping) {
                     KickLog("row slot %u -> row=0x%08X player=0x%08X id=%u tag=0x%X "
-                            "country=%u button=0x%08X (getter +0x%02X)",
+                            "country=%u control=%s button=0x%08X (getter +0x%02X)",
                             static_cast<unsigned>(index),
                             static_cast<unsigned>(reinterpret_cast<uintptr_t>(row)),
                             static_cast<unsigned>(reinterpret_cast<uintptr_t>(player)),
                             static_cast<unsigned>(playerId),
                             static_cast<unsigned>(target.tag),
                             static_cast<unsigned>(target.country),
+                            kRowActionControls[action],
                             static_cast<unsigned>(reinterpret_cast<uintptr_t>(button)),
                             static_cast<unsigned>(buttonSlot));
                 }
                 ++index;
             } else if (isLocal) {
                 if (InterlockedIncrement(&g_rowKickLocalSkippedLogged) == 1) {
-                    KickLog("the local player row has no kick button");
+                    KickLog("the local player row has no kick/ban buttons");
                 }
             }
-        } else if (logMapping) {
-            // The row exists but has no kick control. Probe one control of each
-            // type through its own getter, so the log tells apart "the loaded
-            // menubar.gui is not ours" from "the name lookup is wrong":
-            // +0x48 checkbox, +0x44 icon, +0x3c text, +0x38 button.
+        }
+        if (!anyControl && logMapping) {
             auto present = [rowWindow](uint32_t slot, const char* probeName) -> unsigned {
                 if (!rowWindow) return 0;
                 void* control = FindNamedControl(rowWindow, slot, probeName);
                 return (control && LooksLikeGuiControl(control)) ? 1u : 0u;
             };
-            const uintptr_t vtableValue = rowWindow
-                ? reinterpret_cast<uintptr_t>(*reinterpret_cast<void**>(rowWindow))
-                : 0;
-            KickLog("row 0x%08X vt=0x%08X (rva=0x%06X) has no v2dll_kick control "
-                    "(player=0x%08X id=%u; shield=%u minishield=%u name=%u "
-                    "name_label=%u)",
+            KickLog("row 0x%08X (player=0x%08X id=%u) has no v2dll_kick/v2dll_ban "
+                    "controls (shield=%u minishield=%u name=%u name_label=%u)",
                     static_cast<unsigned>(reinterpret_cast<uintptr_t>(row)),
-                    static_cast<unsigned>(vtableValue),
-                    static_cast<unsigned>(vtableValue - g_gameImageBase),
                     static_cast<unsigned>(reinterpret_cast<uintptr_t>(player)),
                     static_cast<unsigned>(playerId),
                     present(0x48, "shield"), present(0x44, "minishield_strikeout"),
@@ -12830,14 +17092,6 @@ void RegisterRowKickButtonsUnsafe(void* gameObject) {
         }
         row = *reinterpret_cast<void**>(
             static_cast<char*>(row) + kTabEntryListNextOffset);
-        player = *reinterpret_cast<void**>(
-            static_cast<char*>(player) + kPlayerNextOffset);
-    }
-    if ((row || player) && logMapping) {
-        KickLog("row/player lists ended unevenly (row=0x%08X player=0x%08X slots=%u)",
-                static_cast<unsigned>(reinterpret_cast<uintptr_t>(row)),
-                static_cast<unsigned>(reinterpret_cast<uintptr_t>(player)),
-                static_cast<unsigned>(index));
     }
     g_rowKickCount = index;
     if (index > 0) {
@@ -13185,6 +17439,9 @@ static bool InstallDailyHotspotHooks(
         } else {
             logFunction("host_only_kick: native kick click-time guard rejected; visibility-only protection retained");
         }
+        if (InstallInGameLobbyKickBan(imageBase)) {
+            installed = true;
+        }
     }
     if (g_stableChecksum) {
         g_stableChecksumActive = InstallStableLobbyChecksum(imageBase);
@@ -13199,27 +17456,10 @@ static bool InstallDailyHotspotHooks(
                         kLobbyChecksumTimeCallRva, kLobbyChecksumStringRva);
         }
     }
-    if (g_autoRehost || g_cleanStateOnMenu || g_lanScan) {
-        if (InstallAutoRehost(imageBase)) {
-            installed = true;
-            if (g_autoRehost) {
-                logFunction("auto_rehost active at player-lost vtable slot RVA 0x%06X; the player-lost dialog gets a Rehost button that saves '%s', returns everyone to the multiplayer frontend and rehosts automatically (host_lobby_wait_ms=%lu client_join_delay_ms=%lu timeout=%lu)",
-                            kPlayerLostWindowSlotRva, g_rehostSavePath,
-                            static_cast<unsigned long>(g_rehostHostLobbyWaitMs),
-                            static_cast<unsigned long>(g_rehostClientJoinDelayMs),
-                            static_cast<unsigned long>(g_rehostTimeoutMs));
-                WriteSkipLogLine("--- auto_rehost enabled; the player-lost dialog shows a Rehost button that saves and rehosts automatically for host and clients ---\r\n");
-            }
-            if (g_cleanStateOnMenu) {
-                logFunction("clean_state_on_menu active: when a game returns to a menu the plugin rebuilds the world with the engine's own reset (RVA 0x%06X) and releases the event manager (RVA 0x%06X/0x%06X), so the finished game does not stay in memory",
-                            kWorldResetRva, kEventManagerDtorRva, kGameFreeRva);
-                WriteSkipLogLine("--- clean_state_on_menu enabled; returning to a menu frees the world and the event manager of the finished game ---\r\n");
-            }
-        } else {
-            logFunction("auto_rehost rejected by vtable check; native player-lost window retained");
-        }
-    }
     if (g_lanScan) {
+        if (InstallMpFrontendHooks(imageBase)) {
+            installed = true;
+        }
         if (InstallLanScan(imageBase)) {
             installed = true;
             logFunction("lan_scan active: UDP discovery on port %u every %u ms; hosts in "
@@ -13231,6 +17471,20 @@ static bool InstallDailyHotspotHooks(
                              "discovered over UDP and listed as 'My game player checksum' ---\r\n");
         } else {
             logFunction("lan_scan rejected by guarded CALL/branch check; native Scan retained");
+        }
+    }
+    if (g_hotjoin) {
+        if (InstallHotjoin(imageBase)) {
+            installed = true;
+            logFunction("hotjoin active: late join of running LAN/MP games on TCP port %u; "
+                        "the joiner chooses its country in the lobby; host beacon in game=%u",
+                        static_cast<unsigned>(g_hotjoinPort),
+                        g_hotjoinAdvertiseInGame ? 1u : 0u);
+            WriteSkipLogLine("--- hotjoin enabled; in-game hosts keep beaconing and a late joiner "
+                             "pauses the host, reopens the lobby, receives the save and chooses "
+                             "its country in the lobby ---\r\n");
+        } else {
+            logFunction("hotjoin rejected by guarded vtable/prologue check; native late join unavailable");
         }
     }
     if (g_disableMap3DSceneRender) {
@@ -13411,9 +17665,9 @@ static bool InstallDailyHotspotHooks(
            g_keepPuppetsWhenGreatPowers || g_blockPuppetsFromGreatPowers ||
            g_cancelWarsWithMissingCountries || g_aiThreadCore > 0 || g_dateTrigger ||
            g_fireOnTime || g_guardMissingModifiers || g_kickFeatureEnabled ||
-           g_stableChecksum || g_autoRehost || g_cleanStateOnMenu ||
+           g_stableChecksum ||
            g_throttleLoadingScreen || g_fastFileChecksum || g_fastTextureCache ||
-           g_fastFlagsCache || g_fastFileIo || g_fastStartup;
+           g_fastFlagsCache || g_fastFileIo || g_fastStartup || g_hotjoin;
 }
 
 extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
@@ -13428,10 +17682,9 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     // same base the rest of the installer uses.
     g_gameImageBase = api->gameBase;
     // api->modFolder is the CreatineCore submod directory, not the game mod.
-    // Keep the real active mod path for the rehost save fallback.
+    // Keep the real active mod path for the checksum/VFS overlay fallback.
     g_modFolderPath[0] = '\0';
     GetActiveModFolder(g_modFolderPath, sizeof(g_modFolderPath));
-    ResolveRehostSavePath();
     // The game loads interface/*.gui after the submod DLLs are initialized. Make
     // the host password available in the base game and the active mod, so a mod
     // with its own temp_frontend.gui cannot hide it.
@@ -13446,10 +17699,6 @@ extern "C" __declspec(dllexport) int __cdecl V2Mod_Init(const V2ModAPI* api) {
     GetActiveModFolder(kickModFolder, sizeof(kickModFolder));
     LogKickGuiOverlayCheck(kickModFolder[0] ? kickModFolder : api->modFolder);
 
-    // The lobby save list is populated once, at startup, right after this
-    // plugin returns. Seed the rehost save with the newest existing save so the
-    // automatic rehost lobby always has a selectable item.
-    PrepareRehostSaveCopy();
 
     // Install the multiplayer features from The Grand Loader in this V2DLL plugin.
     // state_checksum chains the existing daily-tick call, so the optional landless-army

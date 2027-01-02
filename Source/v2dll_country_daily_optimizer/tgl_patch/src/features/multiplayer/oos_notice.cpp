@@ -187,6 +187,14 @@ bool oos_notice_on_compare(const uint32_t* local, size_t n_local, const uint32_t
     char differing[96];
     size_t state_elements = differing_state(local, host, n_local < n_host ? n_local : n_host, differing,
                                             sizeof(differing));
+    if (state_elements == 0) {
+        // One side has only the game's own two elements (for example the host
+        // played alone before a late joiner arrived and did not append state
+        // hashes). There is no state to compare on this day; do not announce a
+        // bogus "(not checked)" out-of-sync. The game still realigns the RNG.
+        g_diverged = false;
+        return false;
+    }
     bool state_differs = differing[0] != '\0';
     SyncResult result = classify(draws_differ, state_differs, state_elements);
     if (result != SyncResult::kInSync) {
